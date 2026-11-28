@@ -197,6 +197,23 @@ jobs:
               if name != 'ledger.json' and not isinstance(value, dict):
                   raise SystemExit(f'{name} must be one JSON object')
               parsed[name] = value
+
+          # The standard operator sends identical current/known-good evidence
+          # once. Expand only its exact content-bound alias before materializing
+          # either manifest or invoking the credential-free typed planner.
+          known_good = parsed['known-good-release.json']
+          if '_d1_operator_transport_alias_v1' in known_good:
+              if os.environ['OPERATION_MODE'] != 'migration' or set(known_good) != {
+                  '_d1_operator_transport_alias_v1', 'content_sha256'
+              } or known_good['_d1_operator_transport_alias_v1'] != 'current_release_manifest_json':
+                  raise SystemExit('known-good manifest transport alias is not canonical')
+              current = parsed['current-release.json']
+              canonical = json.dumps(current, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
+              if known_good['content_sha256'] != hashlib.sha256(canonical.encode('utf-8')).hexdigest():
+                  raise SystemExit('known-good transport alias does not match the exact current manifest')
+              parsed['known-good-release.json'] = current
+
+          for name, value in parsed.items():
               (root / name).write_text(json.dumps(value, sort_keys=True, indent=2) + '\n', encoding='utf-8')
 
           if os.environ['OPERATION_MODE'] == 'reconstruction':

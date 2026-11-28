@@ -347,7 +347,14 @@ def _build_operator_inputs(
         "ledger_json": _compact(ledger),
         "target_release_manifest_json": _compact(target_manifest),
         "current_release_manifest_json": _compact(current_manifest),
-        "known_good_release_manifest_json": _compact(known_good_manifest),
+        # The standard operator has independently proven known_good == current.
+        # Transport that equality by a content-bound alias, not a second copy of
+        # the same manifest. Prepare restores the full exact JSON before calling
+        # the typed planner; neither evidence nor policy is discarded.
+        "known_good_release_manifest_json": _compact({
+            "_d1_operator_transport_alias_v1": "current_release_manifest_json",
+            "content_sha256": hashlib.sha256(_compact(known_good_manifest).encode("utf-8")).hexdigest(),
+        }),
         "preconditions_json": _compact(preconditions),
         "provider_observation_json": _compact(observation),
         # Prepare regenerates this native projection from its exact source checkout.
@@ -522,7 +529,64 @@ def command_self_test(_: argparse.Namespace) -> int:
         assert projection["mutation_executed"] is False
         assert projection["authorization_consumed"] is False
         assert projection["inputs"]["repository_projection_json"] == "{}"
+        alias = json.loads(projection["inputs"]["known_good_release_manifest_json"])
+        assert alias == {
+            "_d1_operator_transport_alias_v1": "current_release_manifest_json",
+            "content_sha256": hashlib.sha256(projection["inputs"]["current_release_manifest_json"].encode("utf-8")).hexdigest(),
+        }
         _check_dispatch_size(projection["inputs"])
+        # The same full manifest in both fields crosses GitHub's 64 KiB limit;
+        # the lossless content-bound alias keeps the exact values transportable.
+        long_manifest = _compact({"schema_contract": release_manifest["schema_contract"], "evidence": "x" * 40000})
+        duplicated = {**projection["inputs"], "current_release_manifest_json": long_manifest,
+                      "known_good_release_manifest_json": long_manifest}
+        try:
+            _check_dispatch_size(duplicated)
+        except ValueError as exc:
+            assert "transport limit" in str(exc)
+        else:
+            raise AssertionError("duplicate manifest unexpectedly fitted in dispatch")
+        aliased = {**duplicated, "known_good_release_manifest_json": _compact({
+            "_d1_operator_transport_alias_v1": "current_release_manifest_json",
+            "content_sha256": hashlib.sha256(long_manifest.encode("utf-8")).hexdigest(),
+        })}
+        _check_dispatch_size(aliased)
+        # Execute the real Prepare materializer (without cloud credentials) so
+        # positive reconstruction and negative digest/mode guards cannot drift
+        # independently from the operator's transport representation.
+        import textwrap
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/d1-migration-prepare.yml").read_text(encoding="utf-8")
+        materialize = workflow.split("      - name: Materialize secret-free typed inputs\n", 1)[1]
+        materialize = textwrap.dedent(materialize.split("          python - <<'PY'\n", 1)[1].split("\n          PY", 1)[0])
+        materialization_env = {
+            **os.environ,
+            "OPERATION_MODE": "migration",
+            "LEDGER_JSON": "[]",
+            "TARGET_RELEASE_MANIFEST_JSON": _compact(release_manifest),
+            "CURRENT_RELEASE_MANIFEST_JSON": long_manifest,
+            "KNOWN_GOOD_RELEASE_MANIFEST_JSON": aliased["known_good_release_manifest_json"],
+            "PRECONDITIONS_JSON": "{}",
+            "PROVIDER_OBSERVATION_JSON": "{}",
+            "REPOSITORY_PROJECTION_JSON": "{}",
+            "TRANSACTION_INPUT_JSON": "{}",
+        }
+        def materialize_fixture(env: dict[str, str]) -> tuple[subprocess.CompletedProcess[str], dict[str, Any] | None]:
+            with tempfile.TemporaryDirectory() as materialization_directory:
+                (Path(materialization_directory) / "artifacts/d1-prepare").mkdir(parents=True)
+                result = subprocess.run([sys.executable, "-c", materialize], cwd=materialization_directory,
+                                        env=env, capture_output=True, text=True, check=False)
+                path = Path(materialization_directory) / "artifacts/d1-prepare/known-good-release.json"
+                value = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+                return result, value
+        materialized, exact = materialize_fixture(materialization_env)
+        assert materialized.returncode == 0, materialized.stderr
+        assert exact == json.loads(long_manifest)
+        wrong_digest = _compact({**json.loads(aliased["known_good_release_manifest_json"]),
+                                 "content_sha256": "0" * 64})
+        rejected, _ = materialize_fixture({**materialization_env, "KNOWN_GOOD_RELEASE_MANIFEST_JSON": wrong_digest})
+        assert rejected.returncode != 0 and "does not match" in rejected.stderr
+        rejected, _ = materialize_fixture({**materialization_env, "OPERATION_MODE": "reconstruction"})
+        assert rejected.returncode != 0 and "not canonical" in rejected.stderr
         try:
             _check_dispatch_size({"oversized": "x" * 65535})
         except ValueError as exc:
