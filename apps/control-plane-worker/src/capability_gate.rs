@@ -17,6 +17,7 @@ const RELEASE_SET_V3_PREFIX: &str = "release-set-v3-sha256-";
 #[derive(Clone, Debug)]
 pub struct RuntimeCapabilityContext {
     profile: EffectiveProfile,
+    environment: CanonicalEnvironment,
     windows_installer_release_set: Option<String>,
 }
 
@@ -54,6 +55,7 @@ impl RuntimeCapabilityContext {
             .map(str::to_owned);
         Ok(Self {
             profile,
+            environment,
             windows_installer_release_set,
         })
     }
@@ -66,6 +68,13 @@ impl RuntimeCapabilityContext {
     #[must_use]
     pub const fn profile(&self) -> &EffectiveProfile {
         &self.profile
+    }
+
+    /// Strictly prevents a historical no-Restore retention capability from
+    /// being exposed on a Production or rehearsal runtime.
+    #[must_use]
+    pub const fn is_staging(&self) -> bool {
+        matches!(self.environment, CanonicalEnvironment::Staging)
     }
 
     #[must_use]
@@ -424,6 +433,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let context = RuntimeCapabilityContext {
             windows_installer_release_set: None,
+            environment: CanonicalEnvironment::Rehearsal,
             profile: effective_profile(
                 ProfileId::RehearsalCoreV2,
                 CanonicalEnvironment::Rehearsal,
@@ -436,6 +446,17 @@ mod tests {
         assert!(!context.surface_enabled(RuntimeSurface::QueueMailboxJobs));
         assert!(!context.surface_enabled(RuntimeSurface::ScheduleMailboxJobs));
         assert!(context.surface_enabled(RuntimeSurface::HttpClients));
+        assert!(!context.is_staging());
+        let staging = RuntimeCapabilityContext {
+            environment: CanonicalEnvironment::Staging,
+            ..context
+        };
+        assert!(staging.is_staging());
+        let production = RuntimeCapabilityContext {
+            environment: CanonicalEnvironment::Production,
+            ..staging
+        };
+        assert!(!production.is_staging());
         Ok(())
     }
 }

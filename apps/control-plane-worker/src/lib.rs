@@ -410,6 +410,10 @@ mod tests {
                 "generation-successor/cold-current-retirement",
                 BridgeGenerationMachineOperation::ColdCurrentRetirement,
             ),
+            (
+                "generation-successor/staging-legacy-retirement",
+                BridgeGenerationMachineOperation::StagingLegacyRetirement,
+            ),
         ] {
             let path = format!("/bridge/v1/tenants/tenant_01/profiles/profile_01/{suffix}");
             assert_eq!(

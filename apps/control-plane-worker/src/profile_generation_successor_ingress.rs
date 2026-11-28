@@ -1,6 +1,7 @@
 mod initialization;
 
 use crate::access_session::problem;
+use crate::capability_gate::RuntimeCapabilityContext;
 use crate::composition::{
     device_execution_preconditions, device_job_authorization,
     generation_download_capability_signer, generation_object_retention, generation_object_verifier,
@@ -47,6 +48,7 @@ use control_plane_contract::profile_generation_api::{
     BridgeGenerationSuccessorObserveResponse, BridgeGenerationSuccessorRetryDecisionRequest,
     BridgeGenerationSuccessorRetryDecisionResponse, BridgeGenerationSuccessorRetryVerdict,
     BridgeGenerationUploadCapabilityResponse, BridgeProfileGenerationSuccessorRequest,
+    BridgeStagingLegacyRetirementRequest,
 };
 use device_domain::DeviceJobTarget;
 use encrypted_generation_domain::{
@@ -77,6 +79,7 @@ pub(crate) enum BridgeGenerationMachineOperation {
     DownloadCapability,
     OpeningMaterial,
     ColdCurrentRetirement,
+    StagingLegacyRetirement,
 }
 
 #[must_use]
@@ -190,6 +193,16 @@ pub(crate) fn operation(path: &str, method: Method) -> Option<BridgeGenerationMa
             "generation-successor",
             "cold-current-retirement",
         ] => Some(BridgeGenerationMachineOperation::ColdCurrentRetirement),
+        [
+            "bridge",
+            "v1",
+            "tenants",
+            _,
+            "profiles",
+            _,
+            "generation-successor",
+            "staging-legacy-retirement",
+        ] => Some(BridgeGenerationMachineOperation::StagingLegacyRetirement),
         _ => None,
     }
 }
@@ -211,6 +224,12 @@ pub(crate) async fn dispatch_authorized(
     }
     if operation == BridgeGenerationMachineOperation::ColdCurrentRetirement {
         return dispatch_cold_current_retirement(request, env, profile_id, actor, device_id).await;
+    }
+    if operation == BridgeGenerationMachineOperation::StagingLegacyRetirement {
+        return dispatch_staging_legacy_retirement(
+            request, env, profile_id, actor, device_id, role,
+        )
+        .await;
     }
     if operation == BridgeGenerationMachineOperation::DownloadCapability {
         return dispatch_download_capability(request, env, profile_id, actor, device_id, role)
@@ -330,6 +349,7 @@ pub(crate) async fn dispatch_authorized(
         | BridgeGenerationMachineOperation::DownloadCapability
         | BridgeGenerationMachineOperation::OpeningMaterial
         | BridgeGenerationMachineOperation::ColdCurrentRetirement
+        | BridgeGenerationMachineOperation::StagingLegacyRetirement
         | BridgeGenerationMachineOperation::Observe
         | BridgeGenerationMachineOperation::RetryDecision
         | BridgeGenerationMachineOperation::LocalUnsyncedRetryDecision => {
@@ -923,6 +943,115 @@ async fn dispatch_cold_current_retirement(
         // Could be active other-device recovery, an offline job, Coordinator
         // lease, stale CURRENT or expiry conflict. No destructive R2 effect
         // on an uncertain D1 transaction.
+        return version_conflict(correlation);
+    }
+    machine_json(&BridgeCurrentColdRetirementResponse { admitted: true })
+}
+
+/// Explicit one-object, tenant-owner-signed staging maintenance. It has no
+/// Production/rehearsal admission and no native Restore evidence. All supplied
+/// descriptors are cross-checked against canonical R2 HEAD, then the SAME
+/// D1 journal revalidates immutable CURRENT CAS, old/current same-device grants,
+/// idle coordinator, other-device and delayed PUT fences before revoking one
+/// old grant and scheduling the normal exact-key retirement executor.
+async fn dispatch_staging_legacy_retirement(
+    request: &mut Request,
+    env: &Env,
+    profile_id: &ProfileId,
+    actor: &ActorContext,
+    device_id: &DeviceId,
+    role: identity_access_domain::MembershipRole,
+) -> Result<Response> {
+    use application_ports::generation_objects::GenerationObjectCatalogReference;
+    use identity_access_domain::MembershipRole;
+
+    let correlation = actor.correlation_id().as_str();
+    if role != MembershipRole::TenantOwner || !RuntimeCapabilityContext::from_env(env)?.is_staging()
+    {
+        return forbidden(correlation);
+    }
+    let body = match request.json::<BridgeStagingLegacyRetirementRequest>().await {
+        Ok(value) if value.expected_profile_version > 0 => value,
+        _ => return invalid_request(correlation),
+    };
+    let old_id = match GenerationId::parse(&body.old_generation_id) {
+        Ok(value) => value,
+        Err(_) => return invalid_request(correlation),
+    };
+    let current_id = match GenerationId::parse(&body.current_generation_id) {
+        Ok(value) if value != old_id => value,
+        _ => return invalid_request(correlation),
+    };
+    if !descriptor_shape_is_canonical(
+        actor,
+        profile_id,
+        &old_id,
+        &body.old_object_key,
+        &body.old_metadata_digest,
+        &body.old_container_digest,
+    ) || !descriptor_shape_is_canonical(
+        actor,
+        profile_id,
+        &current_id,
+        &body.current_object_key,
+        &body.current_metadata_digest,
+        &body.current_container_digest,
+    ) {
+        return invalid_request(correlation);
+    }
+    let old = GenerationObjectCatalogReference::new(
+        profile_id.clone(),
+        old_id,
+        body.old_object_key,
+        body.old_metadata_digest,
+        body.old_container_digest,
+    );
+    let current = GenerationObjectCatalogReference::new(
+        profile_id.clone(),
+        current_id,
+        body.current_object_key,
+        body.current_metadata_digest,
+        body.current_container_digest,
+    );
+    let journal = profile_generation_successor_observer(env)?;
+    let actual_version = match journal
+        .load_retention_profile_version(actor.tenant_scope(), profile_id, current.generation_id())
+        .await
+    {
+        Ok(Some(value)) => value,
+        Ok(None) => return version_conflict(correlation),
+        Err(error) => return object_verify_failure(correlation, error.class()),
+    };
+    if actual_version != body.expected_profile_version {
+        return version_conflict(correlation);
+    }
+    let verifier = generation_object_verifier(env)?;
+    for descriptor in [&old, &current] {
+        match verifier
+            .load_generation_object_descriptor_exact(actor.tenant_scope(), descriptor)
+            .await
+        {
+            Ok(Some(value))
+                if value.generation_id() == descriptor.generation_id()
+                    && value.object_key() == descriptor.object_key()
+                    && value.metadata_digest() == descriptor.metadata_digest()
+                    && value.container_digest() == descriptor.container_digest() => {}
+            Ok(_) => return verification_conflict(correlation),
+            Err(error) => return object_verify_failure(correlation, error.class()),
+        }
+    }
+    if journal
+        .admit_staging_legacy_retirement(
+            actor,
+            device_id,
+            &old,
+            &current,
+            actual_version,
+            server_now().value(),
+        )
+        .await
+        .is_err()
+    {
         return version_conflict(correlation);
     }
     machine_json(&BridgeCurrentColdRetirementResponse { admitted: true })

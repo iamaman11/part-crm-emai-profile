@@ -19,12 +19,28 @@ INSERT INTO profile_generation_retirement_intents (
 ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 "#;
 
+// Explicitly NO native Restore evidence: the all-zero 64-character marker is
+// only valid together with STAGING_LEGACY_NO_NATIVE_RESTORE provenance. The
+// Worker gates this method to a signed, staging-only tenant-owner request.
+const NO_NATIVE_RESTORE_PROOF: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+const ADMIT_STAGING_LEGACY: &str = r#"
+INSERT INTO profile_generation_retirement_intents (
+ tenant_id,profile_id,generation_id,observed_current_generation_id,
+ expected_profile_version,object_key,metadata_digest,container_digest,
+ current_object_key,current_metadata_digest,current_container_digest,
+ sealed_current_native_sha256,restored_current_native_sha256,
+ admitted_by_actor_id,admitted_by_device_id,admitted_at_ms,not_before_at_ms,
+ admission_provenance
+) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'STAGING_LEGACY_NO_NATIVE_RESTORE')
+"#;
+
 const LOAD_EXACT: &str = r#"
 SELECT generation_id,observed_current_generation_id,expected_profile_version,
  object_key,metadata_digest,container_digest,
  current_object_key,current_metadata_digest,current_container_digest,
  sealed_current_native_sha256,restored_current_native_sha256,
- admitted_by_actor_id,admitted_by_device_id
+ admitted_by_actor_id,admitted_by_device_id,admission_provenance
 FROM profile_generation_retirement_intents
 WHERE tenant_id=? AND profile_id=? AND generation_id=?
 "#;
@@ -69,6 +85,7 @@ struct Existing {
     restored_current_native_sha256: String,
     admitted_by_actor_id: String,
     admitted_by_device_id: String,
+    admission_provenance: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -159,12 +176,93 @@ impl D1ProfileGenerationSuccessorCommitJournal {
             && row.restored_current_native_sha256 == restored_native_sha256
             && row.admitted_by_actor_id == actor.actor_id().as_str()
             && row.admitted_by_device_id == device.as_str()
+            && row.admission_provenance == "NATIVE_COLD_CURRENT"
         {
             return Ok(());
         }
         Err(result
             .err()
             .unwrap_or_else(|| invalid("retirement admission missing")))
+    }
+
+    /// Explicit historical staging admission for an already-saved VERIFIED
+    /// nonCURRENT object. This never manufactures a native cold-Restore
+    /// attestation. All durable authorization is rechecked by the D1 trigger,
+    /// which atomically revokes the matching old device grant on INSERT.
+    /// The R2 executor remains the existing delayed exact-key minute task.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn admit_staging_legacy_retirement(
+        &self,
+        actor: &ActorContext,
+        device: &DeviceId,
+        old: &GenerationObjectCatalogReference,
+        current: &GenerationObjectCatalogReference,
+        expected_version: u64,
+        now_ms: u64,
+    ) -> Result<()> {
+        if old.profile_id() != current.profile_id()
+            || old.generation_id() == current.generation_id()
+        {
+            return Err(invalid("invalid staging historical retirement identity"));
+        }
+        let version = signed(expected_version)?;
+        let now = signed(now_ms)?;
+        let not_before = now
+            .checked_add(360_000)
+            .ok_or_else(|| invalid("staging historical retirement time overflow"))?;
+        let tenant = actor.tenant_scope().tenant_id().as_str();
+        let profile = current.profile_id().as_str();
+        let old_id = old.generation_id().as_str();
+        let result = query!(
+            &self.database,
+            ADMIT_STAGING_LEGACY,
+            tenant,
+            profile,
+            old_id,
+            current.generation_id().as_str(),
+            version,
+            old.object_key(),
+            old.metadata_digest(),
+            old.container_digest(),
+            current.object_key(),
+            current.metadata_digest(),
+            current.container_digest(),
+            NO_NATIVE_RESTORE_PROOF,
+            NO_NATIVE_RESTORE_PROOF,
+            actor.actor_id().as_str(),
+            device.as_str(),
+            now,
+            not_before,
+        )?
+        .run()
+        .await;
+        if result.is_ok() {
+            return Ok(());
+        }
+        let existing = query!(&self.database, LOAD_EXACT, tenant, profile, old_id)?
+            .first::<Existing>(None)
+            .await?;
+        if let Some(row) = existing
+            && row.generation_id == old_id
+            && row.observed_current_generation_id == current.generation_id().as_str()
+            && row.expected_profile_version == version
+            && row.object_key == old.object_key()
+            && row.metadata_digest == old.metadata_digest()
+            && row.container_digest == old.container_digest()
+            && row.current_object_key == current.object_key()
+            && row.current_metadata_digest == current.metadata_digest()
+            && row.current_container_digest == current.container_digest()
+            && row.sealed_current_native_sha256 == NO_NATIVE_RESTORE_PROOF
+            && row.restored_current_native_sha256 == NO_NATIVE_RESTORE_PROOF
+            && row.admitted_by_actor_id == actor.actor_id().as_str()
+            && row.admitted_by_device_id == device.as_str()
+            && row.admission_provenance == "STAGING_LEGACY_NO_NATIVE_RESTORE"
+        {
+            return Ok(());
+        }
+        Err(result
+            .err()
+            .unwrap_or_else(|| invalid("staging historical retirement admission missing")))
     }
 
     /// The existing single Worker scheduler replays only D1-admitted, fully

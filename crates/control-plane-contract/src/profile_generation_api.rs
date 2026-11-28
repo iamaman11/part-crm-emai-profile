@@ -32,6 +32,9 @@ pub const BRIDGE_PROFILE_GENERATION_RETRY_DECISION_PATH_TEMPLATE: &str =
     "/bridge/v1/tenants/{tenantId}/profiles/{profileId}/generation-successor/retry-decision";
 pub const BRIDGE_PROFILE_GENERATION_LOCAL_UNSYNCED_RETRY_DECISION_PATH_TEMPLATE: &str = "/bridge/v1/tenants/{tenantId}/profiles/{profileId}/generation-successor/local-unsynced/retry-decision";
 pub const BRIDGE_PROFILE_CURRENT_COLD_RETIREMENT_PATH_TEMPLATE: &str = "/bridge/v1/tenants/{tenantId}/profiles/{profileId}/generation-successor/cold-current-retirement";
+/// Explicit owner/device-signed staging-only maintenance of one historical,
+/// nonCURRENT VERIFIED generation; not a user Open/Restore/Sync path.
+pub const BRIDGE_PROFILE_STAGING_LEGACY_RETIREMENT_PATH_TEMPLATE: &str = "/bridge/v1/tenants/{tenantId}/profiles/{profileId}/generation-successor/staging-legacy-retirement";
 
 /// The same signed device independently cold-restored the exact current R2
 /// BPGC into a disposable local folder, compared every native Firefox byte
@@ -53,6 +56,23 @@ pub struct BridgeCurrentColdRetirementRequest {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BridgeCurrentColdRetirementResponse {
     pub admitted: bool,
+}
+
+/// One exact immutable old and CURRENT descriptor pair, never a prefix or
+/// inferred range. D1 and R2 independently verify every supplied identifier,
+/// current version, device grant and digest before a delayed deletion intent.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BridgeStagingLegacyRetirementRequest {
+    pub old_generation_id: String,
+    pub old_object_key: String,
+    pub old_metadata_digest: String,
+    pub old_container_digest: String,
+    pub current_generation_id: String,
+    pub current_object_key: String,
+    pub current_metadata_digest: String,
+    pub current_container_digest: String,
+    pub expected_profile_version: u64,
 }
 
 /// Machine-authenticated, read-only exact successor reconciliation. No

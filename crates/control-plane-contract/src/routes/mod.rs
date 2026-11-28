@@ -131,6 +131,7 @@ fn bridge_profile_generation_machine_route(method: &str, path: &str) -> bool {
                 | "observe"
                 | "retry-decision"
                 | "cold-current-retirement"
+                | "staging-legacy-retirement"
         ] | [
             "bridge",
             "v1",
@@ -232,6 +233,7 @@ mod tests {
             "/bridge/v1/tenants/tenant_01/profiles/profile_01/generation-reopen/download-capability",
             "/bridge/v1/tenants/tenant_01/profiles/profile_01/generation-reopen/opening-material",
             "/bridge/v1/tenants/tenant_01/profiles/profile_01/generation-successor/cold-current-retirement",
+            "/bridge/v1/tenants/tenant_01/profiles/profile_01/generation-successor/staging-legacy-retirement",
         ] {
             assert_eq!(classify("POST", path), RouteClass::ProfileCoordinatorApi);
             for method in ["GET", "PUT", "DELETE"] {
@@ -255,6 +257,7 @@ mod tests {
             "/bridge/v1/tenants/tenant_01/profiles/profile_01/generation-working-candidate/certify",
             "/bridge/v1/tenants/tenant_01/profiles/profile_01/generation-working-candidate/download-capability/extra",
             "/bridge/v1/tenants/tenant_01/profiles/profile_01/generation-successor/cold-current-retirement/extra",
+            "/bridge/v1/tenants/tenant_01/profiles/profile_01/generation-successor/staging-legacy-retirement/extra",
             "/bridge/v2/tenants/tenant_01/profiles/profile_01/generation-working-candidate/certify",
             "/bridge/v1/tenants/tenant_01/profiles/profile_01/generation-working-candidate/commit",
         ] {
