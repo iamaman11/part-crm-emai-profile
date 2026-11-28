@@ -472,7 +472,10 @@ fn frozen_epoch_and_current_projection_are_derived_from_real_sql_bytes()
         DELETE_SIGNED_PUT_EXPIRY_REVISION
     );
     assert_eq!(catalog_current[44]["name"], PROFILE_NAME_REVISION);
-    assert_eq!(catalog_current[45]["name"], STAGING_LEGACY_RETIREMENT_REVISION);
+    assert_eq!(
+        catalog_current[45]["name"],
+        STAGING_LEGACY_RETIREMENT_REVISION
+    );
     assert!(
         catalog_current
             .iter()
@@ -654,7 +657,10 @@ fn legacy_and_successor_pas2_revisions_have_distinct_governed_roles() -> Result<
         DELETE_SIGNED_PUT_EXPIRY_REVISION
     );
     assert_eq!(current_successor_files[13]["name"], PROFILE_NAME_REVISION);
-    assert_eq!(current_successor_files[14]["name"], STAGING_LEGACY_RETIREMENT_REVISION);
+    assert_eq!(
+        current_successor_files[14]["name"],
+        STAGING_LEGACY_RETIREMENT_REVISION
+    );
     assert_eq!(
         current_successor_files[10]["name"],
         CURRENT_COLD_RETIREMENT_REVISION
@@ -748,7 +754,10 @@ fn legacy_and_successor_pas2_revisions_have_distinct_governed_roles() -> Result<
     assert_eq!(sources[43]["source_root"], "migrations/d1-successor-v2");
     assert_eq!(sources[44]["migration_file"], PROFILE_NAME_REVISION);
     assert_eq!(sources[44]["source_root"], "migrations/d1-successor-v2");
-    assert_eq!(sources[45]["migration_file"], STAGING_LEGACY_RETIREMENT_REVISION);
+    assert_eq!(
+        sources[45]["migration_file"],
+        STAGING_LEGACY_RETIREMENT_REVISION
+    );
     assert_eq!(sources[45]["source_root"], "migrations/d1-successor-v2");
     assert!(
         sources

@@ -143,7 +143,7 @@ fn actual_deployed_context_traverses_separate_sealed_contract_and_current_expand
     write(&dir.join("runtime-context.json"), &context)?;
     let mut prior_authorization: Option<Value> = None;
     // Current ordinary migration planning includes every remaining typed
-    // successor expansion (0036..0045) after the separate sealed CONTRACT.
+    // successor expansion (0036..0046) after the separate sealed CONTRACT.
     for count in [34, 35] {
         let ledger = json!([{"success":true,"results":history[..count].iter().enumerate().map(|(i,n)|json!({"id":i+1,"name":n})).collect::<Vec<_>>()}]);
         write(&dir.join("ledger.json"), &ledger)?;
@@ -187,19 +187,20 @@ fn actual_deployed_context_traverses_separate_sealed_contract_and_current_expand
                 history[count + 6],
                 history[count + 7],
                 history[count + 8],
-                history[count + 9]
+                history[count + 9],
+                history[count + 10]
             ])
         } else {
             json!([history[count]])
         };
         assert_eq!(native_plan["planned_migrations"], expected);
         let expected_target = if count == 35 {
-            &history[count + 9]
+            &history[count + 10]
         } else {
             &history[count]
         };
         assert_eq!(native_plan["target_revision"], expected_target.as_str());
-        assert_eq!(native_plan["desired_target_revision"], history[44]);
+        assert_eq!(native_plan["desired_target_revision"], history[45]);
         write(&dir.join("native-stage.json"), &native_plan)?;
         write(
             &dir.join("deployment-snapshot.json"),
