@@ -11,6 +11,29 @@ profile metadata, assignments, explicit grants, idempotency, audit and outbox.
 It does not store browser profile archives, plaintext secrets, mailbox content or
 Durable Object lease state.
 
+### Historical staging generation retention (single D1 journal)
+
+The exact-key `profile_generation_retirement_intents` owner also supports
+`STAGING_LEGACY_NO_NATIVE_RESTORE` for already VERIFIED, nonCURRENT test
+generations. This provenance does **not** claim native cold Restore: the two
+existing SHA fields carry the explicit all-zero **no-proof** marker, and the
+admission mode remains immutable through terminal absence. Ordinary
+`NATIVE_COLD_CURRENT` still needs the real independent Restore evidence and
+immediate successor proof; its route and semantics are unchanged.
+
+Only the signed-device **tenant owner** on canonical staging can request one
+named generation and both exact descriptors. The Worker re-reads CURRENT
+version and R2 HEAD, while D1 atomically verifies old/current same-device
+ACTIVE grants, blocks other-device recovery, active jobs, WORKING proofs,
+non-idle coordinator and profile deletion, and revokes the old grant. The
+existing minute scheduler waits for the 360-second cap and every recorded
+signed PUT expiry, then runs the same R2 HEAD/DELETE/HEAD and D1 terminal
+receipt. No prefix delete, new GC authority or Production admission exists.
+
+Schema source, migration execution, Worker publication, individual historical
+retirement requests and final R2 absence verification are separate effect
+boundaries. A code merge or source CI cannot authorize provider mutation.
+
 All production statements are owned by `crates/cloudflare-adapters`. The Worker
 composition root may obtain the `CATALOG_DB` binding and construct the typed
 repository, but application/use-case/domain crates cannot prepare or execute raw

@@ -856,6 +856,7 @@ jobs:
           python scripts/test-k2-working-proof-d1.py
           python scripts/test-k2-retirement-intent-d1.py
           python scripts/test-profile-current-cold-retirement-d1.py
+          python scripts/test-staging-legacy-retirement-d1.py
 
       - name: Execute all opsctl D1 commands as real CLI processes
         if: steps.d1_light.outputs.d1_light != 'true'

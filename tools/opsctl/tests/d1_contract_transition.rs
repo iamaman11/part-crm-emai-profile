@@ -103,10 +103,10 @@ fn actual_deployed_context_traverses_separate_sealed_contract_and_current_expand
                 .ok_or("migration name is missing")
         })
         .collect::<Result<Vec<_>, _>>()?;
-    assert_eq!(history.len(), 45);
+    assert_eq!(history.len(), 46);
     assert_eq!(
         history.last().map(String::as_str),
-        Some("0045_profile_display_name.sql")
+        Some("0046_staging_legacy_generation_retirement.sql")
     );
     let target = json!({"source":{"authority":"accepted-main","repository":"iamaman11/part-crm-emai-profile","ref":"refs/heads/main","event":"push","commit_sha":SOURCE},"schema_contract":catalog["release_schema_contract"]});
     let mut current = target.clone();
