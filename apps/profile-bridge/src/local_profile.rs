@@ -13,12 +13,12 @@ pub use lifecycle::{
     ForgottenWindowAction, ForgottenWindowPolicy, LocalGenerationRecord, LocalGenerationState,
     QuotaPlan, QuotaPolicy, SupportBundleSummary,
 };
-pub use quiescence::{BridgeWorkspaceLock, DeliveryActivationGuard};
-pub(crate) use quiescence::ReadyLocalCopyEvictionGuard;
 #[cfg(any(windows, test))]
 pub(crate) use quiescence::ClosedSyncAdmission;
+pub(crate) use quiescence::ReadyLocalCopyEvictionGuard;
 #[cfg(windows)]
 pub(crate) use quiescence::native_child_launch_guard_stdout;
+pub use quiescence::{BridgeWorkspaceLock, DeliveryActivationGuard};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LocalProfileError {
