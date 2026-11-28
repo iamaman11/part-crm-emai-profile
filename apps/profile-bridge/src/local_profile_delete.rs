@@ -573,6 +573,8 @@ mod tests {
         let initial =
             root.create_profile_current(&ready.tenant_id, &ready.profile_id, &generation, 4)?;
         let workspace = root.update_profile_current_sync_base(&initial, &generation, 4)?;
+        let device = DeviceId::parse("device_native_target_busy")?;
+        BridgeWorkspaceLock::acquire(&workspace, &device, 1)?.release()?;
         fs::create_dir(workspace.path().join("user_data"))?;
         let native_lock = workspace.path().join("user_data/parent.lock");
         fs::write(&native_lock, b"native-lock")?;
@@ -586,6 +588,39 @@ mod tests {
         );
         assert!(workspace.path().exists());
         drop(handle);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ready_eviction_allows_a_when_unrelated_b_has_native_firefox_lock()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let directory = tempfile::tempdir()?;
+        let root = MaterializationRoot::open_or_create(directory.path())?;
+        let ready = ready_intent()?;
+        let generation = GenerationId::parse("generation_native_foreign_a")?;
+        let other = ProfileId::parse("profile_native_foreign_b")?;
+        let device = DeviceId::parse("device_native_foreign")?;
+        let initial =
+            root.create_profile_current(&ready.tenant_id, &ready.profile_id, &generation, 4)?;
+        let a = root.update_profile_current_sync_base(&initial, &generation, 4)?;
+        let b = root.create_profile_current(&ready.tenant_id, &other, &generation, 4)?;
+        BridgeWorkspaceLock::acquire(&a, &device, 1)?.release()?;
+        fs::create_dir(b.path().join("user_data"))?;
+        let native_lock = b.path().join("user_data/parent.lock");
+        fs::write(&native_lock, b"live unrelated browser")?;
+        let handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&native_lock)?;
+
+        cleanup_clean_ready_current(&root, &ready, &generation)?;
+        assert!(!a.path().exists());
+        assert!(b.path().exists());
+        drop(handle);
+        assert_eq!(fs::read(&native_lock)?, b"live unrelated browser");
         Ok(())
     }
     #[test]
