@@ -1,6 +1,8 @@
 //! Exact, machine-confirmed terminal Profile cleanup in the existing local file owner.
 //! A browser URI is a request, never authorization to erase local native data.
-use crate::local_profile::{DeliveryActivationGuard, LocalProfileError, MaterializationRoot};
+use crate::local_profile::{
+    DeliveryActivationGuard, LocalProfileError, MaterializationRoot, ReadyLocalCopyEvictionGuard,
+};
 use crate::shipping_control_plane::{MachineHttpMethod, MachineHttpPort};
 use bridge_domain::BridgePortError;
 use control_plane_contract::profile_generation_api::{
@@ -153,15 +155,25 @@ pub fn cleanup_clean_ready_current(
     intent: &ReadyLocalCopyEviction,
     confirmed_generation: &GenerationId,
 ) -> Result<(), TerminalDeleteError> {
-    // Excludes other Bridge Opens/Syncs, inherited Camouhost launch guards,
-    // native Firefox handles, and active generation admission locks.
-    let _guard =
-        DeliveryActivationGuard::acquire(root).map_err(|_| TerminalDeleteError::LocalBusy)?;
-    let workspace = match root.open_profile_current(&intent.tenant_id, &intent.profile_id) {
+    let initial = match root.open_profile_current(&intent.tenant_id, &intent.profile_id) {
         Ok(value) => value,
         Err(LocalProfileError::Io(std::io::ErrorKind::NotFound)) => return Ok(()),
         Err(_) => return Err(TerminalDeleteError::LocalFilesystem),
     };
+    // Exclude the selected Profile's Open/Sync, inherited native launch and
+    // Firefox writer without blocking an unrelated live Camoufox window.
+    // Hold the OS admissions through the actual filesystem removal.
+    let _guard = ReadyLocalCopyEvictionGuard::acquire(&initial)
+        .map_err(|_| TerminalDeleteError::LocalBusy)?;
+    // Sync may have advanced CURRENT between the optimistic path lookup and
+    // obtaining our per-profile admissions. Read the live marker again UNDER
+    // these locks: pre-lock metadata can never authorize destructive cleanup.
+    let workspace = root
+        .open_profile_current(&intent.tenant_id, &intent.profile_id)
+        .map_err(|_| TerminalDeleteError::LocalNotClean)?;
+    if workspace.path() != initial.path() {
+        return Err(TerminalDeleteError::LocalNotClean);
+    }
     if workspace.generation_id() != confirmed_generation
         || workspace.base_generation_id() != Some(confirmed_generation)
         || workspace.profile_version() != intent.expected_ready_version
@@ -257,9 +269,11 @@ mod tests {
         TerminalDeleteError, TerminalProfileDelete, cleanup_clean_ready_current,
         cleanup_confirmed_current, confirm_ready_local_copy, confirm_terminal_delete,
     };
-    use crate::local_profile::{MaterializationRoot, PendingSyncDescriptor};
+    use crate::local_profile::{
+        BridgeWorkspaceLock, ClosedSyncAdmission, MaterializationRoot, PendingSyncDescriptor,
+    };
     use crate::shipping_control_plane::{MachineHttpMethod, MachineHttpPort, MachineHttpResponse};
-    use profile_platform_primitives::{CorrelationId, GenerationId};
+    use profile_platform_primitives::{CorrelationId, DeviceId, GenerationId, ProfileId};
     use std::fs;
 
     struct Readback {
@@ -441,6 +455,112 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn ready_eviction_of_a_succeeds_while_b_has_live_bridge_writer_and_sync()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = MaterializationRoot::open_or_create(directory.path())?;
+        let ready = ready_intent()?;
+        let generation = GenerationId::parse("generation_clean_a_01")?;
+        let other_profile = ProfileId::parse("profile_live_b_01")?;
+        let device = DeviceId::parse("device_a_b_regression")?;
+
+        let a_initial =
+            root.create_profile_current(&ready.tenant_id, &ready.profile_id, &generation, 4)?;
+        let a = root.update_profile_current_sync_base(&a_initial, &generation, 4)?;
+        let b = root.create_profile_current(&ready.tenant_id, &other_profile, &generation, 4)?;
+        fs::create_dir(a.path().join("user_data"))?;
+        fs::write(a.path().join("user_data/cookies.sqlite"), b"clean a")?;
+        fs::write(b.path().join("keep.txt"), b"active b stays")?;
+
+        // A has participated in modern per-generation admission; its browser
+        // closed and its cloud base is already confirmed. B remains active.
+        BridgeWorkspaceLock::acquire(&a, &device, 1)?.release()?;
+        let b_writer = BridgeWorkspaceLock::acquire(&b, &device, 2)?;
+        let b_sync = ClosedSyncAdmission::try_acquire(&b)?
+            .ok_or("B must be able to Sync independently of A")?;
+        cleanup_clean_ready_current(&root, &ready, &generation)?;
+        assert!(!a.path().exists());
+        assert_eq!(fs::read(b.path().join("keep.txt"))?, b"active b stays");
+        assert!(matches!(
+            BridgeWorkspaceLock::acquire(&b, &device, 3),
+            Err(crate::local_profile::LocalProfileError::LockBusy)
+        ));
+        drop(b_sync);
+        b_writer.release()?;
+        Ok(())
+    }
+
+    #[test]
+    fn ready_eviction_of_a_refuses_its_own_writer_sync_and_installer()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = MaterializationRoot::open_or_create(directory.path())?;
+        let ready = ready_intent()?;
+        let generation = GenerationId::parse("generation_busy_a_01")?;
+        let device = DeviceId::parse("device_busy_a_regression")?;
+        let initial =
+            root.create_profile_current(&ready.tenant_id, &ready.profile_id, &generation, 4)?;
+        let a = root.update_profile_current_sync_base(&initial, &generation, 4)?;
+        fs::create_dir(a.path().join("user_data"))?;
+        let wal = a.path().join("user_data/cookies.sqlite-wal");
+        fs::write(&wal, b"retained while blocked")?;
+
+        let writer = BridgeWorkspaceLock::acquire(&a, &device, 1)?;
+        assert_eq!(
+            cleanup_clean_ready_current(&root, &ready, &generation),
+            Err(TerminalDeleteError::LocalBusy)
+        );
+        assert_eq!(fs::read(&wal)?, b"retained while blocked");
+        writer.release()?;
+
+        let sync = ClosedSyncAdmission::try_acquire(&a)?
+            .ok_or("first A Sync admission unexpectedly unavailable")?;
+        assert_eq!(
+            cleanup_clean_ready_current(&root, &ready, &generation),
+            Err(TerminalDeleteError::LocalBusy)
+        );
+        drop(sync);
+
+        let installer = crate::local_profile::DeliveryActivationGuard::acquire(&root)?;
+        assert_eq!(
+            cleanup_clean_ready_current(&root, &ready, &generation),
+            Err(TerminalDeleteError::LocalBusy)
+        );
+        drop(installer);
+        assert_eq!(fs::read(&wal)?, b"retained while blocked");
+        cleanup_clean_ready_current(&root, &ready, &generation)?;
+        assert!(!a.path().exists());
+        Ok(())
+    }
+
+    #[test]
+    fn unadmitted_legacy_a_still_requires_root_exclusivity()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = MaterializationRoot::open_or_create(directory.path())?;
+        let ready = ready_intent()?;
+        let generation = GenerationId::parse("generation_legacy_a_01")?;
+        let other = ProfileId::parse("profile_live_b_legacy_01")?;
+        let device = DeviceId::parse("device_legacy_regression")?;
+        let initial =
+            root.create_profile_current(&ready.tenant_id, &ready.profile_id, &generation, 4)?;
+        let a = root.update_profile_current_sync_base(&initial, &generation, 4)?;
+        let b = root.create_profile_current(&ready.tenant_id, &other, &generation, 4)?;
+        let writer = BridgeWorkspaceLock::acquire(&b, &device, 1)?;
+
+        assert_eq!(
+            cleanup_clean_ready_current(&root, &ready, &generation),
+            Err(TerminalDeleteError::LocalBusy),
+            "no generation-scoped evidence for A means legacy root admission"
+        );
+        assert!(a.path().exists());
+        writer.release()?;
+        cleanup_clean_ready_current(&root, &ready, &generation)?;
+        assert!(!a.path().exists());
+        Ok(())
+    }
+
     #[cfg(windows)]
     #[test]
     fn ready_eviction_refuses_live_native_firefox_even_when_markers_are_clean()
@@ -453,6 +573,8 @@ mod tests {
         let initial =
             root.create_profile_current(&ready.tenant_id, &ready.profile_id, &generation, 4)?;
         let workspace = root.update_profile_current_sync_base(&initial, &generation, 4)?;
+        let device = DeviceId::parse("device_native_target_busy")?;
+        BridgeWorkspaceLock::acquire(&workspace, &device, 1)?.release()?;
         fs::create_dir(workspace.path().join("user_data"))?;
         let native_lock = workspace.path().join("user_data/parent.lock");
         fs::write(&native_lock, b"native-lock")?;
@@ -466,6 +588,39 @@ mod tests {
         );
         assert!(workspace.path().exists());
         drop(handle);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ready_eviction_allows_a_when_unrelated_b_has_native_firefox_lock()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let directory = tempfile::tempdir()?;
+        let root = MaterializationRoot::open_or_create(directory.path())?;
+        let ready = ready_intent()?;
+        let generation = GenerationId::parse("generation_native_foreign_a")?;
+        let other = ProfileId::parse("profile_native_foreign_b")?;
+        let device = DeviceId::parse("device_native_foreign")?;
+        let initial =
+            root.create_profile_current(&ready.tenant_id, &ready.profile_id, &generation, 4)?;
+        let a = root.update_profile_current_sync_base(&initial, &generation, 4)?;
+        let b = root.create_profile_current(&ready.tenant_id, &other, &generation, 4)?;
+        BridgeWorkspaceLock::acquire(&a, &device, 1)?.release()?;
+        fs::create_dir(b.path().join("user_data"))?;
+        let native_lock = b.path().join("user_data/parent.lock");
+        fs::write(&native_lock, b"live unrelated browser")?;
+        let handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&native_lock)?;
+
+        cleanup_clean_ready_current(&root, &ready, &generation)?;
+        assert!(!a.path().exists());
+        assert!(b.path().exists());
+        drop(handle);
+        assert_eq!(fs::read(&native_lock)?, b"live unrelated browser");
         Ok(())
     }
     #[test]

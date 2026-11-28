@@ -60,6 +60,57 @@ impl ClosedSyncAdmission {
     }
 }
 
+/// Exclusive removal admission for ONE clean READY local copy. Unlike installer
+/// activation, another Profile's live browser/Sync must not veto this copy.
+/// The shared root still excludes installer activation; the target Sync and
+/// writer OS locks exclude cooperating mutations of the selected CURRENT.
+#[derive(Debug)]
+pub(crate) struct ReadyLocalCopyEvictionGuard {
+    _root: File,
+    _profile_sync: File,
+    _generation: File,
+}
+
+impl ReadyLocalCopyEvictionGuard {
+    pub(crate) fn acquire(workspace: &GenerationWorkspace) -> Result<Self, LocalProfileError> {
+        #[cfg(windows)]
+        if !native_launch_admission_absent(workspace.path())? {
+            return Err(LocalProfileError::LockBusy);
+        }
+
+        let root = open_root_marker(workspace_root(workspace)?)?;
+        if generation_admission_exists(workspace)? {
+            root.try_lock_shared().map_err(map_try_lock_error)?;
+        } else {
+            // The unadmitted copy may still belong to a root-only legacy
+            // writer, which participates in no per-generation admission.
+            root.try_lock().map_err(map_try_lock_error)?;
+        }
+        let profile_sync = open_sync_admission(workspace)?;
+        profile_sync.try_lock().map_err(map_try_lock_error)?;
+        let generation = open_generation_admission(workspace)?;
+        generation.try_lock().map_err(map_try_lock_error)?;
+
+        // The native child can outlive Rust and acquire parent.lock later.
+        // Recheck after acquiring the exact profile/generation admissions.
+        #[cfg(windows)]
+        if !native_launch_admission_absent(workspace.path())? {
+            return Err(LocalProfileError::LockBusy);
+        }
+        if !matches!(
+            crate::browser_execution::browser_writer_locks_absent(workspace),
+            Ok(true)
+        ) {
+            return Err(LocalProfileError::LockBusy);
+        }
+        Ok(Self {
+            _root: root,
+            _profile_sync: profile_sync,
+            _generation: generation,
+        })
+    }
+}
+
 /// Writer admission has two OS locks: shared root admission excludes native installer
 /// activation; exclusive generation admission excludes another writer/recovery for THIS
 /// generation. Neither lock creates a second authority or a durable state machine.
@@ -306,7 +357,6 @@ fn open_generation_admission(workspace: &GenerationWorkspace) -> Result<File, Lo
     open_admission_marker(workspace.path().join(".profile-platform.writer-admission"))
 }
 
-#[cfg(any(windows, test))]
 fn open_sync_admission(workspace: &GenerationWorkspace) -> Result<File, LocalProfileError> {
     // The marker is beside CURRENT, outside its native browser inventory and
     // encrypted snapshot. It cannot be mistaken for a saved generation.
