@@ -43,12 +43,12 @@ use control_plane_contract::generation_reopen_api::{
 };
 use control_plane_contract::profile_generation_api::{
     BridgeCurrentColdRetirementRequest, BridgeCurrentColdRetirementResponse,
-    BridgeStagingLegacyRetirementRequest,
     BridgeGenerationLocalUnsyncedRetryDecisionRequest, BridgeGenerationSuccessorCommitOutcomeDto,
     BridgeGenerationSuccessorCommitResponse, BridgeGenerationSuccessorObserveRequest,
     BridgeGenerationSuccessorObserveResponse, BridgeGenerationSuccessorRetryDecisionRequest,
     BridgeGenerationSuccessorRetryDecisionResponse, BridgeGenerationSuccessorRetryVerdict,
     BridgeGenerationUploadCapabilityResponse, BridgeProfileGenerationSuccessorRequest,
+    BridgeStagingLegacyRetirementRequest,
 };
 use device_domain::DeviceJobTarget;
 use encrypted_generation_domain::{
@@ -226,8 +226,10 @@ pub(crate) async fn dispatch_authorized(
         return dispatch_cold_current_retirement(request, env, profile_id, actor, device_id).await;
     }
     if operation == BridgeGenerationMachineOperation::StagingLegacyRetirement {
-        return dispatch_staging_legacy_retirement(request, env, profile_id, actor, device_id, role)
-            .await;
+        return dispatch_staging_legacy_retirement(
+            request, env, profile_id, actor, device_id, role,
+        )
+        .await;
     }
     if operation == BridgeGenerationMachineOperation::DownloadCapability {
         return dispatch_download_capability(request, env, profile_id, actor, device_id, role)
@@ -964,8 +966,7 @@ async fn dispatch_staging_legacy_retirement(
     use identity_access_domain::MembershipRole;
 
     let correlation = actor.correlation_id().as_str();
-    if role != MembershipRole::TenantOwner
-        || !RuntimeCapabilityContext::from_env(env)?.is_staging()
+    if role != MembershipRole::TenantOwner || !RuntimeCapabilityContext::from_env(env)?.is_staging()
     {
         return forbidden(correlation);
     }
@@ -1014,11 +1015,7 @@ async fn dispatch_staging_legacy_retirement(
     );
     let journal = profile_generation_successor_observer(env)?;
     let actual_version = match journal
-        .load_retention_profile_version(
-            actor.tenant_scope(),
-            profile_id,
-            current.generation_id(),
-        )
+        .load_retention_profile_version(actor.tenant_scope(), profile_id, current.generation_id())
         .await
     {
         Ok(Some(value)) => value,
