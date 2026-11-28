@@ -415,10 +415,16 @@ not automatic quota eviction, normal Open, terminal Profile deletion, or browser
 tab management. The CRM requires an explicit confirmation; the installed Windows
 Bridge independently requires a default-NO native confirmation, its bound actor/
 tenant and signed device-session readback of the **exact current READY version
-and VERIFIED generation**, and its existing exclusive root admission/native
-Firefox lock checks. The existing local marker must name that same generation
-as both CURRENT and base at the same version, with no pending Sync, dirty marker
-or unresolved Bridge writer. Any unknown/mismatched state preserves the files.
+and VERIFIED generation**, and its existing OS admission/native Firefox lock checks.
+Clean READY eviction shares the root admission with other Profiles but takes
+exclusive Sync and writer admission for the **selected** Profile; the installer
+retains exclusive root activation. An unadmitted legacy local copy without a
+per-generation lock still requires exclusive root admission against old writers.
+A live foreign Profile is not a deletion blocker when target-scoped admission
+proves the selected Profile quiescent. The existing local marker must name that
+same generation as both CURRENT and base at the same version, with no pending
+Sync, dirty marker or unresolved Bridge writer. Any unknown/mismatched state
+preserves the files.
 The cloud generation and Profile status never change. A subsequent normal Open
 uses the already accepted cold Restore path. Terminal DELETED cleanup remains
 separate and retains its own semantics.
