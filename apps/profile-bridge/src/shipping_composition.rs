@@ -212,7 +212,7 @@ mod windows {
     };
     #[cfg(test)]
     use profile_platform_primitives::CorrelationId;
-    use profile_platform_primitives::UnixMillis;
+    use profile_platform_primitives::{GenerationId, UnixMillis};
     use session_domain::ProfileLease;
     use std::env;
     use std::path::PathBuf;
@@ -1779,7 +1779,7 @@ mod windows {
         intent: &crate::generation_initialization::InitialProfileOpen,
         binding: &WindowsDeviceApplicationBinding,
         origin: &str,
-        generation: &profile_platform_primitives::GenerationId,
+        generation: &GenerationId,
         version: u64,
         digest: [u8; 32],
         prelude: &[u8],
@@ -1818,8 +1818,8 @@ mod windows {
     /// and use the SAME D1 cold-current retirement admission as a real Restore.
     ///
     /// This optional read-back runs only after the cloud Save receipt has been
-    /// recorded, never on a clean no-op Sync. It cannot alter the Save outcome,
-    /// the installed profile, CURRENT authority, or the Worker deletion owner.
+    /// recorded AND the Sync admission has been released. It cannot block a
+    /// new Close/Sync, alter its outcome, change CURRENT authority or delete R2.
     /// The extra full GET has a real bandwidth/disk cost and must be measured
     /// in STAGING before any separate Release/Capability Profile decision.
     fn try_admit_retirement_after_confirmed_save(
@@ -1827,13 +1827,30 @@ mod windows {
         binding: &WindowsDeviceApplicationBinding,
         root: &MaterializationRoot,
         origin: &str,
-        workspace: &crate::local_profile::GenerationWorkspace,
+        generation: &GenerationId,
+        version: u64,
     ) {
-        let Some(generation) = workspace.base_generation_id() else {
-            return;
-        };
-        let version = workspace.profile_version();
         let evidence = (|| -> Result<([u8; 32], Vec<u8>), ()> {
+            // Another Open or Save can start after the old Sync owner exits.
+            // Reject changed/dirty/busy local state before spending a full GET;
+            // the independent cold proof rechecks it under the writer lock.
+            let workspace = root
+                .open_profile_current(&intent.tenant_id, &intent.profile_id)
+                .map_err(|_| ())?;
+            if workspace.base_generation_id() != Some(generation)
+                || workspace.profile_version() != version
+                || workspace.pending_sync().is_some()
+                || !matches!(
+                    std::fs::symlink_metadata(workspace.path().join(".local-unsynced")),
+                    Err(ref error) if error.kind() == std::io::ErrorKind::NotFound
+                )
+                || !matches!(
+                    crate::browser_execution::browser_writer_locks_absent(&workspace),
+                    Ok(true)
+                )
+            {
+                return Err(());
+            }
             let application =
                 WindowsDeviceApplication::from_system(origin.to_owned(), binding.clone())
                     .map_err(|_| ())?;
@@ -1982,7 +1999,7 @@ mod windows {
         // One kernel-held owner covers the WHOLE Sync, including cloud network
         // gaps. The inner Bridge writer lock still protects native file bytes.
         // A second Close joins the existing owner without starting cloud work.
-        let _sync_owner = match ClosedSyncAdmission::try_acquire(&initial) {
+        let sync_owner = match ClosedSyncAdmission::try_acquire(&initial) {
             Ok(Some(owner)) => owner,
             Ok(None) => {
                 // No cloud call and, crucially, no Save receipt: another
@@ -1992,7 +2009,26 @@ mod windows {
             }
             Err(_) => return Err(ShippingCompositionError::SyncUnconfirmed),
         };
-        run_closed_sync_with_admission(intent, &binding, &root, &config.control_plane_origin)
+        let confirmed = run_closed_sync_with_admission(
+            intent,
+            &binding,
+            &root,
+            &config.control_plane_origin,
+        )?;
+        // The expensive optional cold GET must not hold the per-profile Sync
+        // admission. The next Close can now commit without waiting for it.
+        drop(sync_owner);
+        if let Some((generation, version)) = confirmed {
+            try_admit_retirement_after_confirmed_save(
+                intent,
+                &binding,
+                &root,
+                &config.control_plane_origin,
+                &generation,
+                version,
+            );
+        }
+        Ok(())
     }
 
     // Called only with the profile admission already held by either the normal
@@ -2003,7 +2039,7 @@ mod windows {
         binding: &WindowsDeviceApplicationBinding,
         root: &MaterializationRoot,
         origin: &str,
-    ) -> Result<(), ShippingCompositionError> {
+    ) -> Result<Option<(GenerationId, u64)>, ShippingCompositionError> {
         let mut retry_delay_seconds = 2_u64;
         let mut attempt = 0_u64;
         // A clean no-op invocation must not re-download an entire encrypted
@@ -2020,10 +2056,9 @@ mod windows {
                 Err(ref error) if error.kind() == std::io::ErrorKind::NotFound
             ) && workspace.pending_sync().is_none()
             {
-                // The confirmed Save is already complete. In the same
-                // one-shot Sync child, independently prove cold CURRENT and
-                // ask D1 to admit optional predecessor retirement. The
-                // existing Worker scheduler alone may later delete old R2.
+                // Save receipt and exact identity are captured while the Sync
+                // owner still holds its admission. Cold proof occurs only
+                // after that owner is released by run_closed_sync.
                 if saved_in_this_sync {
                     // The CURRENT Save is already confirmed and the native
                     // marker is clean. Optional R2-retirement proof cannot
@@ -2035,11 +2070,12 @@ mod windows {
                         Cause::None,
                         0,
                     );
-                    try_admit_retirement_after_confirmed_save(
-                        intent, binding, root, origin, &workspace,
-                    );
+                    return Ok(workspace
+                        .base_generation_id()
+                        .cloned()
+                        .map(|generation| (generation, workspace.profile_version())));
                 }
-                return Ok(());
+                return Ok(None);
             }
             // If Camouhost exited before Playwright could deliver its close
             // event, this same process waits for the native OS file lock to
