@@ -8,7 +8,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const DIRECTORY: &str = "diagnostics";
 const MAX_RECORD_BYTES: u64 = 1_024;
@@ -52,6 +52,10 @@ pub enum Stage {
     SyncSeal,
     SyncPublish,
     SyncColdProof,
+    GenerationFetchVerify,
+    GenerationAeadOpen,
+    GenerationNativeMaterialize,
+    SyncColdCompare,
     LocalDelete,
     RecoveryRequired,
     Pairing,
@@ -225,6 +229,24 @@ pub fn record_current(
     if let Some(root) = installed_root() {
         record_at(&root, stage, outcome, cloud, cause, duration_ms);
     }
+}
+
+/// One completed native generation subphase. The closed stage enum and bounded
+/// elapsed value can be inspected in an installed diagnostic journal or in the
+/// existing disposable Windows QA runner's captured stderr. Neither is an
+/// authority to save, retry, restore or retire an R2 generation.
+pub(crate) fn record_generation_phase(stage: Stage, started: Instant) {
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis())
+        .unwrap_or(u64::MAX)
+        .min(86_400_000);
+    record_current(
+        stage,
+        Outcome::Succeeded,
+        Cloud::Unknown,
+        Cause::None,
+        elapsed_ms,
+    );
+    eprintln!("bridge_generation_subphase stage={stage:?} elapsed_ms={elapsed_ms}");
 }
 
 /// The installer already owns its trusted installation root; no URI may select this path.
@@ -837,6 +859,27 @@ mod tests {
             verified_sequence: None,
             transport: None,
         }
+    }
+
+    #[test]
+    fn generation_proof_phases_remain_closed_typed_diagnostic_observations() {
+        for (stage, wire_name) in [
+            (Stage::GenerationFetchVerify, "GENERATION_FETCH_VERIFY"),
+            (Stage::GenerationAeadOpen, "GENERATION_AEAD_OPEN"),
+            (
+                Stage::GenerationNativeMaterialize,
+                "GENERATION_NATIVE_MATERIALIZE",
+            ),
+            (Stage::SyncColdCompare, "SYNC_COLD_COMPARE"),
+        ] {
+            let encoded = serde_json::to_string(&stage).expect("closed stage encodes");
+            assert_eq!(encoded, format!("\"{wire_name}\""));
+            assert_eq!(
+                serde_json::from_str::<Stage>(&encoded).expect("known stage decodes"),
+                stage
+            );
+        }
+        assert!(serde_json::from_str::<Stage>("\"GENERATION_OBJECT_URL\"").is_err());
     }
 
     #[test]

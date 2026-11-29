@@ -307,6 +307,7 @@ impl<T: SignedGenerationObjectStreamGetPort> VerifiedGenerationObjectStreamDownl
         let url = capability
             .signed_url()
             .ok_or(GenerationObjectDownloadError::InvalidCapability)?;
+        let fetch_started = std::time::Instant::now();
         let mut output = tempfile::tempfile_in(directory)
             .map_err(|_| GenerationObjectDownloadError::Transport)?;
         let mut writer = BoundedGenerationGetWriter {
@@ -332,12 +333,17 @@ impl<T: SignedGenerationObjectStreamGetPort> VerifiedGenerationObjectStreamDownl
         output
             .sync_all()
             .map_err(|_| GenerationObjectDownloadError::Transport)?;
-        VerifiedGenerationObjectFile::from_temporary_file(
+        let verified = VerifiedGenerationObjectFile::from_temporary_file(
             output,
             capability.container_bytes(),
             capability.container_digest(),
         )
-        .map_err(|_| GenerationObjectDownloadError::DigestMismatch)
+        .map_err(|_| GenerationObjectDownloadError::DigestMismatch)?;
+        crate::user_diagnostics::report::record_generation_phase(
+            crate::user_diagnostics::report::Stage::GenerationFetchVerify,
+            fetch_started,
+        );
+        Ok(verified)
     }
 }
 

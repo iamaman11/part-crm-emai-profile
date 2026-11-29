@@ -16,12 +16,14 @@ use crate::generation_snapshot::{
 use crate::local_profile::{
     BridgeWorkspaceLock, GenerationWorkspace, LocalProfileError, MaterializationRoot,
 };
+use crate::user_diagnostics::report::{self, Stage};
 use encrypted_generation_domain::{
     canonical_generation_object_key, inspect_generation_metadata_prelude, open_generation_streaming,
 };
 use profile_platform_primitives::{DeviceId, GenerationId, ProfileId, TenantId};
 use std::fs;
 use std::io::{Seek, SeekFrom};
+use std::time::Instant;
 
 const LOWER_HEX: &[u8; 16] = b"0123456789abcdef";
 
@@ -404,6 +406,7 @@ where
         &mut witnessed,
         downloader,
     )?;
+    let comparison_started = Instant::now();
     let prelude = witnessed
         .authenticated_prelude
         .ok_or(Error::InvalidLocalEvidence)?;
@@ -456,6 +459,7 @@ where
     let released = lock.release().map_err(|_| Error::Local);
     let digest = checked?;
     released?;
+    report::record_generation_phase(Stage::SyncColdCompare, comparison_started);
     Ok((digest, prelude))
 }
 
@@ -707,6 +711,7 @@ where
             }
         }
     };
+    let opening_started = Instant::now();
     let prelude = ciphertext
         .read_descriptor_verified_metadata_prelude()
         .map_err(|_| prewrite(PreWrite::MetadataMismatch))?;
@@ -757,6 +762,8 @@ where
     plaintext
         .seek(SeekFrom::Start(0))
         .map_err(|_| Error::Local)?;
+    report::record_generation_phase(Stage::GenerationAeadOpen, opening_started);
+    let materialization_started = Instant::now();
     let digest = encode_sha256(capability.container_digest());
     if let Some(workspace) = incomplete_local {
         // No original native bytes may be replaced. Recover just the sidecar
@@ -853,6 +860,7 @@ where
     // Close the only transient plaintext handle. It is never a named,
     // persistent recovery artifact; the OS owns removal on every exit path.
     drop(plaintext);
+    report::record_generation_phase(Stage::GenerationNativeMaterialize, materialization_started);
     Ok(())
 }
 
