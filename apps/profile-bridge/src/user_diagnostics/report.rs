@@ -875,10 +875,7 @@ mod tests {
         ] {
             let encoded = serde_json::to_string(&stage)?;
             assert_eq!(encoded, format!("\"{wire_name}\""));
-            assert_eq!(
-                serde_json::from_str::<Stage>(&encoded)?,
-                stage
-            );
+            assert_eq!(serde_json::from_str::<Stage>(&encoded)?, stage);
         }
         assert!(serde_json::from_str::<Stage>("\"GENERATION_OBJECT_URL\"").is_err());
         Ok(())
