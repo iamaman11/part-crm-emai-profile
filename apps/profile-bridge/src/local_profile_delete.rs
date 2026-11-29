@@ -1,8 +1,6 @@
 //! Exact, machine-confirmed terminal Profile cleanup in the existing local file owner.
 //! A browser URI is a request, never authorization to erase local native data.
-use crate::local_profile::{
-    LocalProfileError, MaterializationRoot, ProfileCurrentRemovalGuard,
-};
+use crate::local_profile::{LocalProfileError, MaterializationRoot, ProfileCurrentRemovalGuard};
 use crate::shipping_control_plane::{MachineHttpMethod, MachineHttpPort};
 use bridge_domain::BridgePortError;
 use control_plane_contract::profile_generation_api::{
@@ -768,7 +766,8 @@ mod tests {
         let generation = GenerationId::parse("generation_terminal_a_01")?;
         let other = ProfileId::parse("profile_terminal_active_b_01")?;
         let device = DeviceId::parse("device_terminal_a_b")?;
-        let a = root.create_profile_current(&target.tenant_id, &target.profile_id, &generation, 4)?;
+        let a =
+            root.create_profile_current(&target.tenant_id, &target.profile_id, &generation, 4)?;
         let b = root.create_profile_current(&target.tenant_id, &other, &generation, 4)?;
         fs::create_dir(a.path().join("user_data"))?;
         fs::write(a.path().join("user_data/cookies.sqlite"), b"terminal A")?;
@@ -796,23 +795,33 @@ mod tests {
         let target = intent()?;
         let generation = GenerationId::parse("generation_terminal_busy_a")?;
         let device = DeviceId::parse("device_terminal_busy_a")?;
-        let a = root.create_profile_current(&target.tenant_id, &target.profile_id, &generation, 4)?;
+        let a =
+            root.create_profile_current(&target.tenant_id, &target.profile_id, &generation, 4)?;
         fs::create_dir(a.path().join("user_data"))?;
         let cookie = a.path().join("user_data/cookies.sqlite");
         fs::write(&cookie, b"must survive active writer")?;
 
         let writer = BridgeWorkspaceLock::acquire(&a, &device, 1)?;
-        assert_eq!(cleanup_confirmed_current(&root, &target), Err(TerminalDeleteError::LocalBusy));
+        assert_eq!(
+            cleanup_confirmed_current(&root, &target),
+            Err(TerminalDeleteError::LocalBusy)
+        );
         assert_eq!(fs::read(&cookie)?, b"must survive active writer");
         writer.release()?;
 
         let sync = ClosedSyncAdmission::try_acquire(&a)?
             .ok_or("first A Sync admission unexpectedly unavailable")?;
-        assert_eq!(cleanup_confirmed_current(&root, &target), Err(TerminalDeleteError::LocalBusy));
+        assert_eq!(
+            cleanup_confirmed_current(&root, &target),
+            Err(TerminalDeleteError::LocalBusy)
+        );
         drop(sync);
 
         let installer = crate::local_profile::DeliveryActivationGuard::acquire(&root)?;
-        assert_eq!(cleanup_confirmed_current(&root, &target), Err(TerminalDeleteError::LocalBusy));
+        assert_eq!(
+            cleanup_confirmed_current(&root, &target),
+            Err(TerminalDeleteError::LocalBusy)
+        );
         drop(installer);
         assert_eq!(fs::read(&cookie)?, b"must survive active writer");
         cleanup_confirmed_current(&root, &target)?;
@@ -829,10 +838,14 @@ mod tests {
         let generation = GenerationId::parse("generation_terminal_legacy_a")?;
         let other = ProfileId::parse("profile_terminal_legacy_b")?;
         let device = DeviceId::parse("device_terminal_legacy")?;
-        let a = root.create_profile_current(&target.tenant_id, &target.profile_id, &generation, 4)?;
+        let a =
+            root.create_profile_current(&target.tenant_id, &target.profile_id, &generation, 4)?;
         let b = root.create_profile_current(&target.tenant_id, &other, &generation, 4)?;
         let b_writer = BridgeWorkspaceLock::acquire(&b, &device, 1)?;
-        assert_eq!(cleanup_confirmed_current(&root, &target), Err(TerminalDeleteError::LocalBusy));
+        assert_eq!(
+            cleanup_confirmed_current(&root, &target),
+            Err(TerminalDeleteError::LocalBusy)
+        );
         assert!(a.path().exists());
         b_writer.release()?;
         cleanup_confirmed_current(&root, &target)?;
@@ -851,13 +864,17 @@ mod tests {
         let generation = GenerationId::parse("generation_terminal_foreign_a")?;
         let other = ProfileId::parse("profile_terminal_native_b")?;
         let device = DeviceId::parse("device_terminal_foreign_b")?;
-        let a = root.create_profile_current(&target.tenant_id, &target.profile_id, &generation, 4)?;
+        let a =
+            root.create_profile_current(&target.tenant_id, &target.profile_id, &generation, 4)?;
         let b = root.create_profile_current(&target.tenant_id, &other, &generation, 4)?;
         BridgeWorkspaceLock::acquire(&a, &device, 1)?.release()?;
         fs::create_dir(b.path().join("user_data"))?;
         let native_lock = b.path().join("user_data/parent.lock");
         fs::write(&native_lock, b"live B")?;
-        let handle = fs::OpenOptions::new().read(true).share_mode(0).open(&native_lock)?;
+        let handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&native_lock)?;
         cleanup_confirmed_current(&root, &target)?;
         assert!(!a.path().exists());
         assert!(b.path().exists());
