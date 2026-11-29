@@ -1208,11 +1208,24 @@ jobs:
           checked=0
           while IFS= read -r -d '' workflow; do
             echo "actionlint: checking $workflow"
-            if timeout --signal=TERM --kill-after=5s 30s "$install_dir/actionlint" -no-color "$workflow"; then
+            actionlint_args=(-no-color)
+            if [[ "$workflow" == .github/workflows/d1-operator.yml ]]; then
+              actionlint_args+=(-verbose)
+            fi
+            if timeout --signal=TERM --kill-after=5s 30s "$install_dir/actionlint" "${actionlint_args[@]}" "$workflow"; then
               echo "actionlint: PASS $workflow"
             else
               status=$?
               echo "actionlint: FAILED or timed out for $workflow (exit $status)" >&2
+              if [[ "$workflow" == .github/workflows/d1-operator.yml && "$status" -eq 124 ]]; then
+                echo "actionlint diagnostic: run the same workflow without the optional ShellCheck integration"
+                if timeout --signal=TERM --kill-after=5s 15s "$install_dir/actionlint" -no-color -shellcheck= "$workflow"; then
+                  echo "actionlint diagnostic: core workflow checks PASS without ShellCheck"
+                else
+                  diagnostic_status=$?
+                  echo "actionlint diagnostic: core workflow checks failed or timed out (exit $diagnostic_status)" >&2
+                fi
+              fi
               exit "$status"
             fi
             checked=$((checked + 1))
