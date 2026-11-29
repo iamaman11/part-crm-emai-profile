@@ -2009,12 +2009,8 @@ mod windows {
             }
             Err(_) => return Err(ShippingCompositionError::SyncUnconfirmed),
         };
-        let confirmed = run_closed_sync_with_admission(
-            intent,
-            &binding,
-            &root,
-            &config.control_plane_origin,
-        )?;
+        let confirmed =
+            run_closed_sync_with_admission(intent, &binding, &root, &config.control_plane_origin)?;
         // The expensive optional cold GET must not hold the per-profile Sync
         // admission. The next Close can now commit without waiting for it.
         drop(sync_owner);
