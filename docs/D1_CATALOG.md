@@ -354,6 +354,17 @@ source, tree, target, prestate, policy or transaction identity changes, the atte
 fails closed and a new transaction requires a new explicit approval; the operator
 must never reinterpret an old approval as authorization for a replanned effect.
 
+The connected integration may record the owner's one-shot `apply` intent as a
+short, immutable OWNER comment **without** Cloudflare IDs, raw TransactionId or
+authorization JSON. The existing zero-input D1 Operator binds the routed
+intent only to one already completed/fresh Prepare transaction, derives the
+exact authorization **inside Actions**, and submits it to the existing Rust
+verifier and sole D1 executor. Early, edited, foreign, unrouted, stale or
+replayed intent fails closed; apply intent never prepares its own successor.
+A short OWNER refresh intent may similarly reference the already blocked
+predecessor internally without publishing its TransactionId. These are
+integration transports, not instructions for users to paste commands.
+
 Therefore:
 
 - manual assembly of manifest/repository/observation/transaction JSON for ordinary

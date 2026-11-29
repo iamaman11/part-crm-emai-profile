@@ -88,7 +88,7 @@ jobs:
           dispatch = trigger.split('\n  workflow_dispatch:', 1)[1]
           assert 'inputs:' not in dispatch, 'D1 operator must remain zero-input in GitHub UI'
           assert source.count('/dispatches') == 4, 'D1 operator dispatch surface drifted from exactly three natural-owner transitions'
-          assert 'D1_TRANSACTION_AUTHORIZATION_V1' in source
+          assert ('D1_TRANSACTION_' + 'AUTHORIZATION_V1') not in source, 'ordinary D1 authorization must not require public target IDs'
           assert 'd1-transaction-authorization' in source
           assert 'd1-transaction-verify' in source
           assert 'd1-executor-admission-' in source
@@ -113,22 +113,22 @@ jobs:
           observed_noop = "observed_planned = observed['planned_migrations']"
           prepare_dispatch = 'candidate = dispatch_' + 'prepare_and_wait(observed)'
           barrier_marker = '# PREPARED_PREDECESSOR_REQUIRES_' + 'EXPLICIT_REFRESH'
-          auth_marker = '# NONCURRENT_AUTHORIZATION_IS_' + 'PROVENANCE'
-          auth_subject_filter = "if intent.get('transaction_id') != tx.get(" + "'transaction_id'):"
           assert observed_noop in source, 'fresh PREPARE_READY empty-plan disposition must be explicit'
           assert source.index(observed_noop) < source.index(prepare_dispatch), 'fresh empty plan must stop before canonical Prepare transaction rendering'
           assert source.count(prepare_dispatch) == 1, 'one operator invocation may mint at most one fresh Prepare transaction'
           assert source.count(barrier_marker) == 2, 'executor and stale/source-drift predecessor origins must both terminate behind explicit refresh barrier'
-          assert source.count(auth_marker) == 1, 'authorization for another transaction must be non-current provenance'
+          assert "if APPLY_COMMENT_ID:" in source, 'ordinary authorization requires exact routed owner intent'
           assert 'requested_refresh != predecessor_transaction_id' in source, 'refresh intent must bind exact predecessor TransactionId'
           assert 'D1_OPERATOR_STATE=REFRESH_REQUIRED' in source, 'ordinary blocked predecessor must emit terminal REFRESH_REQUIRED'
-          assert 'Resolve one-shot OWNER predecessor refresh intent' in source
+          assert '- name: Resolve one-shot OWNER refresh or apply intent' in source
           assert 'CURRENT_OPERATOR_RUN_ID' in source and 'D1 operator comment transport / issue_comment /' in source
+          assert "text == '/d1 apply'" in source and 'D1_APPLY_COMMENT_ID' in source
+          assert "text == '/d1 refresh'" in source and 'D1_SHORT_REFRESH_COMMENT_ID' in source
           assert 'REFRESH_STALE_TRANSACTION_ID' in source, 'predecessor refresh intent must be derived from durable OWNER transport'
           assert "reason in {'STALE_OBSERVATION', 'SOURCE_TREE_TRANSACTION_DRIFT'}" in source, 'stale and source/tree drift must both become refresh barriers'
           assert "epoch(run['created_at']) > prepare_epoch" in source, 'an Executor attempt after Prepare must become a refresh barrier rather than mint a successor automatically'
           assert "and run.get('head_sha') == SOURCE" not in source.split('def resolve_transaction_state():', 1)[1].split('def wait_for_dispatched_run', 1)[0], 'predecessor resolution must survive protected-main source changes'
-          assert auth_subject_filter in source, 'authorization discovery must first bind to the current transaction id'
+          assert "'transaction_id': tx['transaction_id']" in source, 'typed authorization must bind exact prepared transaction identity'
           assert "'planned_migrations': planned" in source and "'preflight_ref': preflight_ref" in source, 'fresh observation must transport typed no-op evidence'
           forbidden_rejected_index = 'latest = rejected' + '[0]'
           assert forbidden_rejected_index not in source, 'authorization rejection-set policy must not live in workflow ordering'
@@ -148,7 +148,8 @@ jobs:
           operator = ast.parse(textwrap.dedent(blocks[-1].split(terminator, 1)[0]))
           selected = {'TypedStop', 'latest_executor_epoch', 'transaction_artifact',
                       'resolve_transaction_state', 'extract_target_manifest', 'build_prepare_payload',
-                      'collect_observation', 'fresh_observation'}
+                      'collect_observation', 'fresh_observation', 'valid_authorizations',
+                      'invalid_authorization_reference', 'valid_short_refresh_intent'}
           definitions = [node for node in operator.body
                          if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in selected]
           assert len(definitions) == len(selected)
@@ -296,6 +297,78 @@ jobs:
           else:
               raise AssertionError('blocked preparation acquired new transaction admission')
           print('Actual post-state facts and blocked new-prepare separation PASS')
+          # Exercise the actual private typed authorization adapter. No public
+          # issue comment contains Cloudflare target IDs or a TransactionId.
+          from types import SimpleNamespace
+          apply_comment = {'id': 55, 'body': '/d1 apply', 'author_association': 'OWNER',
+                           'user': {'login': 'owner'}, 'created_at': 1600, 'updated_at': 1600,
+                           'issue_url': 'https://api.github.com/repos/owner/repository/issues/870',
+                           'html_url': 'https://github.com/owner/repository/issues/870#issuecomment-55'}
+          refresh_comment = dict(apply_comment, id=56, body='/d1 refresh',
+                                 html_url='https://github.com/owner/repository/issues/870#issuecomment-56')
+          prepared = {'id': 101, 'status': 'completed', 'conclusion': 'success', 'updated_at': 1500}
+          operator_run = {'created_at': 1650}
+          transaction = {'transaction_id': 'b' * 64, 'transaction_plan': {
+              'target': {'environment': 'staging', 'account_id': 'account',
+                         'database_id': 'database', 'database_name': 'catalog'},
+              'phase': 'ORDINARY', 'allowed_provider_effects': ['D1_MIGRATIONS_APPLY_EXACT_PLAN'],
+              'observed_at_unix_seconds': 1200}}
+          candidate = {'transaction': transaction, 'run_id': 101, 'fresh_until': 1900}
+          bindings['APPLY_COMMENT_ID'] = '55'
+          bindings['SHORT_REFRESH_COMMENT_ID'] = '56'
+          bindings['REPO'] = 'owner/repository'
+          bindings['AUTH_TOOL'] = 'typed-authorization'
+          bindings['GITHUB_RUN_ID'] = '202'
+          bindings['os'] = SimpleNamespace(environ={'GITHUB_RUN_ID': '202'})
+          bindings['epoch'] = int
+          bindings['compact'] = lambda value: json.dumps(value, sort_keys=True, separators=(',', ':'))
+          def apply_gh(endpoint):
+              if endpoint.endswith('/comments?per_page=100&page=1'):
+                  return []
+              if endpoint.endswith('/comments/55'):
+                  return apply_comment
+              if endpoint.endswith('/comments/56'):
+                  return refresh_comment
+              if endpoint.endswith('/actions/runs/101'):
+                  return prepared
+              if endpoint.endswith('/actions/runs/202'):
+                  return operator_run
+              raise AssertionError('unexpected GitHub authority read: ' + endpoint)
+          bindings['gh_json'] = apply_gh
+          def authorize_fixture(args, **kwargs):
+              authorization = json.loads(Path(args[args.index('--authorization-json') + 1]).read_text())
+              assert authorization['transaction_id'] == transaction['transaction_id']
+              assert authorization['target'] == transaction['transaction_plan']['target']
+              assert authorization['authorized_provider_effects'] == ['D1_MIGRATIONS_APPLY_EXACT_PLAN']
+              assert authorization['authorization_reference'] == apply_comment['html_url']
+              return SimpleNamespace(returncode=0, stdout=json.dumps({
+                  'status': 'AUTHORIZATION_VERIFIED', 'transaction_id': transaction['transaction_id'],
+                  'authorization_digest': 'c' * 64}))
+          bindings['shell'] = authorize_fixture
+          check_apply = bindings['valid_authorizations']
+          assert len(check_apply(candidate, 870)['valid']) == 1
+          for changed in ({'author_association': 'NONE'}, {'updated_at': 1601},
+                          {'created_at': 1499, 'updated_at': 1499},
+                          {'created_at': 1651, 'updated_at': 1651},
+                          {'body': '/d1 operator'}, {'issue_url': 'wrong-issue'}):
+              original = dict(apply_comment)
+              apply_comment.update(changed)
+              outcome = check_apply(candidate, 870)
+              assert not outcome['valid'] and len(outcome['rejected']) == 1
+              apply_comment.clear()
+              apply_comment.update(original)
+          check_refresh = bindings['valid_short_refresh_intent']
+          assert check_refresh({'run_id': 101}, 870) is True
+          for changed in ({'author_association': 'NONE'}, {'updated_at': 1601},
+                          {'created_at': 1499, 'updated_at': 1499},
+                          {'created_at': 1651, 'updated_at': 1651},
+                          {'body': '/d1 apply'}, {'issue_url': 'wrong-issue'}):
+              original = dict(refresh_comment)
+              refresh_comment.update(changed)
+              must_stop(lambda: check_refresh({'run_id': 101}, 870), 'OWNER refresh intent is not bound')
+              refresh_comment.clear()
+              refresh_comment.update(original)
+          print('Exact OWNER apply authorization: bound, edited, foreign, early and late proof PASS')
           PY
 
       - name: Exercise typed transaction, admission, execution-control, and outcome adapters
@@ -344,7 +417,7 @@ jobs:
           test -x tools/opsctl/target/debug/examples/d1-operator-outcome
           python scripts/d1-prepare.py self-test
 
-      - name: Resolve one-shot OWNER predecessor refresh intent
+      - name: Resolve one-shot OWNER refresh or apply intent
         env:
           SOURCE_SHA: ${{ github.sha }}
           CURRENT_OPERATOR_RUN_ID: ${{ github.run_id }}
@@ -404,6 +477,12 @@ jobs:
                   if text == '/d1 operator':
                       commands.append((created, int(comment['id']), 'operator', ''))
                       continue
+                  if text == '/d1 apply':
+                      commands.append((created, int(comment['id']), 'operator_apply', ''))
+                      continue
+                  if text == '/d1 refresh':
+                      commands.append((created, int(comment['id']), 'operator_refresh_current', ''))
+                      continue
                   match = re.fullmatch(r'/d1 operator-refresh ([0-9a-f]{64})', text or '')
                   if match is not None:
                       commands.append((created, int(comment['id']), 'operator_refresh', match.group(1)))
@@ -412,10 +491,12 @@ jobs:
               page += 1
 
           requested = ''
+          apply_comment_id = ''
+          short_refresh_comment_id = ''
           if commands:
               commands.sort(reverse=True)
               created, comment_id, kind, transaction_id = commands[0]
-              if kind == 'operator_refresh':
+              if kind in ('operator_refresh', 'operator_apply', 'operator_refresh_current'):
                   expected_title = f'D1 operator comment transport / issue_comment / {comment_id} / {source}'
                   routes_doc = gh(f'repos/{repo}/actions/workflows/d1-operator-comment-router.yml/runs?event=issue_comment&branch=main&per_page=100')
                   routes = [run for run in (routes_doc.get('workflow_runs') or [])
@@ -434,11 +515,20 @@ jobs:
                               and epoch(run['created_at']) >= epoch(route['created_at']) - 5]
                   earliest.sort(key=lambda run: (epoch(run['created_at']), int(run.get('run_number') or 0), int(run['id'])))
                   if earliest and int(earliest[0]['id']) == current_run_id:
-                      requested = transaction_id
+                      if kind == 'operator_refresh':
+                          requested = transaction_id
+                      elif kind == 'operator_apply':
+                          apply_comment_id = str(comment_id)
+                      else:
+                          short_refresh_comment_id = str(comment_id)
 
           with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as handle:
               handle.write(f'REFRESH_STALE_TRANSACTION_ID={requested}\n')
+              handle.write(f'D1_APPLY_COMMENT_ID={apply_comment_id}\n')
+              handle.write(f'D1_SHORT_REFRESH_COMMENT_ID={short_refresh_comment_id}\n')
           print(f'D1_REFRESH_INTENT={requested or "NONE"}')
+          print(f'D1_APPLY_INTENT={"PRESENT" if apply_comment_id else "NONE"}')
+          print(f'D1_SHORT_REFRESH_INTENT={"PRESENT" if short_refresh_comment_id else "NONE"}')
           PY_REFRESH
 
       - name: Resolve, prepare, stop for authorization, or reconcile sole executor
@@ -474,6 +564,12 @@ jobs:
           REQUESTED_REFRESH = os.environ.get('REFRESH_STALE_TRANSACTION_ID', '').strip()
           if REQUESTED_REFRESH and re.fullmatch(r'[0-9a-f]{64}', REQUESTED_REFRESH) is None:
               raise SystemExit('predecessor refresh intent must be empty or one exact 64-hex TransactionId')
+          APPLY_COMMENT_ID = os.environ.get('D1_APPLY_COMMENT_ID', '').strip()
+          if APPLY_COMMENT_ID and re.fullmatch(r'[1-9][0-9]*', APPLY_COMMENT_ID) is None:
+              raise SystemExit('owner apply intent must refer to one exact positive comment id')
+          SHORT_REFRESH_COMMENT_ID = os.environ.get('D1_SHORT_REFRESH_COMMENT_ID', '').strip()
+          if SHORT_REFRESH_COMMENT_ID and re.fullmatch(r'[1-9][0-9]*', SHORT_REFRESH_COMMENT_ID) is None:
+              raise SystemExit('owner refresh intent must refer to one exact positive comment id')
 
           class TypedStop(Exception):
               def __init__(self, kind, message, owner_diagnostic=None, evidence_refs=None):
@@ -971,74 +1067,82 @@ jobs:
                   'detail': detail,
               }
 
+          def valid_short_refresh_intent(barrier, issue):
+              if not SHORT_REFRESH_COMMENT_ID:
+                  return False
+              comment = gh_json(f'repos/{REPO}/issues/comments/{SHORT_REFRESH_COMMENT_ID}')
+              prepare_run = gh_json(f'repos/{REPO}/actions/runs/{barrier["run_id"]}')
+              operator_run = gh_json(f'repos/{REPO}/actions/runs/{os.environ["GITHUB_RUN_ID"]}')
+              created = epoch(comment['created_at'])
+              if (comment.get('body') != '/d1 refresh'
+                      or comment.get('author_association') != 'OWNER'
+                      or (comment.get('user') or {}).get('login') != REPO.split('/')[0]
+                      or comment.get('created_at') != comment.get('updated_at')
+                      or comment.get('issue_url') != f'https://api.github.com/repos/{REPO}/issues/{issue}'
+                      or int(prepare_run.get('id') or 0) != barrier['run_id']
+                      or prepare_run.get('status') != 'completed' or prepare_run.get('conclusion') != 'success'
+                      or created <= epoch(prepare_run['updated_at'])
+                      or created > epoch(operator_run['created_at'])):
+                  raise SystemExit('OWNER refresh intent is not bound after the exact prepared predecessor and before this operator')
+              return True
+
           def valid_authorizations(candidate, issue):
               tx = candidate['transaction']
               now = int(time.time())
               found = []
               rejected = []
-              page = 1
-              while True:
-                  comments = gh_json(f'repos/{REPO}/issues/{issue}/comments?per_page=100&page={page}')
-                  if not isinstance(comments, list):
-                      raise SystemExit('stage issue comments response is not a list')
-                  for comment in comments:
-                      if comment.get('author_association') != 'OWNER' or comment.get('created_at') != comment.get('updated_at'):
-                          continue
-                      body = comment.get('body')
-                      if not isinstance(body, str):
-                          continue
-                      parts = body.strip().splitlines()
-                      if not parts or parts[0] != 'D1_TRANSACTION_AUTHORIZATION_V1':
-                          continue
-                      if len(parts) != 2:
-                          continue
-                      try:
-                          intent = json.loads(parts[1])
-                      except json.JSONDecodeError:
-                          continue
-                      if not isinstance(intent, dict):
-                          continue
-                      if intent.get('transaction_id') != tx.get('transaction_id'):
-                          # NONCURRENT_AUTHORIZATION_IS_PROVENANCE
-                          continue
-                      if compact(intent) != parts[1]:
-                          rejected.append(invalid_authorization_reference(comment, 'authorization intent is not one canonical compact JSON object'))
-                          continue
-                      issued = intent.get('issued_at_unix_seconds')
-                      expires = intent.get('expires_at_unix_seconds')
-                      if not isinstance(issued, int) or not isinstance(expires, int):
-                          rejected.append(invalid_authorization_reference(comment, 'authorization validity fields must be integers'))
-                          continue
-                      created = epoch(comment['created_at'])
-                      if created < issued or created > expires:
-                          rejected.append(invalid_authorization_reference(comment, 'authorization comment was recorded outside its declared validity window'))
-                          continue
-                      authorization = dict(intent)
-                      authorization['authorization_reference'] = comment.get('html_url')
-                      canonical = compact(authorization)
-                      with tempfile.TemporaryDirectory(prefix='d1-authorization-') as directory:
-                          tx_path = Path(directory) / 'transaction.json'
-                          auth_path = Path(directory) / 'authorization.json'
-                          tx_path.write_text(json.dumps(tx, sort_keys=True, indent=2) + '\n', encoding='utf-8')
-                          auth_path.write_text(canonical + '\n', encoding='utf-8')
-                          process = shell([str(AUTH_TOOL), '--transaction-json', str(tx_path), '--authorization-json', str(auth_path),
-                                           '--evaluated-at-unix-seconds', str(now)], check=False)
-                      if process.returncode != 0:
-                          diagnostic = typed_owner_diagnostic(process, {'INVALID_AUTHORIZATION', 'STALE_AUTHORIZATION'})
-                          rejected.append({'diagnostic': diagnostic,
-                                           'reason_code': diagnostic['reason_code'],
-                                           'authorization_reference': authorization['authorization_reference'],
-                                           'created_epoch': created,
-                                           'detail': diagnostic.get('summary')})
-                          continue
-                      binding = json.loads(process.stdout)
-                      if binding.get('status') != 'AUTHORIZATION_VERIFIED' or binding.get('transaction_id') != tx.get('transaction_id'):
-                          raise SystemExit('authorization natural owner returned an invalid success binding')
-                      found.append({'authorization_json': canonical, 'authorization_digest': binding.get('authorization_digest'),
-                                    'authorization_reference': authorization['authorization_reference'], 'created_epoch': created})
-                  if len(comments) < 100:
-                      break
-                  page += 1
+              def admit(intent, reference, created):
+                  authorization = dict(intent)
+                  authorization['authorization_reference'] = reference
+                  canonical = compact(authorization)
+                  with tempfile.TemporaryDirectory(prefix='d1-authorization-') as directory:
+                      tx_path = Path(directory) / 'transaction.json'
+                      auth_path = Path(directory) / 'authorization.json'
+                      tx_path.write_text(json.dumps(tx, sort_keys=True, indent=2) + '\n', encoding='utf-8')
+                      auth_path.write_text(canonical + '\n', encoding='utf-8')
+                      process = shell([str(AUTH_TOOL), '--transaction-json', str(tx_path), '--authorization-json', str(auth_path),
+                                       '--evaluated-at-unix-seconds', str(now)], check=False)
+                  if process.returncode != 0:
+                      diagnostic = typed_owner_diagnostic(process, {'INVALID_AUTHORIZATION', 'STALE_AUTHORIZATION'})
+                      rejected.append({'diagnostic': diagnostic,
+                                       'reason_code': diagnostic['reason_code'],
+                                       'authorization_reference': reference,
+                                       'created_epoch': created,
+                                       'detail': diagnostic.get('summary')})
+                      return
+                  binding = json.loads(process.stdout)
+                  if binding.get('status') != 'AUTHORIZATION_VERIFIED' or binding.get('transaction_id') != tx.get('transaction_id'):
+                      raise SystemExit('authorization natural owner returned an invalid success binding')
+                  found.append({'authorization_json': canonical, 'authorization_digest': binding.get('authorization_digest'),
+                                'authorization_reference': reference, 'created_epoch': created})
+              if APPLY_COMMENT_ID:
+                  comment = gh_json(f'repos/{REPO}/issues/comments/{APPLY_COMMENT_ID}')
+                  prepare_run = gh_json(f'repos/{REPO}/actions/runs/{candidate["run_id"]}')
+                  operator_run = gh_json(f'repos/{REPO}/actions/runs/{os.environ["GITHUB_RUN_ID"]}')
+                  created = epoch(comment['created_at'])
+                  reference = comment.get('html_url')
+                  invalid = (comment.get('body') != '/d1 apply'
+                             or comment.get('author_association') != 'OWNER'
+                             or (comment.get('user') or {}).get('login') != REPO.split('/')[0]
+                             or comment.get('created_at') != comment.get('updated_at')
+                             or comment.get('issue_url') != f'https://api.github.com/repos/{REPO}/issues/{issue}'
+                             or prepare_run.get('status') != 'completed' or prepare_run.get('conclusion') != 'success'
+                             or int(prepare_run.get('id') or 0) != candidate['run_id']
+                             or created <= epoch(prepare_run['updated_at'])
+                             or created > epoch(operator_run['created_at'])
+                             or created < tx['transaction_plan']['observed_at_unix_seconds']
+                             or created > candidate['fresh_until'])
+                  if invalid:
+                      rejected.append(invalid_authorization_reference(comment, 'OWNER apply intent is not bound after the exact completed Prepare and before this operator'))
+                  else:
+                      plan = tx['transaction_plan']
+                      admit({'schema_version': 1, 'transaction_id': tx['transaction_id'],
+                             'target': plan['target'], 'phase': plan['phase'],
+                             'authorized_provider_effects': plan['allowed_provider_effects'],
+                             'issued_at_unix_seconds': created,
+                             'expires_at_unix_seconds': candidate['fresh_until'],
+                             'observation_fresh_until_unix_seconds': candidate['fresh_until']},
+                            reference, created)
               found.sort(key=lambda item: (item['created_epoch'], item['authorization_reference']))
               rejected.sort(key=lambda item: (item['created_epoch'], item['authorization_reference'] or ''), reverse=True)
               return {'valid': found, 'rejected': rejected}
@@ -1302,6 +1406,8 @@ jobs:
                   predecessor_transaction_id = barrier['transaction'].get('transaction_id')
                   if not isinstance(predecessor_transaction_id, str) or re.fullmatch(r'[0-9a-f]{64}', predecessor_transaction_id) is None:
                       raise SystemExit('blocked predecessor lost exact typed TransactionId')
+                  if valid_short_refresh_intent(barrier, issue):
+                      requested_refresh = predecessor_transaction_id
                   if requested_refresh != predecessor_transaction_id:
                       outcome = emit_outcome(
                           'REFRESH_REQUIRED',
@@ -1317,12 +1423,12 @@ jobs:
                                          f"- Barrier cause: `{cause}`\n- Requested refresh TransactionId: `{refresh_detail}`\n"
                                          f"- Typed outcome: `{outcome['outcome']}`\n"
                                          '- Observation dispatch: `NO`\n- Prepare dispatch: `NO`\n- Executor dispatch: `NO`\n- Provider mutation: `NO`\n'
-                                         f'- Required next action: `/d1 operator-refresh {predecessor_transaction_id}`\n',
+                                         '- Required next action: obtain one new OWNER refresh intent through the connected integration; no ID transcription.\n',
                                          encoding='utf-8')
                       print(f"D1_OPERATOR_STATE=REFRESH_REQUIRED transaction_id={predecessor_transaction_id} cause={cause} refresh_required=true issue={issue}")
                       raise SystemExit(1)
                   candidate = None
-              elif requested_refresh:
+              elif requested_refresh or SHORT_REFRESH_COMMENT_ID:
                   outcome = emit_outcome('REPLAY_OR_NOOP', issue, candidate)
                   SUMMARY.write_text('# D1 predecessor refresh is not applicable\n\n'
                                      f"- Current stage issue: `#{issue}`\n- Requested predecessor TransactionId: `{requested_refresh}`\n"
@@ -1334,6 +1440,12 @@ jobs:
                   raise SystemExit(0)
 
               if candidate is None:
+                  if APPLY_COMMENT_ID:
+                      emit_outcome('NO_AUTHORIZATION', issue)
+                      SUMMARY.write_text('# D1 apply intent requires an already prepared immutable transaction\n\n'
+                                         '- No Observe, Prepare, Executor or provider mutation was dispatched.\n',
+                                         encoding='utf-8')
+                      raise SystemExit(1)
                   observed = fresh_observation()
                   observed_planned = observed['planned_migrations']
                   if observed_planned == []:
@@ -1369,7 +1481,7 @@ jobs:
                                      f"- Prepare run: `{candidate['run_id']}` attempt `{candidate['run_attempt']}`\n"
                                      f"- Fresh until unix: `{candidate['fresh_until']}`\n- Typed outcome: `{outcome['outcome']}`\n"
                                      + refresh_line
-                                     + '- Provider mutation: `NO`\n- Next: record one exact transaction authorization in the CURRENT stage issue, then run this workflow once.\n',
+                                     + '- Provider mutation: `NO`\n- Next: connected integration records one short OWNER approval and dispatches this operator; do not paste identifiers or JSON.\n',
                                      encoding='utf-8')
                   print(f"D1_OPERATOR_STATE=AUTHORIZATION_REQUIRED transaction_id={tx['transaction_id']} issue={issue}")
                   raise SystemExit(0)

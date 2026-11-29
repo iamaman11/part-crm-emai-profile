@@ -246,9 +246,16 @@ jobs:
               'observation_fresh_until_unix_seconds': value['observation_fresh_until_unix_seconds'],
           }
           intent_canonical = json.dumps(intent, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
-          expected_body = f'D1_TRANSACTION_AUTHORIZATION_V1\n{intent_canonical}'
+          if os.environ['OPERATION_MODE'] == 'migration':
+              # Ordinary owner intent is deliberately free of public provider
+              # identifiers. The operator has already derived the exact typed
+              # envelope from the immutable prepared transaction; recheck its
+              # one-shot temporal provenance before accepting the dispatch.
+              expected_body = '/d1 apply'
+          else:
+              expected_body = f'D1_TRANSACTION_AUTHORIZATION_V1\n{intent_canonical}'
           if not isinstance(comment.get('body'), str) or comment['body'].strip() != expected_body:
-              raise SystemExit('authorization reference comment body does not contain the exact constructible transaction intent')
+              raise SystemExit('authorization reference comment body is not the exact mode-specific OWNER intent')
           if comment.get('html_url') != meta['authorization_reference']:
               raise SystemExit('authorization reference URL does not equal fetched comment html_url')
           expected_issue_url = f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}/issues/{meta['issue_number']}"
@@ -256,6 +263,8 @@ jobs:
               raise SystemExit('authorization comment issue provenance drifted')
           if comment.get('author_association') != 'OWNER':
               raise SystemExit('transaction authorization must be recorded by repository OWNER')
+          if (comment.get('user') or {}).get('login') != os.environ['GITHUB_REPOSITORY'].split('/')[0]:
+              raise SystemExit('transaction authorization OWNER login does not match repository owner')
           created_at = comment.get('created_at')
           updated_at = comment.get('updated_at')
           if not isinstance(created_at, str) or updated_at != created_at:
@@ -267,6 +276,23 @@ jobs:
               raise SystemExit('authorization timestamps must be integers')
           if created_epoch < issued_at or created_epoch > expires_at:
               raise SystemExit('authorization comment must be durably recorded inside its declared validity window')
+          if os.environ['OPERATION_MODE'] == 'migration':
+              if created_epoch != issued_at:
+                  raise SystemExit('short OWNER apply must bind issued_at to its immutable comment creation')
+              import subprocess
+              prepare_run_id = os.environ['PREPARED_TRANSACTION_RUN_ID']
+              prepare = subprocess.run(
+                  ['gh', 'api', f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{prepare_run_id}"],
+                  text=True, capture_output=True, check=True,
+              )
+              prepared = json.loads(prepare.stdout)
+              if (str(prepared.get('id')) != prepare_run_id
+                      or prepared.get('path') != '.github/workflows/d1-migration-prepare.yml'
+                      or prepared.get('head_sha') != os.environ['SOURCE_SHA']
+                      or int(prepared.get('run_attempt') or 0) != int(os.environ['PREPARED_TRANSACTION_RUN_ATTEMPT'])
+                      or prepared.get('status') != 'completed' or prepared.get('conclusion') != 'success'
+                      or created_epoch <= int(datetime.fromisoformat(prepared['updated_at'].replace('Z', '+00:00')).timestamp())):
+                  raise SystemExit('short OWNER apply must follow one exact completed protected-main Prepare')
           PY
 
           expected_title="D1 authorization=$AUTHORIZATION_DIGEST"

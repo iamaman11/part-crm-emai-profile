@@ -387,6 +387,10 @@ async function validateExecutor(text, root = ROOT) {
     'test "$MUTATION_AUTHORIZED" = "true"',
     AUTH_PROVENANCE_STEP, AUTH_DIGEST_MARKER, 'D1_TRANSACTION_AUTHORIZATION_V1',
     "comment.get('author_association') != 'OWNER'", 'display_title',
+    "os.environ['OPERATION_MODE'] == 'migration'", "expected_body = '/d1 apply'",
+    'created_epoch != issued_at', "prepared.get('path') != '.github/workflows/d1-migration-prepare.yml'",
+    "prepared.get('head_sha') != os.environ['SOURCE_SHA']",
+    "prepared.get('status') != 'completed' or prepared.get('conclusion') != 'success'",
   ]) {
     if (!authorizeBody.includes(marker)) fail(`preflight authorization lost fail-closed marker: ${marker}`);
   }
@@ -973,6 +977,16 @@ async function selfTest(text) {
   await expectRejected(
     'second remote apply',
     `${text}\n# npx --yes ${PINNED_WRANGLER} d1 migrations apply X --remote --experimental-provision=false --experimental-auto-create=false\n`,
+  );
+  await expectRejected(
+    'short OWNER intent not bound to its actual comment',
+    replaceFixture('short OWNER intent', text, "expected_body = '/d1 apply'", "expected_body = '/d1 operator'"),
+  );
+  await expectRejected(
+    'short OWNER intent missing exact prepared provenance',
+    replaceFixture('short OWNER prepare provenance', text,
+      "prepared.get('path') != '.github/workflows/d1-migration-prepare.yml'",
+      "prepared.get('path') != '.github/workflows/legacy-prepare.yml'"),
   );
   const operatorText = await readFile(path.join(ROOT, '.github/workflows/d1-operator.yml'), 'utf8');
   const extraInput = replaceFixture('retired executor input in operator', operatorText,

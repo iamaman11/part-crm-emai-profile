@@ -89,6 +89,8 @@ jobs:
           assert route_source.count('actions/workflows/d1-isolated-target-observation.yml/' + 'dispatches') == 2
           assert route_source.count('actions/workflows/d1-migration-executor.yml/' + 'dispatches') == 2
           assert "github.event.comment.body == '/d1 operator'" in route_source
+          assert "github.event.comment.body == '/d1 apply'" in route_source
+          assert "github.event.comment.body == '/d1 refresh'" in route_source
           assert "startsWith(github.event.comment.body, '/d1 operator-refresh ')" in route_source
           assert "github.event.comment.body == '/d1 reconstruction'" in route_source
           assert "startsWith(github.event.comment.body, '/d1 reconstruction-execute ')" in route_source
@@ -170,6 +172,8 @@ jobs:
       github.event.issue.state == 'open' &&
       (
         github.event.comment.body == '/d1 operator' ||
+        github.event.comment.body == '/d1 apply' ||
+        github.event.comment.body == '/d1 refresh' ||
         startsWith(github.event.comment.body, '/d1 operator-refresh ') ||
         github.event.comment.body == '/d1 reconstruction' ||
         startsWith(github.event.comment.body, '/d1 reconstruction-execute ') ||
@@ -213,6 +217,12 @@ jobs:
           refresh_stale_transaction_id = ''
           if body == '/d1 operator':
               kind = 'operator'
+              timestamp = ''
+          elif body == '/d1 apply':
+              kind = 'operator_apply'
+              timestamp = ''
+          elif body == '/d1 refresh':
+              kind = 'operator_refresh_current'
               timestamp = ''
           elif body == '/d1 reconstruction':
               kind = 'reconstruction'
@@ -292,7 +302,7 @@ jobs:
 
       - name: Dispatch zero-input standard D1 operator as repository owner
         if: >-
-          (env.D1_ROUTE_KIND == 'operator' || env.D1_ROUTE_KIND == 'operator_refresh') &&
+          (env.D1_ROUTE_KIND == 'operator' || env.D1_ROUTE_KIND == 'operator_refresh' || env.D1_ROUTE_KIND == 'operator_apply' || env.D1_ROUTE_KIND == 'operator_refresh_current') &&
           env.D1_ROUTE_ALREADY_HANDLED != 'true'
         env:
           GH_TOKEN: ${{ secrets.GH_ADMIN_OPERATOR_TOKEN }}
@@ -502,6 +512,10 @@ jobs:
             downstream='d1-operator.yml / main / zero inputs / owner actor'
           elif [ "$D1_ROUTE_KIND" = operator_refresh ]; then
             downstream="d1-operator.yml / main / zero inputs / refresh intent remains in immutable OWNER comment tx=$D1_REFRESH_STALE_TRANSACTION_ID"
+          elif [ "$D1_ROUTE_KIND" = operator_apply ]; then
+            downstream='d1-operator.yml / main / zero inputs / exact OWNER apply intent, typed authorization inside Actions'
+          elif [ "$D1_ROUTE_KIND" = operator_refresh_current ]; then
+            downstream='d1-operator.yml / main / zero inputs / exact OWNER refresh intent, predecessor resolved inside Actions'
           elif [ "$D1_ROUTE_KIND" = reconstruction ]; then
             downstream='d1-isolated-target-observation.yml / main / operation_mode=reconstruction / observer dispatches one credential-free Prepare'
           elif [ "$D1_ROUTE_KIND" = reconstruction_execute ]; then
@@ -522,7 +536,7 @@ jobs:
             echo "- already handled: \`$D1_ROUTE_ALREADY_HANDLED\`"
             echo '- one OWNER comment: at most one downstream dispatch'
             echo '- standard operator transport: zero machine inputs'
-            echo '- stale transaction: ordinary operator is terminal/no-effect; refresh requires exact /d1 operator-refresh <TransactionId>'
+            echo '- stale transaction: ordinary operator is terminal/no-effect; connected integration may route one short exact OWNER refresh intent'
             echo '- stale/failed operation: NO automatic Observe/Prepare retry; a new exact OWNER command is required'
             echo '- provider credentials in router: NO'
             echo '- provider mutation authority in router: NO'
