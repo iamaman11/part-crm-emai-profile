@@ -5,6 +5,9 @@ on:
     paths:
       - '.github/workflows/d1-isolated-target-observation.yml'
       - '.github/workflows/d1-operator.yml'
+      - 'scripts/d1-standard-operator.py'
+      - 'scripts/d1-standard-operator-intent.py'
+      - 'scripts/d1-standard-operator-contract.py'
       - 'scripts/d1-cloudflare-read.py'
       - 'scripts/d1-prepare.py'
       - 'scripts/deployment-identity-ar11.py'

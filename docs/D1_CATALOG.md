@@ -290,6 +290,10 @@ Canonical implementation owners are:
 - `.github/workflows/d1-operator.yml` — the zero-input standard operator-facing
   orchestration surface; it is thin transport/composition only and has no provider
   credential or migration-semantic ownership;
+- `scripts/d1-standard-operator.py`, `scripts/d1-standard-operator-intent.py`,
+  and `scripts/d1-standard-operator-contract.py` — the operator's exact Python
+  transport, OWNER-intent resolution, and positive/negative contract proof,
+  invoked by the workflow as short steps with unchanged provider boundaries;
 - `.github/workflows/d1-isolated-target-observation.yml` — read-only provider fact
   collection/qualification; observations are evidence inputs, never policy;
 - `.github/workflows/d1-migration-prepare.yml` plus `opsctl d1` — credential-free
@@ -354,6 +358,17 @@ source, tree, target, prestate, policy or transaction identity changes, the atte
 fails closed and a new transaction requires a new explicit approval; the operator
 must never reinterpret an old approval as authorization for a replanned effect.
 
+The connected integration may record the owner's one-shot `apply` intent as a
+short, immutable OWNER comment **without** Cloudflare IDs, raw TransactionId or
+authorization JSON. The existing zero-input D1 Operator binds the routed
+intent only to one already completed/fresh Prepare transaction, derives the
+exact authorization **inside Actions**, and submits it to the existing Rust
+verifier and sole D1 executor. Early, edited, foreign, unrouted, stale or
+replayed intent fails closed; apply intent never prepares its own successor.
+A short OWNER refresh intent may similarly reference the already blocked
+predecessor internally without publishing its TransactionId. These are
+integration transports, not instructions for users to paste commands.
+
 Therefore:
 
 - manual assembly of manifest/repository/observation/transaction JSON for ordinary
@@ -397,9 +412,9 @@ than a new checker layer:
   executor, exact authorization, sealed-plan consumption, fencing, receipt,
   provider-credential scoping, no post-authorization re-prepare, pinned Wrangler
   apply boundary and fail-closed recovery behavior;
-- `.github/workflows/d1-operator.yml` contains its own transport-only/zero-input
-  contract proof and exercises the typed transaction/admission/execution/outcome
-  adapters;
+- `.github/workflows/d1-operator.yml` invokes
+  `scripts/d1-standard-operator-contract.py` for its transport-only/zero-input
+  proof and exercises the typed transaction/admission/execution/outcome adapters;
 - the D1 fault/recovery harness and `opsctl d1` tests exercise positive and
   negative typed policy cases without unnecessary provider mutation.
 
