@@ -290,6 +290,10 @@ Canonical implementation owners are:
 - `.github/workflows/d1-operator.yml` — the zero-input standard operator-facing
   orchestration surface; it is thin transport/composition only and has no provider
   credential or migration-semantic ownership;
+- `scripts/d1-standard-operator.py`, `scripts/d1-standard-operator-intent.py`,
+  and `scripts/d1-standard-operator-contract.py` — the operator's exact Python
+  transport, OWNER-intent resolution, and positive/negative contract proof,
+  invoked by the workflow as short steps with unchanged provider boundaries;
 - `.github/workflows/d1-isolated-target-observation.yml` — read-only provider fact
   collection/qualification; observations are evidence inputs, never policy;
 - `.github/workflows/d1-migration-prepare.yml` plus `opsctl d1` — credential-free
@@ -408,9 +412,9 @@ than a new checker layer:
   executor, exact authorization, sealed-plan consumption, fencing, receipt,
   provider-credential scoping, no post-authorization re-prepare, pinned Wrangler
   apply boundary and fail-closed recovery behavior;
-- `.github/workflows/d1-operator.yml` contains its own transport-only/zero-input
-  contract proof and exercises the typed transaction/admission/execution/outcome
-  adapters;
+- `.github/workflows/d1-operator.yml` invokes
+  `scripts/d1-standard-operator-contract.py` for its transport-only/zero-input
+  proof and exercises the typed transaction/admission/execution/outcome adapters;
 - the D1 fault/recovery harness and `opsctl d1` tests exercise positive and
   negative typed policy cases without unnecessary provider mutation.
 

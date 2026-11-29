@@ -28,6 +28,9 @@ D1_CONTRACT = Path("docs/D1_CATALOG.md")
 D1_INDEX = Path("docs/INDEX.md")
 D1_PLAN = Path("tools/opsctl/src/d1/plan.rs")
 STANDARD_OPERATOR = Path(".github/workflows/d1-operator.yml")
+STANDARD_OPERATOR_ENGINE = Path("scripts/d1-standard-operator.py")
+STANDARD_OPERATOR_INTENT = Path("scripts/d1-standard-operator-intent.py")
+STANDARD_OPERATOR_CONTRACT = Path("scripts/d1-standard-operator-contract.py")
 COMMENT_ROUTER = Path(".github/workflows/d1-operator-comment-router.yml")
 READ_ONLY_OBSERVER = Path(".github/workflows/d1-isolated-target-observation.yml")
 MIGRATION_PREPARE = Path(".github/workflows/d1-migration-prepare.yml")
@@ -388,7 +391,21 @@ def check_operations_contract(root: Path) -> list[str]:
     contract = read_text(root, D1_CONTRACT, errors)
     index = read_text(root, D1_INDEX, errors)
     plan = read_text(root, D1_PLAN, errors)
-    operator = read_text(root, STANDARD_OPERATOR, errors)
+    operator_workflow = read_text(root, STANDARD_OPERATOR, errors)
+    operator_scripts = (
+        STANDARD_OPERATOR_ENGINE,
+        STANDARD_OPERATOR_INTENT,
+        STANDARD_OPERATOR_CONTRACT,
+    )
+    for script in operator_scripts:
+        command = f"python {script}"
+        if command not in operator_workflow:
+            errors.append(f"{STANDARD_OPERATOR}: missing exact operator script binding: {command}")
+        if operator_workflow.count(f"'{script}'") != 2:
+            errors.append(f"{STANDARD_OPERATOR}: operator script must trigger on PR and main: {script}")
+    operator = operator_workflow + "\n" + "\n".join(
+        read_text(root, script, errors) for script in operator_scripts
+    )
     executor = read_text(root, MIGRATION_EXECUTOR, errors)
 
     for marker in D1_CONTRACT_MARKERS:
@@ -438,6 +455,13 @@ def check_operations_contract(root: Path) -> list[str]:
             apply_owners.append(relative)
         if TIME_TRAVEL_RESTORE_EFFECT.search(text):
             restore_owners.append(relative)
+
+    # The standard operator keeps shell steps short; inspect its exact referenced
+    # source when checking the actual workflow-dispatch graph.
+    if STANDARD_OPERATOR in workflows:
+        workflows[STANDARD_OPERATOR] += "\n" + read_text(
+            root, STANDARD_OPERATOR_ENGINE, errors
+        )
 
     if apply_owners != [MIGRATION_EXECUTOR]:
         errors.append(
