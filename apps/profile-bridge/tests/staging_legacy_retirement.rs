@@ -196,7 +196,7 @@ mod tests {
         }
     }
 
-    fn fixture() -> Vec<u8> {
+    fn fixture() -> Result<Vec<u8>, serde_json::Error> {
         let sha = "a".repeat(64);
         serde_json::to_vec(&serde_json::json!({
             "schemaVersion": 1,
@@ -216,36 +216,41 @@ mod tests {
                 }
             }]
         }))
-        .expect("fixture")
     }
 
     #[test]
-    fn exact_manifest_rejects_foreign_tenant_and_duplicate_retirement() {
-        let bytes = fixture();
-        let foreign = TenantId::parse("tenant_foreign01").expect("tenant");
+    fn exact_manifest_rejects_foreign_tenant_and_duplicate_retirement()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let bytes = fixture()?;
+        let foreign = TenantId::parse("tenant_foreign01")?;
         assert!(parse_exact_manifest(&bytes, &foreign).is_err());
-        let tenant = TenantId::parse("tenant_test01").expect("tenant");
-        let mut document: serde_json::Value = serde_json::from_slice(&bytes).expect("JSON");
+        let tenant = TenantId::parse("tenant_test01")?;
+        let mut document: serde_json::Value = serde_json::from_slice(&bytes)?;
         let duplicated = document["entries"][0].clone();
         document["entries"]
             .as_array_mut()
-            .expect("entries")
+            .ok_or("missing entries")?
             .push(duplicated);
         assert!(
-            parse_exact_manifest(&serde_json::to_vec(&document).expect("JSON"), &tenant).is_err()
+            parse_exact_manifest(&serde_json::to_vec(&document)?, &tenant).is_err()
         );
-        document["entries"].as_array_mut().expect("entries").pop();
+        document["entries"]
+            .as_array_mut()
+            .ok_or("missing entries")?
+            .truncate(1);
         document["entries"][0]["request"]["currentGenerationId"] =
             document["entries"][0]["request"]["oldGenerationId"].clone();
         assert!(
-            parse_exact_manifest(&serde_json::to_vec(&document).expect("JSON"), &tenant).is_err()
+            parse_exact_manifest(&serde_json::to_vec(&document)?, &tenant).is_err()
         );
+        Ok(())
     }
 
     #[test]
-    fn exact_admission_stops_on_refusal_without_sending_later_objects() {
-        let tenant = TenantId::parse("tenant_test01").expect("tenant");
-        let manifest = parse_exact_manifest(&fixture(), &tenant).expect("manifest");
+    fn exact_admission_stops_on_refusal_without_sending_later_objects()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tenant = TenantId::parse("tenant_test01")?;
+        let manifest = parse_exact_manifest(&fixture()?, &tenant)?;
         let mut refusal = FakeTransport {
             calls: vec![],
             responses: vec![MachineHttpResponse::new(409, b"{}".to_vec())],
@@ -266,5 +271,6 @@ mod tests {
             Ok(1)
         );
         assert_eq!(accepted.calls.len(), 1);
+        Ok(())
     }
 }
