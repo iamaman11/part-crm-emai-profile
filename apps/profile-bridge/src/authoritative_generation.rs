@@ -358,7 +358,7 @@ where
 /// durable, CURRENT-bound proof and after signed PUT capabilities expire.
 /// Never opens or manages a browser, creates a cloud generation, or changes
 /// the original profile. The scratch root is removed on all return paths.
-#[cfg(all(windows, test))]
+#[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prove_cold_current_restore<C, D>(
     installed: &MaterializationRoot,
@@ -1588,6 +1588,57 @@ mod tests {
             fs::read(original.path().join("user_data/storage/state.bin"))?,
             b"changed-local-session"
         );
+        fixture.cleanup();
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cold_current_restore_refuses_unsynced_local_bytes_without_mutation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = Fixture::without_browser_identity()?;
+        let original = fixture.root.create_profile_current(
+            &fixture.tenant_id,
+            &fixture.profile_id,
+            &fixture.generation_id,
+            1,
+        )?;
+        fs::create_dir_all(original.path().join("user_data/storage"))?;
+        fs::write(original.path().join("prefs.js"), b"authoritative-prefs")?;
+        fs::write(
+            original.path().join("user_data/storage/state.bin"),
+            b"authoritative-state",
+        )?;
+        fs::write(
+            original.path().join("camoufox-config.json"),
+            &fixture.config_bytes,
+        )?;
+        fixture
+            .root
+            .update_profile_current_sync_base(&original, &fixture.generation_id, 2)?;
+        let dirty = original.path().join(".local-unsynced");
+        fs::write(&dirty, b"unconfirmed native edits")?;
+        let mut control = fixture.control();
+        let mut downloader = FakeStreamDownloader {
+            container: fixture.container.clone(),
+            calls: 0,
+        };
+        assert_eq!(
+            super::prove_cold_current_restore(
+                &fixture.root,
+                &fixture.tenant_id,
+                &fixture.profile_id,
+                &fixture.generation_id,
+                2,
+                &DeviceId::parse("device_cold_current_dirty")?,
+                12,
+                &mut control,
+                &mut downloader,
+            ),
+            Err(AuthoritativeGenerationMaterializationError::IncompleteLocalEvidence)
+        );
+        assert_eq!(fs::read(dirty)?, b"unconfirmed native edits");
+        assert_eq!(downloader.calls, 1);
         fixture.cleanup();
         Ok(())
     }

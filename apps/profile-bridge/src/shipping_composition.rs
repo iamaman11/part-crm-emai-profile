@@ -163,7 +163,7 @@ pub fn run_delivery_command(
 mod windows {
     use super::{ShippingCompositionError, ShippingDeliveryCommand};
     use crate::authoritative_generation::{
-        ensure_authoritative_current_with_cold_evidence,
+        ensure_authoritative_current_with_cold_evidence, prove_cold_current_restore,
         reconcile_closed_draft_with_confirmed_current,
         reconcile_closed_ready_with_confirmed_current,
     };
@@ -1772,8 +1772,6 @@ mod windows {
     }
 
     /// Retention is strictly optional and only follows a REAL cold Restore.
-    /// That Restore already read/decrypted/materialized signed R2 CURRENT;
-    /// no second 200-MiB GET or upload runs in the user's Sync hot path.
     /// Worker D1 owns exact admission; existing cron owns the eventual DELETE.
     /// If not admitted, keep old immutable R2 bytes; never delay local Open
     /// or revoke VERIFIED CURRENT on an optional cleanup failure.
@@ -1812,6 +1810,58 @@ mod windows {
             eprintln!("BRIDGE_COLD_CURRENT_RETIREMENT_DEFERRED");
         }
         matches!(result, Ok(true))
+    }
+
+    /// A confirmed ordinary Save does not itself prove that R2 CURRENT can be
+    /// recovered. Recover it independently into disposable local storage,
+    /// compare the full native BPGW snapshot to the closed saved workspace,
+    /// and use the SAME D1 cold-current retirement admission as a real Restore.
+    ///
+    /// This optional read-back runs only after the cloud Save receipt has been
+    /// recorded, never on a clean no-op Sync. It cannot alter the Save outcome,
+    /// the installed profile, CURRENT authority, or the Worker deletion owner.
+    /// The extra full GET has a real bandwidth/disk cost and must be measured
+    /// in STAGING before any separate Release/Capability Profile decision.
+    fn try_admit_retirement_after_confirmed_save(
+        intent: &crate::generation_initialization::InitialProfileOpen,
+        binding: &WindowsDeviceApplicationBinding,
+        root: &MaterializationRoot,
+        origin: &str,
+        workspace: &crate::local_profile::GenerationWorkspace,
+    ) {
+        let Some(generation) = workspace.base_generation_id() else {
+            return;
+        };
+        let version = workspace.profile_version();
+        let evidence = (|| -> Result<([u8; 32], Vec<u8>), ()> {
+            let application =
+                WindowsDeviceApplication::from_system(origin.to_owned(), binding.clone())
+                    .map_err(|_| ())?;
+            let mut control =
+                ControlPlaneCoordinator::for_local_current_restore(application.transport());
+            let reader = WindowsSignedGenerationObjectGet::from_system().map_err(|_| ())?;
+            let mut downloader = VerifiedGenerationObjectStreamDownloader::new(reader);
+            prove_cold_current_restore(
+                root,
+                &intent.tenant_id,
+                &intent.profile_id,
+                generation,
+                version,
+                binding.device_id(),
+                now().map_err(|_| ())?.value(),
+                &mut control,
+                &mut downloader,
+            )
+            .map_err(|_| ())
+        })();
+        match evidence {
+            Ok((digest, prelude)) => {
+                try_admit_retirement_after_cold_restore(
+                    intent, binding, origin, generation, version, digest, &prelude,
+                );
+            }
+            Err(()) => eprintln!("BRIDGE_COLD_CURRENT_RETIREMENT_PROOF_DEFERRED"),
+        }
     }
     fn wait_for_native_writer_release<E>(
         mut probe: impl FnMut() -> Result<bool, E>,
@@ -1958,7 +2008,7 @@ mod windows {
         let mut attempt = 0_u64;
         // A clean no-op invocation must not re-download an entire encrypted
         // CURRENT merely to retry optional retirement. Only this invocation's
-        // verified Save may authorize the independent cold proof.
+        // confirmed Save may initiate an independent cold proof.
         let mut saved_in_this_sync = false;
         loop {
             let workspace = root
@@ -1985,8 +2035,9 @@ mod windows {
                         Cause::None,
                         0,
                     );
-                    // Optional predecessor retirement waits for a future actual
-                    // cold Restore, not a redundant full R2 GET in Sync.
+                    try_admit_retirement_after_confirmed_save(
+                        intent, binding, root, origin, &workspace,
+                    );
                 }
                 return Ok(());
             }
