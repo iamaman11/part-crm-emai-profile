@@ -3003,9 +3003,13 @@ mod windows {
                 status: InitialProfileStatus::Ready,
             };
             eprintln!("R6_STAGING_EXACT_CLOSED_SYNC_STARTED");
-            let confirmed =
-                run_closed_sync_with_admission(&intent, &binding, &root, "https://staging.alegria.by")?
-                    .ok_or("dirty closed STAGING test did not confirm a new Save")?;
+            let confirmed = run_closed_sync_with_admission(
+                &intent,
+                &binding,
+                &root,
+                "https://staging.alegria.by",
+            )?
+            .ok_or("dirty closed STAGING test did not confirm a new Save")?;
             let after = root.open_profile_current(binding.tenant_id(), &profile_id)?;
             assert_eq!(after.profile_version(), version + 1);
             assert!(after.pending_sync().is_none());
