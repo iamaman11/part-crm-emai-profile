@@ -932,6 +932,38 @@ mod tests {
     }
 
     #[test]
+    fn post_save_cold_proof_deferral_preserves_confirmed_save_receipt() {
+        let operation = "op_00000001_0000000000000001";
+        let records = [
+            observed(
+                operation,
+                Stage::CloudSaveConfirmed,
+                Outcome::Succeeded,
+                Cloud::CommittedExact,
+                Cause::None,
+            ),
+            observed(
+                operation,
+                Stage::SyncColdProof,
+                Outcome::Started,
+                Cloud::CommittedExact,
+                Cause::None,
+            ),
+            observed(
+                operation,
+                Stage::SyncColdProof,
+                Outcome::Unconfirmed,
+                Cloud::CommittedExact,
+                Cause::DownloadFailed,
+            ),
+        ];
+        let summary = latest_operation_summary(&records);
+        assert!(summary.contains("LATEST_OPERATION_STATUS=EXACT_CLOUD_SAVE_OBSERVED"));
+        assert!(summary.contains("LATEST_FAILURE_STAGE=SyncColdProof;CAUSE=DownloadFailed"));
+        assert!(summary.contains("NEXT_STEP=NORMAL_NEXT_OPEN"));
+    }
+
+    #[test]
     fn latest_open_failure_keeps_the_first_run_identity_phase_over_generic_wrapper() {
         let invocation = "op_00000001_0000000000000001";
         let records = [

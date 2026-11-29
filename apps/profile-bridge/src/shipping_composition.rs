@@ -163,6 +163,7 @@ pub fn run_delivery_command(
 mod windows {
     use super::{ShippingCompositionError, ShippingDeliveryCommand};
     use crate::authoritative_generation::{
+        AuthoritativeGenerationMaterializationError, AuthoritativeGenerationPreWriteError,
         ensure_authoritative_current_with_cold_evidence, prove_cold_current_restore,
         reconcile_closed_draft_with_confirmed_current,
         reconcile_closed_ready_with_confirmed_current,
@@ -173,7 +174,8 @@ mod windows {
         reauthorize_current_ready_generation, sync_closed_local_draft,
     };
     use crate::generation_reopen::{
-        GenerationReopenControlPort, VerifiedGenerationObjectStreamDownloader,
+        GenerationObjectDownloadError, GenerationReopenControlPort,
+        VerifiedGenerationObjectStreamDownloader,
     };
     use crate::generation_snapshot::{
         digest_closed_workspace_streaming, seal_closed_workspace_streaming,
@@ -1812,6 +1814,76 @@ mod windows {
         matches!(result, Ok(true))
     }
 
+    /// Optional retention may fail after a successful Save. Preserve the
+    /// existing typed failure class in the diagnostic owner; no failure here
+    /// is a reason to revoke CURRENT or change a confirmed Save receipt.
+    fn cold_current_proof_failure_cause(
+        error: AuthoritativeGenerationMaterializationError,
+    ) -> Cause {
+        use AuthoritativeGenerationMaterializationError as Error;
+        use AuthoritativeGenerationPreWriteError as PreWrite;
+        match error {
+            Error::Local | Error::LocalAccessDenied | Error::IncompleteLocalEvidence => {
+                Cause::LocalStateUncertain
+            }
+            Error::ControlPlane(_) | Error::ControlPlaneBeforeLocalUse(_) => {
+                Cause::CloudRestoreUnavailable
+            }
+            Error::ReadBeforeLocalUse(PreWrite::OpeningControl(_)) => {
+                Cause::CloudRestoreUnavailable
+            }
+            Error::Download(error) | Error::ReadBeforeLocalUse(PreWrite::Download(error)) => {
+                match error {
+                    GenerationObjectDownloadError::DigestMismatch
+                    | GenerationObjectDownloadError::SizeMismatch => Cause::IntegrityFailed,
+                    _ => Cause::DownloadFailed,
+                }
+            }
+            Error::InvalidLocalEvidence
+            | Error::DescriptorMismatch
+            | Error::MetadataMismatch
+            | Error::OpeningMaterialMismatch
+            | Error::Decryption
+            | Error::BrowserIdentity
+            | Error::Snapshot
+            | Error::ReadBeforeLocalUse(_) => Cause::IntegrityFailed,
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn post_save_proof_classifies_existing_typed_failures_without_reclassifying_save() {
+        use AuthoritativeGenerationMaterializationError as Error;
+        use crate::generation_reopen::GenerationReopenControlError;
+
+        assert_eq!(
+            cold_current_proof_failure_cause(Error::IncompleteLocalEvidence),
+            Cause::LocalStateUncertain
+        );
+        assert_eq!(
+            cold_current_proof_failure_cause(Error::ControlPlane(
+                GenerationReopenControlError::Transport
+            )),
+            Cause::CloudRestoreUnavailable
+        );
+        assert_eq!(
+            cold_current_proof_failure_cause(Error::Download(
+                GenerationObjectDownloadError::Transport
+            )),
+            Cause::DownloadFailed
+        );
+        assert_eq!(
+            cold_current_proof_failure_cause(Error::Download(
+                GenerationObjectDownloadError::DigestMismatch
+            )),
+            Cause::IntegrityFailed
+        );
+        assert_eq!(
+            cold_current_proof_failure_cause(Error::Decryption),
+            Cause::IntegrityFailed
+        );
+    }
+
     /// A confirmed ordinary Save does not itself prove that R2 CURRENT can be
     /// recovered. Recover it independently into disposable local storage,
     /// compare the full native BPGW snapshot to the closed saved workspace,
@@ -1830,13 +1902,21 @@ mod windows {
         generation: &GenerationId,
         version: u64,
     ) -> bool {
-        let evidence = (|| -> Result<([u8; 32], Vec<u8>), ()> {
+        let started = Instant::now();
+        report::record_current(
+            Stage::SyncColdProof,
+            Outcome::Started,
+            Cloud::CommittedExact,
+            Cause::None,
+            0,
+        );
+        let evidence = (|| -> Result<([u8; 32], Vec<u8>), Cause> {
             // Another Open or Save can start after the old Sync owner exits.
             // Reject changed/dirty/busy local state before spending a full GET;
             // the independent cold proof rechecks it under the writer lock.
             let workspace = root
                 .open_profile_current(&intent.tenant_id, &intent.profile_id)
-                .map_err(|_| ())?;
+                .map_err(|_| Cause::LocalStateUncertain)?;
             if workspace.base_generation_id() != Some(generation)
                 || workspace.profile_version() != version
                 || workspace.pending_sync().is_some()
@@ -1849,14 +1929,15 @@ mod windows {
                     Ok(true)
                 )
             {
-                return Err(());
+                return Err(Cause::LocalStateUncertain);
             }
             let application =
                 WindowsDeviceApplication::from_system(origin.to_owned(), binding.clone())
-                    .map_err(|_| ())?;
+                    .map_err(|_| Cause::CloudRestoreUnavailable)?;
             let mut control =
                 ControlPlaneCoordinator::for_local_current_restore(application.transport());
-            let reader = WindowsSignedGenerationObjectGet::from_system().map_err(|_| ())?;
+            let reader = WindowsSignedGenerationObjectGet::from_system()
+                .map_err(|_| Cause::CloudRestoreUnavailable)?;
             let mut downloader = VerifiedGenerationObjectStreamDownloader::new(reader);
             prove_cold_current_restore(
                 root,
@@ -1865,21 +1946,39 @@ mod windows {
                 generation,
                 version,
                 binding.device_id(),
-                now().map_err(|_| ())?.value(),
+                now().map_err(|_| Cause::LocalStateUncertain)?.value(),
                 &mut control,
                 &mut downloader,
             )
-            .map_err(|_| ())
+            .map_err(cold_current_proof_failure_cause)
         })();
-        match evidence {
-            Ok((digest, prelude)) => try_admit_retirement_after_cold_restore(
-                intent, binding, origin, generation, version, digest, &prelude,
-            ),
-            Err(()) => {
-                eprintln!("BRIDGE_COLD_CURRENT_RETIREMENT_PROOF_DEFERRED");
-                false
+        let (admitted, cause) = match evidence {
+            Ok((digest, prelude)) => {
+                let admitted = try_admit_retirement_after_cold_restore(
+                    intent, binding, origin, generation, version, digest, &prelude,
+                );
+                (admitted, if admitted { Cause::None } else { Cause::OtherSafeFailure })
             }
-        }
+            Err(cause) => {
+                eprintln!("BRIDGE_COLD_CURRENT_RETIREMENT_PROOF_DEFERRED");
+                (false, cause)
+            }
+        };
+        let duration_ms = u64::try_from(started.elapsed().as_millis())
+            .unwrap_or(u64::MAX)
+            .min(86_400_000);
+        report::record_current(
+            Stage::SyncColdProof,
+            if admitted {
+                Outcome::Succeeded
+            } else {
+                Outcome::Unconfirmed
+            },
+            Cloud::CommittedExact,
+            cause,
+            duration_ms,
+        );
+        admitted
     }
     fn wait_for_native_writer_release<E>(
         mut probe: impl FnMut() -> Result<bool, E>,
