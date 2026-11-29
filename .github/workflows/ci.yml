@@ -2544,6 +2544,46 @@ jobs:
           }
           Write-Host "Verified Profile Bridge artifact: $($artifact.FullName) ($($artifact.Length) bytes)"
 
+      # Temporary test-only custody: this PR is not to be merged. No staging
+      # request is executed by CI; only the ignored native test is compiled.
+      - name: Compile one ignored STAGING legacy-retirement test caller
+        if: github.event_name == 'pull_request'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $lines = & cargo test --locked -p profile-bridge --test staging_legacy_retirement --no-run --message-format=json
+          if ($LASTEXITCODE -ne 0) { throw 'staging ignored-test compilation failed' }
+          $artifacts = @($lines | Where-Object { $_.StartsWith('{') } | ForEach-Object { $_ | ConvertFrom-Json } |
+            Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'staging_legacy_retirement' -and $_.executable } |
+            Select-Object -ExpandProperty executable -Unique)
+          if ($artifacts.Count -ne 1 -or -not (Test-Path -LiteralPath $artifacts[0] -PathType Leaf)) {
+            throw 'one exact Windows canary test executable was not produced'
+          }
+          Copy-Item -LiteralPath $artifacts[0] -Destination (Join-Path $env:RUNNER_TEMP 'staging-legacy-retirement.exe') -ErrorAction Stop
+
+      - name: Upload ignored STAGING canary executable for owner device only
+        if: github.event_name == 'pull_request'
+        id: staging-canary-upload
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: staging-legacy-retirement.exe
+          path: ${{ runner.temp }}/staging-legacy-retirement.exe
+          archive: false
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Verify exact uploaded canary executable digest
+        if: github.event_name == 'pull_request'
+        shell: pwsh
+        env:
+          UPLOADED_DIGEST: ${{ steps.staging-canary-upload.outputs.artifact-digest }}
+        run: |
+          $expected = (Get-FileHash -Algorithm SHA256 (Join-Path $env:RUNNER_TEMP 'staging-legacy-retirement.exe')).Hash.ToLowerInvariant()
+          if (-not $env:UPLOADED_DIGEST -or $env:UPLOADED_DIGEST -ne $expected) {
+            throw 'temporary canary executable upload digest mismatch'
+          }
+
       # Source-only PR test transport; not a signed installer or approved Release Set.
       # No production enrollment, trust mutation or deployment is possible here.
       # Raw archive:false uses the source basename `profile-bridge.exe` as its
