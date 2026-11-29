@@ -1853,8 +1853,8 @@ mod windows {
     #[cfg(test)]
     #[test]
     fn post_save_proof_classifies_existing_typed_failures_without_reclassifying_save() {
-        use AuthoritativeGenerationMaterializationError as Error;
         use crate::generation_reopen::GenerationReopenControlError;
+        use AuthoritativeGenerationMaterializationError as Error;
 
         assert_eq!(
             cold_current_proof_failure_cause(Error::IncompleteLocalEvidence),
@@ -1957,7 +1957,14 @@ mod windows {
                 let admitted = try_admit_retirement_after_cold_restore(
                     intent, binding, origin, generation, version, digest, &prelude,
                 );
-                (admitted, if admitted { Cause::None } else { Cause::OtherSafeFailure })
+                (
+                    admitted,
+                    if admitted {
+                        Cause::None
+                    } else {
+                        Cause::OtherSafeFailure
+                    },
+                )
             }
             Err(cause) => {
                 eprintln!("BRIDGE_COLD_CURRENT_RETIREMENT_PROOF_DEFERRED");
