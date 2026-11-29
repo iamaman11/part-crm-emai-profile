@@ -128,6 +128,7 @@ fn physically_admit_authorized_staging_legacy_objects() -> Result<(), Box<dyn st
     use profile_bridge::windows_device_application::{
         WindowsDeviceApplication, WindowsDeviceApplicationBinding,
     };
+    use std::fmt::Write as _;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -147,7 +148,10 @@ fn physically_admit_authorized_staging_legacy_objects() -> Result<(), Box<dyn st
     }
     let bytes = std::fs::read(&manifest_path)?;
     let expected_digest = std::env::var("PROFILE_BRIDGE_TEST_STAGING_RETIREMENT_APPROVED_SHA256")?;
-    let actual_digest = format!("{:x}", Sha256::digest(&bytes));
+    let mut actual_digest = String::with_capacity(64);
+    for byte in Sha256::digest(&bytes).iter() {
+        write!(&mut actual_digest, "{byte:02x}")?;
+    }
     if !valid_digest(&expected_digest) || expected_digest != actual_digest {
         return Err("exact manifest has not been approved for this physical invocation".into());
     }
@@ -231,18 +235,14 @@ mod tests {
             .as_array_mut()
             .ok_or("missing entries")?
             .push(duplicated);
-        assert!(
-            parse_exact_manifest(&serde_json::to_vec(&document)?, &tenant).is_err()
-        );
+        assert!(parse_exact_manifest(&serde_json::to_vec(&document)?, &tenant).is_err());
         document["entries"]
             .as_array_mut()
             .ok_or("missing entries")?
             .truncate(1);
         document["entries"][0]["request"]["currentGenerationId"] =
             document["entries"][0]["request"]["oldGenerationId"].clone();
-        assert!(
-            parse_exact_manifest(&serde_json::to_vec(&document)?, &tenant).is_err()
-        );
+        assert!(parse_exact_manifest(&serde_json::to_vec(&document)?, &tenant).is_err());
         Ok(())
     }
 
