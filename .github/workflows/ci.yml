@@ -1193,15 +1193,19 @@ jobs:
       - name: Enforce Node version
         run: test "$(node --version)" = "v24.19.0"
 
-      - name: Validate every GitHub Actions workflow with digest-pinned actionlint
+      - name: Validate every GitHub Actions workflow with SHA-256-pinned actionlint
         run: |
           set -euo pipefail
-          image='rhysd/actionlint@sha256:9d36088643581e728c969f35141f88139fec77280b2be23c1f66f8e40e1025e7'
-          docker pull "$image" >/dev/null
-          docker run --rm \
-            --volume "$GITHUB_WORKSPACE:/repo:ro" \
-            --workdir /repo \
-            "$image" -no-color
+          archive="$RUNNER_TEMP/actionlint_1.7.12_linux_amd64.tar.gz"
+          install_dir="$RUNNER_TEMP/actionlint-1.7.12"
+          curl --fail --location --silent --show-error \
+            --connect-timeout 10 --max-time 60 --retry 1 --retry-delay 2 \
+            --output "$archive" \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $archive" | sha256sum --check
+          mkdir -p "$install_dir"
+          tar --extract --gzip --file "$archive" --directory "$install_dir" --no-same-owner --no-same-permissions
+          timeout --signal=TERM --kill-after=5s 60s "$install_dir/actionlint" -no-color
 
       - name: Prove workflow secret authority fails closed
         run: python scripts/check-workflow-secret-authority.py --self-test
