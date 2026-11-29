@@ -1829,7 +1829,7 @@ mod windows {
         origin: &str,
         generation: &GenerationId,
         version: u64,
-    ) {
+    ) -> bool {
         let evidence = (|| -> Result<([u8; 32], Vec<u8>), ()> {
             // Another Open or Save can start after the old Sync owner exits.
             // Reject changed/dirty/busy local state before spending a full GET;
@@ -1872,12 +1872,13 @@ mod windows {
             .map_err(|_| ())
         })();
         match evidence {
-            Ok((digest, prelude)) => {
-                try_admit_retirement_after_cold_restore(
-                    intent, binding, origin, generation, version, digest, &prelude,
-                );
+            Ok((digest, prelude)) => try_admit_retirement_after_cold_restore(
+                intent, binding, origin, generation, version, digest, &prelude,
+            ),
+            Err(()) => {
+                eprintln!("BRIDGE_COLD_CURRENT_RETIREMENT_PROOF_DEFERRED");
+                false
             }
-            Err(()) => eprintln!("BRIDGE_COLD_CURRENT_RETIREMENT_PROOF_DEFERRED"),
         }
     }
     fn wait_for_native_writer_release<E>(
@@ -2963,6 +2964,15 @@ mod windows {
             {
                 return Err("explicit staging TEST mutation admission required".into());
             }
+            // A Save-only test must never silently acquire cloud-retirement
+            // authority. A second exact opt-in covers this additional D1
+            // admission and its later, server-owned predecessor deletion.
+            let require_postsave_retirement =
+                match std::env::var("PROFILE_BRIDGE_TEST_ALLOW_POSTSAVE_RETIREMENT") {
+                    Err(std::env::VarError::NotPresent) => false,
+                    Ok(value) if value == "YES_ONE_SCOPED_POSTSAVE_RETIREMENT" => true,
+                    _ => return Err("invalid or ambiguous post-Save retirement opt-in".into()),
+                };
             let scratch = PathBuf::from(scratch);
             let profile_text = std::env::var("PROFILE_BRIDGE_TEST_CLOSED_SYNC_PROFILE")?;
             if !is_opted_in_disposable_restore(&scratch, &profile_text) {
@@ -2983,7 +2993,7 @@ mod windows {
             {
                 return Err("test profile not a closed dirty verified CURRENT".into());
             }
-            let _cloud_owner = ClosedSyncAdmission::try_acquire(&workspace)?
+            let cloud_owner = ClosedSyncAdmission::try_acquire(&workspace)?
                 .ok_or("another cloud Sync owner already active")?;
             let intent = InitialProfileOpen {
                 tenant_id: binding.tenant_id().clone(),
@@ -2993,13 +3003,32 @@ mod windows {
                 status: InitialProfileStatus::Ready,
             };
             eprintln!("R6_STAGING_EXACT_CLOSED_SYNC_STARTED");
-            run_closed_sync_with_admission(&intent, &binding, &root, "https://staging.alegria.by")?;
+            let confirmed =
+                run_closed_sync_with_admission(&intent, &binding, &root, "https://staging.alegria.by")?
+                    .ok_or("dirty closed STAGING test did not confirm a new Save")?;
             let after = root.open_profile_current(binding.tenant_id(), &profile_id)?;
             assert_eq!(after.profile_version(), version + 1);
             assert!(after.pending_sync().is_none());
             assert!(!after.path().join(".local-unsynced").exists());
-            assert!(after.base_generation_id().is_some());
+            assert_eq!(after.base_generation_id(), Some(&confirmed.0));
+            assert_eq!(confirmed.1, after.profile_version());
             eprintln!("R6_STAGING_EXACT_CLOSED_SYNC_CLEAN_LOCAL_PASS");
+            // Match the production order: release the Sync owner BEFORE the
+            // optional independent full-current GET and D1 retirement request.
+            drop(cloud_owner);
+            if require_postsave_retirement {
+                if !super::try_admit_retirement_after_confirmed_save(
+                    &intent,
+                    &binding,
+                    &root,
+                    "https://staging.alegria.by",
+                    &confirmed.0,
+                    confirmed.1,
+                ) {
+                    return Err("post-Save independent proof or exact D1 admission refused".into());
+                }
+                eprintln!("R6_STAGING_POSTSAVE_PREDECESSOR_RETIREMENT_ADMITTED");
+            }
             Ok(())
         }
 
