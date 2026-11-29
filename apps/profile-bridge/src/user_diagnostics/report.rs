@@ -862,7 +862,8 @@ mod tests {
     }
 
     #[test]
-    fn generation_proof_phases_remain_closed_typed_diagnostic_observations() {
+    fn generation_proof_phases_remain_closed_typed_diagnostic_observations()
+    -> Result<(), Box<dyn std::error::Error>> {
         for (stage, wire_name) in [
             (Stage::GenerationFetchVerify, "GENERATION_FETCH_VERIFY"),
             (Stage::GenerationAeadOpen, "GENERATION_AEAD_OPEN"),
@@ -872,14 +873,15 @@ mod tests {
             ),
             (Stage::SyncColdCompare, "SYNC_COLD_COMPARE"),
         ] {
-            let encoded = serde_json::to_string(&stage).expect("closed stage encodes");
+            let encoded = serde_json::to_string(&stage)?;
             assert_eq!(encoded, format!("\"{wire_name}\""));
             assert_eq!(
-                serde_json::from_str::<Stage>(&encoded).expect("known stage decodes"),
+                serde_json::from_str::<Stage>(&encoded)?,
                 stage
             );
         }
         assert!(serde_json::from_str::<Stage>("\"GENERATION_OBJECT_URL\"").is_err());
+        Ok(())
     }
 
     #[test]
