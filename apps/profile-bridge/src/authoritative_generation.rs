@@ -744,7 +744,13 @@ where
     ciphertext
         .recheck_and_rewind()
         .map_err(|_| prewrite(PreWrite::Decryption))?;
-    plaintext.sync_all().map_err(|_| Error::Local)?;
+    // The decrypted spool is an unnamed, process-owned scratch file. Making
+    // its bytes durable cannot protect a recovery path: it has no pathname
+    // and is discarded whether this operation succeeds or fails. Reading it
+    // back through the same handle below proves the bytes are available;
+    // the canonical snapshot materializer separately syncs every native
+    // destination file before publishing a persistent CURRENT. Avoid an
+    // otherwise redundant full plaintext disk flush on every cold Restore.
     if plaintext.metadata().map_err(|_| Error::Local)?.len() != metadata.plaintext_bytes() {
         return Err(prewrite(PreWrite::Decryption));
     }

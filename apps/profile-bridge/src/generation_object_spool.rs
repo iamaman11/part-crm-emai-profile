@@ -117,8 +117,14 @@ impl VerifiedGenerationObjectFile {
     /// establish AEAD validity, browser WORKING or launch authority.
     ///
     /// Never allocate a generation-sized Vec for a 256/512 MiB R2 object.
-    /// Recheck the same open file handle after parsing and rewind it for
-    /// the later authenticated streaming decrypt.
+    /// Rewind the same handle for the later authenticated streaming decrypt.
+    /// The initial complete SHA-256 read already validated these bytes before
+    /// the prelude was trusted. The decrypt validates the entire container
+    /// again, including AEAD, exact digest/length and strict EOF; the
+    /// authoritative Restore owner also rechecks the source after decryption.
+    /// A second full SHA-256
+    /// read immediately after parsing this small prelude adds no new effect
+    /// boundary or independent evidence.
     pub fn read_descriptor_verified_metadata_prelude(&mut self) -> io::Result<Vec<u8>> {
         self.recheck_and_rewind()?;
         let mut header = [0_u8; 12];
@@ -143,7 +149,7 @@ impl VerifiedGenerationObjectFile {
         if inspected.prelude_bytes() != prelude.len() {
             return Err(invalid_source());
         }
-        self.recheck_and_rewind()?;
+        self.file.seek(SeekFrom::Start(self.payload_offset))?;
         Ok(prelude)
     }
 
@@ -350,6 +356,12 @@ mod tests {
         let opened = open_generation_streaming(sealed.reader(), &key, &mut sink)?;
         assert_eq!(opened, report);
         sealed.recheck_and_rewind()?;
+        // A prelude alone is never permission to trust changed ciphertext.
+        // The later source check still rejects an exact-size mutation.
+        let mut changed = fs::OpenOptions::new().write(true).open(&path)?;
+        changed.write_all(b"X")?;
+        changed.sync_all()?;
+        assert!(sealed.recheck_and_rewind().is_err());
         assert!(
             VerifiedGenerationObjectFile::open(&path, report.container_bytes(), [0x55; 32],)
                 .is_err(),
