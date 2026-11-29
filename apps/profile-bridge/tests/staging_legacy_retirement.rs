@@ -3,8 +3,8 @@
 //! The existing Worker D1 journal and minute executor own every destructive effect.
 
 use control_plane_contract::profile_generation_api::{
-    BRIDGE_PROFILE_STAGING_LEGACY_RETIREMENT_PATH_TEMPLATE,
-    BridgeCurrentColdRetirementResponse, BridgeStagingLegacyRetirementRequest,
+    BRIDGE_PROFILE_STAGING_LEGACY_RETIREMENT_PATH_TEMPLATE, BridgeCurrentColdRetirementResponse,
+    BridgeStagingLegacyRetirementRequest,
 };
 use profile_bridge::shipping_control_plane::{
     MachineHttpMethod, MachineHttpPort, MachineHttpResponse,
@@ -73,7 +73,10 @@ fn parse_exact_manifest(
             || entry.request.old_object_key.is_empty()
             || entry.request.current_object_key.is_empty()
             || entry.request.old_object_key == entry.request.current_object_key
-            || !unique.insert((entry.profile_id.as_str(), entry.request.old_generation_id.as_str()))
+            || !unique.insert((
+                entry.profile_id.as_str(),
+                entry.request.old_generation_id.as_str(),
+            ))
         {
             return Err("invalid or duplicated exact object pair");
         }
@@ -97,7 +100,12 @@ fn admit_exact<T: MachineHttpPort>(
             .map_err(|_| "invalid correlation")?;
         let body = serde_json::to_vec(&entry.request).map_err(|_| "invalid request")?;
         let response = transport
-            .request(MachineHttpMethod::PostJson, &path, &correlation, Some(&body))
+            .request(
+                MachineHttpMethod::PostJson,
+                &path,
+                &correlation,
+                Some(&body),
+            )
             .map_err(|_| "signed admission response unknown; stop")?;
         if response.status() != 200
             || response.body().len() > 1_024
@@ -138,8 +146,7 @@ fn physically_admit_authorized_staging_legacy_objects() -> Result<(), Box<dyn st
         return Err("exact manifest is not a bounded regular file".into());
     }
     let bytes = std::fs::read(&manifest_path)?;
-    let expected_digest =
-        std::env::var("PROFILE_BRIDGE_TEST_STAGING_RETIREMENT_APPROVED_SHA256")?;
+    let expected_digest = std::env::var("PROFILE_BRIDGE_TEST_STAGING_RETIREMENT_APPROVED_SHA256")?;
     let actual_digest = format!("{:x}", Sha256::digest(&bytes));
     if !valid_digest(&expected_digest) || expected_digest != actual_digest {
         return Err("exact manifest has not been approved for this physical invocation".into());
@@ -180,7 +187,8 @@ mod tests {
         ) -> Result<MachineHttpResponse, Self::Error> {
             assert_eq!(method, MachineHttpMethod::PostJson);
             assert!(body.is_some());
-            self.calls.push((path.to_owned(), correlation.as_str().to_owned()));
+            self.calls
+                .push((path.to_owned(), correlation.as_str().to_owned()));
             if self.responses.is_empty() {
                 return Err(BridgePortError::Unavailable);
             }
@@ -248,9 +256,15 @@ mod tests {
 
         let mut accepted = FakeTransport {
             calls: vec![],
-            responses: vec![MachineHttpResponse::new(200, br#"{"admitted":true}"#.to_vec())],
+            responses: vec![MachineHttpResponse::new(
+                200,
+                br#"{"admitted":true}"#.to_vec(),
+            )],
         };
-        assert_eq!(admit_exact(&manifest, &mut accepted, "corr_staging_test"), Ok(1));
+        assert_eq!(
+            admit_exact(&manifest, &mut accepted, "corr_staging_test"),
+            Ok(1)
+        );
         assert_eq!(accepted.calls.len(), 1);
     }
 }
