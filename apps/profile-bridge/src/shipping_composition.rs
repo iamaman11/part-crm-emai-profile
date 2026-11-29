@@ -2106,7 +2106,7 @@ mod windows {
                     Cause::CoordinatorLeaseConflict,
                     0,
                 );
-                return outcome;
+                return outcome.map(|_| None);
             }
             if matches!(outcome, Err(ShippingCompositionError::SyncVersionConflict)) {
                 // CURRENT has a confirmed *different* generation. No retry
@@ -2119,7 +2119,7 @@ mod windows {
                     Cause::CloudSaveFailed,
                     0,
                 );
-                return outcome;
+                return outcome.map(|_| None);
             }
             if matches!(outcome, Err(ShippingCompositionError::SyncServerRejected)) {
                 // A verified server refusal is not a transient network gap.
@@ -2133,7 +2133,7 @@ mod windows {
                     Cause::CloudSaveRejected,
                     0,
                 );
-                return outcome;
+                return outcome.map(|_| None);
             }
             if outcome.is_err() {
                 // Keep local dirty/pending evidence on every error. Never
