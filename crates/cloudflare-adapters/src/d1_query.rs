@@ -447,9 +447,7 @@ fn profile_cursor(page: &QueryPageRequest) -> Result<String, QueryPortError> {
     Ok(value)
 }
 
-fn profile_directory_cursor(
-    page: &QueryPageRequest,
-) -> Result<(i64, i64, String), QueryPortError> {
+fn profile_directory_cursor(page: &QueryPageRequest) -> Result<(i64, i64, String), QueryPortError> {
     let value = cursor_value(page, PROFILE_DIRECTORY_CURSOR_PREFIX)?;
     if value.is_empty() {
         return Ok((0, i64::MAX, String::new()));
@@ -825,7 +823,9 @@ mod tests {
         ] {
             let page = QueryPageRequest::new(page_size, Some(QueryCursor::parse(value)?));
             assert_eq!(
-                profile_directory_cursor(&page).expect_err("invalid directory cursor").class(),
+                profile_directory_cursor(&page)
+                    .expect_err("invalid directory cursor")
+                    .class(),
                 QueryPortErrorClass::InvalidCursor
             );
         }
