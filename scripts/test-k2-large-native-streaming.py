@@ -17,10 +17,10 @@ import sys
 import tempfile
 import time
 
-TEST = "generation_snapshot::tests::k2_full_256_and_512_mib_file_streaming_encrypt_cold_restore"
+TEST = "generation_snapshot::tests::k2_full_256_and_512_mib_file_streaming_sha256_cold_restore"
 MIB = 1_048_576
 MAX_PROCESS_PEAK_RSS = 256 * MIB
-MAX_LOGICAL_PEAK_DISK = 2_304 * MIB  # 543 MiB native + ciphertext + BPGW + restored + margins
+MAX_LOGICAL_PEAK_DISK = 2_304 * MIB  # 543 MiB native + R2 object + BPGW + restored + margins
 
 
 def compiled_library_test() -> Path:

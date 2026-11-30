@@ -8,7 +8,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const DIRECTORY: &str = "diagnostics";
 const MAX_RECORD_BYTES: u64 = 1_024;
@@ -48,10 +48,20 @@ pub enum Stage {
     LocalUnsynced,
     CloudSaveAttempt,
     CloudSaveConfirmed,
+    SyncCurrentReadback,
     SyncSnapshot,
-    SyncSeal,
+    SyncAdmission,
+    SyncWriteAdmission,
+    SyncContainerWrite,
     SyncPublish,
     SyncColdProof,
+    GenerationFetchVerify,
+    GenerationSha256Open,
+    GenerationMetadataVerify,
+    GenerationSha256StreamCopy,
+    GenerationObjectRecheck,
+    GenerationNativeMaterialize,
+    SyncColdCompare,
     LocalDelete,
     RecoveryRequired,
     Pairing,
@@ -225,6 +235,24 @@ pub fn record_current(
     if let Some(root) = installed_root() {
         record_at(&root, stage, outcome, cloud, cause, duration_ms);
     }
+}
+
+/// One completed native Save or generation subphase. The closed stage enum and
+/// bounded elapsed value are readable in the installed diagnostic journal or
+/// existing disposable Windows QA runner's stderr. Only successful boundaries
+/// call this; a diagnostic never grants Save, retry, Restore or R2 retirement.
+pub(crate) fn record_generation_phase(stage: Stage, started: Instant) {
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis())
+        .unwrap_or(u64::MAX)
+        .min(86_400_000);
+    record_current(
+        stage,
+        Outcome::Succeeded,
+        Cloud::Unknown,
+        Cause::None,
+        elapsed_ms,
+    );
+    eprintln!("bridge_generation_subphase stage={stage:?} elapsed_ms={elapsed_ms}");
 }
 
 /// The installer already owns its trusted installation root; no URI may select this path.
@@ -840,6 +868,81 @@ mod tests {
     }
 
     #[test]
+    fn generation_proof_phases_remain_closed_typed_diagnostic_observations()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for (stage, wire_name) in [
+            (Stage::SyncCurrentReadback, "SYNC_CURRENT_READBACK"),
+            (Stage::SyncSnapshot, "SYNC_SNAPSHOT"),
+            (Stage::SyncAdmission, "SYNC_ADMISSION"),
+            (Stage::SyncWriteAdmission, "SYNC_WRITE_ADMISSION"),
+            (Stage::SyncContainerWrite, "SYNC_CONTAINER_WRITE"),
+            (Stage::SyncPublish, "SYNC_PUBLISH"),
+            (Stage::GenerationFetchVerify, "GENERATION_FETCH_VERIFY"),
+            (Stage::GenerationSha256Open, "GENERATION_SHA256_OPEN"),
+            (
+                Stage::GenerationMetadataVerify,
+                "GENERATION_METADATA_VERIFY",
+            ),
+            (
+                Stage::GenerationSha256StreamCopy,
+                "GENERATION_SHA256_STREAM_COPY",
+            ),
+            (Stage::GenerationObjectRecheck, "GENERATION_OBJECT_RECHECK"),
+            (
+                Stage::GenerationNativeMaterialize,
+                "GENERATION_NATIVE_MATERIALIZE",
+            ),
+            (Stage::SyncColdCompare, "SYNC_COLD_COMPARE"),
+        ] {
+            let encoded = serde_json::to_string(&stage)?;
+            assert_eq!(encoded, format!("\"{wire_name}\""));
+            assert_eq!(serde_json::from_str::<Stage>(&encoded)?, stage);
+        }
+        assert!(serde_json::from_str::<Stage>("\"GENERATION_OBJECT_URL\"").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn completed_timing_subphases_cannot_confirm_a_cloud_save() {
+        let operation = "op_00000001_0000000000000001";
+        let records = [
+            observed(
+                operation,
+                Stage::LocalUnsynced,
+                Outcome::Observed,
+                Cloud::NotConfirmed,
+                Cause::None,
+            ),
+            observed(
+                operation,
+                Stage::SyncPublish,
+                Outcome::Succeeded,
+                Cloud::Unknown,
+                Cause::None,
+            ),
+            observed(
+                operation,
+                Stage::GenerationSha256StreamCopy,
+                Outcome::Succeeded,
+                Cloud::Unknown,
+                Cause::None,
+            ),
+            observed(
+                operation,
+                Stage::SyncColdCompare,
+                Outcome::Succeeded,
+                Cloud::Unknown,
+                Cause::None,
+            ),
+        ];
+        let summary = latest_operation_summary(&records);
+        assert!(summary.contains(
+            "LATEST_OPERATION_STATUS=CLOUD_NOT_CONFIRMED_LOCAL_DATA_RETAINED_OR_UNPROVEN"
+        ));
+        assert!(summary.contains("NEXT_STEP=PRESERVE_LOCAL_CHECK_NETWORK_THEN_OWNED_SYNC"));
+    }
+
+    #[test]
     fn latest_operation_summary_uses_only_its_own_exact_cloud_witness() {
         let old = "op_00000001_0000000000000001";
         let fresh = "op_00000002_0000000000000002";
@@ -929,6 +1032,38 @@ mod tests {
             latest_operation_summary(&newer_open)
                 .contains("LATEST_OPERATION_STATUS=IN_PROGRESS_OR_UNPROVEN")
         );
+    }
+
+    #[test]
+    fn post_save_cold_proof_deferral_preserves_confirmed_save_receipt() {
+        let operation = "op_00000001_0000000000000001";
+        let records = [
+            observed(
+                operation,
+                Stage::CloudSaveConfirmed,
+                Outcome::Succeeded,
+                Cloud::CommittedExact,
+                Cause::None,
+            ),
+            observed(
+                operation,
+                Stage::SyncColdProof,
+                Outcome::Started,
+                Cloud::CommittedExact,
+                Cause::None,
+            ),
+            observed(
+                operation,
+                Stage::SyncColdProof,
+                Outcome::Unconfirmed,
+                Cloud::CommittedExact,
+                Cause::DownloadFailed,
+            ),
+        ];
+        let summary = latest_operation_summary(&records);
+        assert!(summary.contains("LATEST_OPERATION_STATUS=EXACT_CLOUD_SAVE_OBSERVED"));
+        assert!(summary.contains("LATEST_FAILURE_STAGE=SyncColdProof;CAUSE=DownloadFailed"));
+        assert!(summary.contains("NEXT_STEP=NORMAL_NEXT_OPEN"));
     }
 
     #[test]

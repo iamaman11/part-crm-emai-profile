@@ -54,10 +54,6 @@ SOURCE_CONSTANTS = {
         "apps/control-plane-worker/src/composition.rs",
         "CLIENT_CONTACT_PROTECTION_KEYRING_BINDING",
     ),
-    "generation_keyring": (
-        "apps/control-plane-worker/src/composition.rs",
-        "GENERATION_ROOT_KEYRING_BINDING",
-    ),
     "profile_launch_claim_key": (
         "apps/control-plane-worker/src/profiles/profile_launch_composition.rs",
         "PROFILE_LAUNCH_CLAIM_KEY",
@@ -319,7 +315,6 @@ def validate_config(
     }
     expected_core_secrets = {
         source["contact_keyring"],
-        source["generation_keyring"],
         source["profile_launch_claim_key"],
         source["r2_access_key_id"],
         source["r2_secret_access_key"],
@@ -388,7 +383,7 @@ def main() -> int:
         validate_config(document, source, profiles)
 
         for environment in ("staging", "production"):
-            for credential in ("generation_keyring", "profile_launch_claim_key"):
+            for credential in ("contact_keyring", "profile_launch_claim_key"):
                 missing = copy.deepcopy(document)
                 required = missing["env"][environment]["secrets"]["required"]
                 required.remove(source[credential])

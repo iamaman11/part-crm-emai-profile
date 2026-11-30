@@ -257,7 +257,7 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
-    fn generation_runtime_requires_root_keyring_in_core_and_inherited_closures()
+    fn generation_runtime_requires_launch_authority_without_generation_aead_keyring()
     -> Result<(), Box<dyn std::error::Error>> {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         for profile in [
@@ -269,12 +269,6 @@ mod tests {
             "production-mailbox-jobs-v1",
         ] {
             let closure = load_closure(&root, profile)?;
-            assert!(
-                closure
-                    .required_credentials
-                    .contains("PROFILE_GENERATION_ROOT_KEYRING"),
-                "{profile} omitted the generation encryption prerequisite"
-            );
             assert!(
                 closure
                     .required_credentials

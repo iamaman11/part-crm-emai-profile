@@ -163,17 +163,19 @@ pub fn run_delivery_command(
 mod windows {
     use super::{ShippingCompositionError, ShippingDeliveryCommand};
     use crate::authoritative_generation::{
-        ensure_authoritative_current_with_cold_evidence,
+        AuthoritativeGenerationMaterializationError, AuthoritativeGenerationPreWriteError,
+        ensure_authoritative_current_with_cold_evidence, prove_cold_current_restore,
         reconcile_closed_draft_with_confirmed_current,
         reconcile_closed_ready_with_confirmed_current,
     };
-    use crate::dirty_generation::{GenerationSealingMaterialPort, closed_current_candidate_id};
+    use crate::dirty_generation::{GenerationWriteAdmissionPort, closed_current_candidate_id};
     use crate::generation_initialization::{
         InitialProfileStatus, finish_pending_sync_under_writer,
         reauthorize_current_ready_generation, sync_closed_local_draft,
     };
     use crate::generation_reopen::{
-        GenerationReopenControlPort, VerifiedGenerationObjectStreamDownloader,
+        GenerationObjectDownloadError, GenerationReopenControlPort,
+        VerifiedGenerationObjectStreamDownloader,
     };
     use crate::generation_snapshot::{
         digest_closed_workspace_streaming, seal_closed_workspace_streaming,
@@ -212,7 +214,7 @@ mod windows {
     };
     #[cfg(test)]
     use profile_platform_primitives::CorrelationId;
-    use profile_platform_primitives::UnixMillis;
+    use profile_platform_primitives::{GenerationId, UnixMillis};
     use session_domain::ProfileLease;
     use std::env;
     use std::path::PathBuf;
@@ -848,21 +850,6 @@ mod windows {
     ///
     /// This does not launch Camoufox, clone Firefox into a generation folder,
     /// introduce a daemon or replace the stable local current path.
-    // Diagnostics only: duration cannot authorize an upload, a retry or a Delete.
-    // No source paths, browser state or secrets ever enter the observation.
-    fn observe_sync_phase(stage: Stage, started: Instant) {
-        let millis = u64::try_from(started.elapsed().as_millis())
-            .unwrap_or(u64::MAX)
-            .min(86_400_000);
-        report::record_current(
-            stage,
-            Outcome::Succeeded,
-            Cloud::Unknown,
-            Cause::None,
-            millis,
-        );
-    }
-
     fn pending_descriptor_matches_current(
         pending: &PendingSyncDescriptor,
         current: &crate::generation_reopen::GenerationDownloadCapability,
@@ -1373,6 +1360,7 @@ mod windows {
         // This is the EXISTING readback, not an extra probe or R2 download.
         // Local Open can proceed during this cloud wait, so re-read the local
         // marker and hash the ACTUAL closed bytes under the native writer.
+        let readback_started = Instant::now();
         let application = WindowsDeviceApplication::from_system(origin.to_owned(), binding.clone())
             .map_err(|_| ())?;
         let mut read_only =
@@ -1380,6 +1368,7 @@ mod windows {
         let current = read_only
             .download_capability(&intent.tenant_id, &intent.profile_id)
             .map_err(|_| ())?;
+        report::record_generation_phase(Stage::SyncCurrentReadback, readback_started);
 
         // Retry diagnostics only: identify a native snapshot attempt without
         // granting any Sync or filesystem authority.
@@ -1413,7 +1402,7 @@ mod windows {
         let unlock = lock.release().map_err(|_| ());
         let (original_inventory, plaintext_bytes, digest) = captured?;
         unlock?;
-        observe_sync_phase(Stage::SyncSnapshot, snapshot_started);
+        report::record_generation_phase(Stage::SyncSnapshot, snapshot_started);
         let candidate =
             closed_current_candidate_id(&intent.tenant_id, &intent.profile_id, &base, digest)
                 .map_err(|_| ())?;
@@ -1504,6 +1493,7 @@ mod windows {
             return Err(ClosedReadySyncError::Unconfirmed);
         }
 
+        let admission_started = Instant::now();
         let mut transport = application.transport();
         let actor = profile_platform_primitives::ActorContext::new(
             profile_platform_primitives::TenantScope::new(intent.tenant_id.clone()),
@@ -1536,10 +1526,12 @@ mod windows {
             )
             .map_err(classify_control_plane_refusal)?;
         let heartbeat = RetainedSaveHeartbeat::start(coordinator.clone(), lease.clone());
+        report::record_generation_phase(Stage::SyncAdmission, admission_started);
         let outcome = (|| {
+            let material_started = Instant::now();
             let mut sealer = coordinator.clone();
             let material = sealer
-                .material_for(
+                .admit_write(
                     &intent.tenant_id,
                     &intent.profile_id,
                     &base,
@@ -1547,6 +1539,7 @@ mod windows {
                     digest,
                 )
                 .map_err(|_| ())?;
+            report::record_generation_phase(Stage::SyncWriteAdmission, material_started);
             // Network/key service does not hold the local admission. Only the
             // ORIGINAL closed folder is read for the streaming BPGC seal.
             let seal_started = Instant::now();
@@ -1588,7 +1581,7 @@ mod windows {
             let unlock = lock.release().map_err(|_| ());
             let (encrypted, pending) = encrypted?;
             unlock?;
-            observe_sync_phase(Stage::SyncSeal, seal_started);
+            report::record_generation_phase(Stage::SyncContainerWrite, seal_started);
             if !heartbeat.is_healthy() {
                 return Err(());
             }
@@ -1617,7 +1610,7 @@ mod windows {
                 &mut upload,
             );
             publication.map_err(|_| ())?;
-            observe_sync_phase(Stage::SyncPublish, publish_started);
+            report::record_generation_phase(Stage::SyncPublish, publish_started);
             #[cfg(test)]
             test_only_abort_after_confirmed_commit(root, intent);
             if !heartbeat.is_healthy() {
@@ -1772,8 +1765,6 @@ mod windows {
     }
 
     /// Retention is strictly optional and only follows a REAL cold Restore.
-    /// That Restore already read/decrypted/materialized signed R2 CURRENT;
-    /// no second 200-MiB GET or upload runs in the user's Sync hot path.
     /// Worker D1 owns exact admission; existing cron owns the eventual DELETE.
     /// If not admitted, keep old immutable R2 bytes; never delay local Open
     /// or revoke VERIFIED CURRENT on an optional cleanup failure.
@@ -1781,7 +1772,7 @@ mod windows {
         intent: &crate::generation_initialization::InitialProfileOpen,
         binding: &WindowsDeviceApplicationBinding,
         origin: &str,
-        generation: &profile_platform_primitives::GenerationId,
+        generation: &GenerationId,
         version: u64,
         digest: [u8; 32],
         prelude: &[u8],
@@ -1812,6 +1803,176 @@ mod windows {
             eprintln!("BRIDGE_COLD_CURRENT_RETIREMENT_DEFERRED");
         }
         matches!(result, Ok(true))
+    }
+
+    /// Optional retention may fail after a successful Save. Preserve the
+    /// existing typed failure class in the diagnostic owner; no failure here
+    /// is a reason to revoke CURRENT or change a confirmed Save receipt.
+    fn cold_current_proof_failure_cause(
+        error: AuthoritativeGenerationMaterializationError,
+    ) -> Cause {
+        use AuthoritativeGenerationMaterializationError as Error;
+        use AuthoritativeGenerationPreWriteError as PreWrite;
+        match error {
+            Error::Local | Error::LocalAccessDenied | Error::IncompleteLocalEvidence => {
+                Cause::LocalStateUncertain
+            }
+            Error::ControlPlane(_) | Error::ControlPlaneBeforeLocalUse(_) => {
+                Cause::CloudRestoreUnavailable
+            }
+            Error::Download(error) | Error::ReadBeforeLocalUse(PreWrite::Download(error)) => {
+                match error {
+                    GenerationObjectDownloadError::DigestMismatch
+                    | GenerationObjectDownloadError::SizeMismatch => Cause::IntegrityFailed,
+                    _ => Cause::DownloadFailed,
+                }
+            }
+            Error::InvalidLocalEvidence
+            | Error::DescriptorMismatch
+            | Error::MetadataMismatch
+            | Error::ObjectIntegrity
+            | Error::BrowserIdentity
+            | Error::Snapshot
+            | Error::ReadBeforeLocalUse(_) => Cause::IntegrityFailed,
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn post_save_proof_classifies_existing_typed_failures_without_reclassifying_save() {
+        use crate::generation_reopen::GenerationReopenControlError;
+        use AuthoritativeGenerationMaterializationError as Error;
+
+        assert_eq!(
+            cold_current_proof_failure_cause(Error::IncompleteLocalEvidence),
+            Cause::LocalStateUncertain
+        );
+        assert_eq!(
+            cold_current_proof_failure_cause(Error::ControlPlane(
+                GenerationReopenControlError::Transport
+            )),
+            Cause::CloudRestoreUnavailable
+        );
+        assert_eq!(
+            cold_current_proof_failure_cause(Error::Download(
+                GenerationObjectDownloadError::Transport
+            )),
+            Cause::DownloadFailed
+        );
+        assert_eq!(
+            cold_current_proof_failure_cause(Error::Download(
+                GenerationObjectDownloadError::DigestMismatch
+            )),
+            Cause::IntegrityFailed
+        );
+        assert_eq!(
+            cold_current_proof_failure_cause(Error::ObjectIntegrity),
+            Cause::IntegrityFailed
+        );
+    }
+
+    /// A confirmed ordinary Save does not itself prove that R2 CURRENT can be
+    /// recovered. Recover it independently into disposable local storage,
+    /// compare the full native BPGW snapshot to the closed saved workspace,
+    /// and use the SAME D1 cold-current retirement admission as a real Restore.
+    ///
+    /// This optional read-back runs only after the cloud Save receipt has been
+    /// recorded AND the Sync admission has been released. It cannot block a
+    /// new Close/Sync, alter its outcome, change CURRENT authority or delete R2.
+    /// The extra full GET has a real bandwidth/disk cost and must be measured
+    /// in STAGING before any separate Release/Capability Profile decision.
+    fn try_admit_retirement_after_confirmed_save(
+        intent: &crate::generation_initialization::InitialProfileOpen,
+        binding: &WindowsDeviceApplicationBinding,
+        root: &MaterializationRoot,
+        origin: &str,
+        generation: &GenerationId,
+        version: u64,
+    ) -> bool {
+        let started = Instant::now();
+        report::record_current(
+            Stage::SyncColdProof,
+            Outcome::Started,
+            Cloud::CommittedExact,
+            Cause::None,
+            0,
+        );
+        let evidence = (|| -> Result<([u8; 32], Vec<u8>), Cause> {
+            // Another Open or Save can start after the old Sync owner exits.
+            // Reject changed/dirty/busy local state before spending a full GET;
+            // the independent cold proof rechecks it under the writer lock.
+            let workspace = root
+                .open_profile_current(&intent.tenant_id, &intent.profile_id)
+                .map_err(|_| Cause::LocalStateUncertain)?;
+            if workspace.base_generation_id() != Some(generation)
+                || workspace.profile_version() != version
+                || workspace.pending_sync().is_some()
+                || !matches!(
+                    std::fs::symlink_metadata(workspace.path().join(".local-unsynced")),
+                    Err(ref error) if error.kind() == std::io::ErrorKind::NotFound
+                )
+                || !matches!(
+                    crate::browser_execution::browser_writer_locks_absent(&workspace),
+                    Ok(true)
+                )
+            {
+                return Err(Cause::LocalStateUncertain);
+            }
+            let application =
+                WindowsDeviceApplication::from_system(origin.to_owned(), binding.clone())
+                    .map_err(|_| Cause::CloudRestoreUnavailable)?;
+            let mut control =
+                ControlPlaneCoordinator::for_local_current_restore(application.transport());
+            let reader = WindowsSignedGenerationObjectGet::from_system()
+                .map_err(|_| Cause::CloudRestoreUnavailable)?;
+            let mut downloader = VerifiedGenerationObjectStreamDownloader::new(reader);
+            prove_cold_current_restore(
+                root,
+                &intent.tenant_id,
+                &intent.profile_id,
+                generation,
+                version,
+                binding.device_id(),
+                now().map_err(|_| Cause::LocalStateUncertain)?.value(),
+                &mut control,
+                &mut downloader,
+            )
+            .map_err(cold_current_proof_failure_cause)
+        })();
+        let (admitted, cause) = match evidence {
+            Ok((digest, prelude)) => {
+                let admitted = try_admit_retirement_after_cold_restore(
+                    intent, binding, origin, generation, version, digest, &prelude,
+                );
+                (
+                    admitted,
+                    if admitted {
+                        Cause::None
+                    } else {
+                        Cause::OtherSafeFailure
+                    },
+                )
+            }
+            Err(cause) => {
+                eprintln!("BRIDGE_COLD_CURRENT_RETIREMENT_PROOF_DEFERRED");
+                (false, cause)
+            }
+        };
+        let duration_ms = u64::try_from(started.elapsed().as_millis())
+            .unwrap_or(u64::MAX)
+            .min(86_400_000);
+        report::record_current(
+            Stage::SyncColdProof,
+            if admitted {
+                Outcome::Succeeded
+            } else {
+                Outcome::Unconfirmed
+            },
+            Cloud::CommittedExact,
+            cause,
+            duration_ms,
+        );
+        admitted
     }
     fn wait_for_native_writer_release<E>(
         mut probe: impl FnMut() -> Result<bool, E>,
@@ -1932,7 +2093,7 @@ mod windows {
         // One kernel-held owner covers the WHOLE Sync, including cloud network
         // gaps. The inner Bridge writer lock still protects native file bytes.
         // A second Close joins the existing owner without starting cloud work.
-        let _sync_owner = match ClosedSyncAdmission::try_acquire(&initial) {
+        let sync_owner = match ClosedSyncAdmission::try_acquire(&initial) {
             Ok(Some(owner)) => owner,
             Ok(None) => {
                 // No cloud call and, crucially, no Save receipt: another
@@ -1942,7 +2103,22 @@ mod windows {
             }
             Err(_) => return Err(ShippingCompositionError::SyncUnconfirmed),
         };
-        run_closed_sync_with_admission(intent, &binding, &root, &config.control_plane_origin)
+        let confirmed =
+            run_closed_sync_with_admission(intent, &binding, &root, &config.control_plane_origin)?;
+        // The expensive optional cold GET must not hold the per-profile Sync
+        // admission. The next Close can now commit without waiting for it.
+        drop(sync_owner);
+        if let Some((generation, version)) = confirmed {
+            try_admit_retirement_after_confirmed_save(
+                intent,
+                &binding,
+                &root,
+                &config.control_plane_origin,
+                &generation,
+                version,
+            );
+        }
+        Ok(())
     }
 
     // Called only with the profile admission already held by either the normal
@@ -1953,12 +2129,12 @@ mod windows {
         binding: &WindowsDeviceApplicationBinding,
         root: &MaterializationRoot,
         origin: &str,
-    ) -> Result<(), ShippingCompositionError> {
+    ) -> Result<Option<(GenerationId, u64)>, ShippingCompositionError> {
         let mut retry_delay_seconds = 2_u64;
         let mut attempt = 0_u64;
         // A clean no-op invocation must not re-download an entire encrypted
         // CURRENT merely to retry optional retirement. Only this invocation's
-        // verified Save may authorize the independent cold proof.
+        // confirmed Save may initiate an independent cold proof.
         let mut saved_in_this_sync = false;
         loop {
             let workspace = root
@@ -1970,10 +2146,9 @@ mod windows {
                 Err(ref error) if error.kind() == std::io::ErrorKind::NotFound
             ) && workspace.pending_sync().is_none()
             {
-                // The confirmed Save is already complete. In the same
-                // one-shot Sync child, independently prove cold CURRENT and
-                // ask D1 to admit optional predecessor retirement. The
-                // existing Worker scheduler alone may later delete old R2.
+                // Save receipt and exact identity are captured while the Sync
+                // owner still holds its admission. Cold proof occurs only
+                // after that owner is released by run_closed_sync.
                 if saved_in_this_sync {
                     // The CURRENT Save is already confirmed and the native
                     // marker is clean. Optional R2-retirement proof cannot
@@ -1985,10 +2160,12 @@ mod windows {
                         Cause::None,
                         0,
                     );
-                    // Optional predecessor retirement waits for a future actual
-                    // cold Restore, not a redundant full R2 GET in Sync.
+                    return Ok(workspace
+                        .base_generation_id()
+                        .cloned()
+                        .map(|generation| (generation, workspace.profile_version())));
                 }
-                return Ok(());
+                return Ok(None);
             }
             // If Camouhost exited before Playwright could deliver its close
             // event, this same process waits for the native OS file lock to
@@ -2023,7 +2200,7 @@ mod windows {
                     Cause::CoordinatorLeaseConflict,
                     0,
                 );
-                return outcome;
+                return outcome.map(|_| None);
             }
             if matches!(outcome, Err(ShippingCompositionError::SyncVersionConflict)) {
                 // CURRENT has a confirmed *different* generation. No retry
@@ -2036,7 +2213,7 @@ mod windows {
                     Cause::CloudSaveFailed,
                     0,
                 );
-                return outcome;
+                return outcome.map(|_| None);
             }
             if matches!(outcome, Err(ShippingCompositionError::SyncServerRejected)) {
                 // A verified server refusal is not a transient network gap.
@@ -2050,7 +2227,7 @@ mod windows {
                     Cause::CloudSaveRejected,
                     0,
                 );
-                return outcome;
+                return outcome.map(|_| None);
             }
             if outcome.is_err() {
                 // Keep local dirty/pending evidence on every error. Never
@@ -2880,6 +3057,15 @@ mod windows {
             {
                 return Err("explicit staging TEST mutation admission required".into());
             }
+            // A Save-only test must never silently acquire cloud-retirement
+            // authority. A second exact opt-in covers this additional D1
+            // admission and its later, server-owned predecessor deletion.
+            let require_postsave_retirement =
+                match std::env::var("PROFILE_BRIDGE_TEST_ALLOW_POSTSAVE_RETIREMENT") {
+                    Err(std::env::VarError::NotPresent) => false,
+                    Ok(value) if value == "YES_ONE_SCOPED_POSTSAVE_RETIREMENT" => true,
+                    _ => return Err("invalid or ambiguous post-Save retirement opt-in".into()),
+                };
             let scratch = PathBuf::from(scratch);
             let profile_text = std::env::var("PROFILE_BRIDGE_TEST_CLOSED_SYNC_PROFILE")?;
             if !is_opted_in_disposable_restore(&scratch, &profile_text) {
@@ -2900,7 +3086,7 @@ mod windows {
             {
                 return Err("test profile not a closed dirty verified CURRENT".into());
             }
-            let _cloud_owner = ClosedSyncAdmission::try_acquire(&workspace)?
+            let cloud_owner = ClosedSyncAdmission::try_acquire(&workspace)?
                 .ok_or("another cloud Sync owner already active")?;
             let intent = InitialProfileOpen {
                 tenant_id: binding.tenant_id().clone(),
@@ -2910,13 +3096,36 @@ mod windows {
                 status: InitialProfileStatus::Ready,
             };
             eprintln!("R6_STAGING_EXACT_CLOSED_SYNC_STARTED");
-            run_closed_sync_with_admission(&intent, &binding, &root, "https://staging.alegria.by")?;
+            let confirmed = run_closed_sync_with_admission(
+                &intent,
+                &binding,
+                &root,
+                "https://staging.alegria.by",
+            )?
+            .ok_or("dirty closed STAGING test did not confirm a new Save")?;
             let after = root.open_profile_current(binding.tenant_id(), &profile_id)?;
             assert_eq!(after.profile_version(), version + 1);
             assert!(after.pending_sync().is_none());
             assert!(!after.path().join(".local-unsynced").exists());
-            assert!(after.base_generation_id().is_some());
+            assert_eq!(after.base_generation_id(), Some(&confirmed.0));
+            assert_eq!(confirmed.1, after.profile_version());
             eprintln!("R6_STAGING_EXACT_CLOSED_SYNC_CLEAN_LOCAL_PASS");
+            // Match the production order: release the Sync owner BEFORE the
+            // optional independent full-current GET and D1 retirement request.
+            drop(cloud_owner);
+            if require_postsave_retirement {
+                if !super::try_admit_retirement_after_confirmed_save(
+                    &intent,
+                    &binding,
+                    &root,
+                    "https://staging.alegria.by",
+                    &confirmed.0,
+                    confirmed.1,
+                ) {
+                    return Err("post-Save independent proof or exact D1 admission refused".into());
+                }
+                eprintln!("R6_STAGING_POSTSAVE_PREDECESSOR_RETIREMENT_ADMITTED");
+            }
             Ok(())
         }
 

@@ -149,7 +149,7 @@ pub(crate) fn encode_workspace_snapshot_streaming(
 
 /// The EXISTING BPGW reader supplies two authenticated passes of the same
 /// closed native CURRENT, without allocating the full plaintext snapshot.
-/// The resulting temporary file holds only BPGC ciphertext and is deleted on
+/// The resulting temporary file holds BPGC0002 object bytes and is deleted on
 /// scope exit; it is not a second Firefox workspace or durable profile state.
 pub(crate) struct ClosedProfileEncryptedStream {
     ciphertext: tempfile::NamedTempFile,
@@ -213,14 +213,13 @@ pub(crate) fn seal_closed_workspace_streaming(
     inventory: &GenerationInventory,
     generation: &GenerationId,
     base: Option<&GenerationId>,
-    material: crate::dirty_generation::GenerationSealingMaterial,
+    _admission: crate::dirty_generation::GenerationWriteAdmission,
     plaintext_bytes: u64,
     plaintext_digest: [u8; 32],
 ) -> Result<ClosedProfileEncryptedStream, GenerationSnapshotError> {
     use encrypted_generation_domain::{
         GenerationIdentity, GenerationMetadata, seal_generation_streaming,
     };
-    let (dek, nonce, chunk_size) = material.into_parts();
     let metadata = GenerationMetadata::for_prehashed_stream(
         GenerationIdentity::new(
             workspace.tenant_id().clone(),
@@ -228,9 +227,6 @@ pub(crate) fn seal_closed_workspace_streaming(
             generation.clone(),
             base.cloned(),
         ),
-        dek.key_id().clone(),
-        nonce,
-        chunk_size,
         plaintext_bytes,
         plaintext_digest,
     )
@@ -241,7 +237,7 @@ pub(crate) fn seal_closed_workspace_streaming(
     }
     let mut file =
         tempfile::NamedTempFile::new().map_err(|_| GenerationSnapshotError::SourceChanged)?;
-    let report = seal_generation_streaming(&metadata, &dek, &mut reader, file.as_file_mut())
+    let report = seal_generation_streaming(&metadata, &mut reader, file.as_file_mut())
         .map_err(|_| GenerationSnapshotError::SourceChanged)?;
     file.as_file_mut()
         .sync_all()
@@ -605,7 +601,7 @@ pub(crate) fn verify_workspace_matches_streamed_snapshot(
 
 /// Reopen BPGW0001 from a VERIFIED DECRYPTED spool (never directly from an
 /// unauthenticated R2 stream). The caller passes the digest/length established
-/// by the authenticated BPGC0001 metadata. No generation path is made visible
+/// by the SHA-256-verified BPGC0002 metadata. No generation path is made visible
 /// until all filenames, all content, strict EOF, SHA-256, and staged disk
 /// rereads agree. Never overwrite a current N or any previous LKG.
 pub(crate) fn materialize_workspace_snapshot_streaming_with_pre_publish(
@@ -1282,8 +1278,8 @@ mod tests {
     fn direct_two_pass_snapshot_reader_seals_original_firefox_without_plaintext_spool()
     -> Result<(), Box<dyn std::error::Error>> {
         use encrypted_generation_domain::{
-            GenerationDek, GenerationIdentity, GenerationMetadata, KeyId, NoncePrefix,
-            open_generation_streaming, seal_generation_streaming,
+            GenerationIdentity, GenerationMetadata, open_generation_streaming,
+            seal_generation_streaming,
         };
         use std::io::Read;
         let fixture = Fixture::new()?;
@@ -1303,7 +1299,6 @@ mod tests {
             let canonical = encode_workspace_snapshot(&source, &inventory)?;
             let mut digest_reader = WorkspaceSnapshotReader::new(&source, &inventory)?;
             assert_eq!(digest_reader.expected_bytes(), canonical.len() as u64);
-            let key = GenerationDek::new(KeyId::parse("direct_streaming_reader_key")?, [0x7e; 32]);
             let metadata = GenerationMetadata::for_reader(
                 GenerationIdentity::new(
                     fixture.tenant_id.clone(),
@@ -1311,19 +1306,14 @@ mod tests {
                     next,
                     Some(base),
                 ),
-                key.key_id().clone(),
-                NoncePrefix::new([0x54; 16]),
-                65_536,
                 &mut digest_reader,
             )?;
             let mut seal_reader = WorkspaceSnapshotReader::new(&source, &inventory)?;
             let mut encrypted = Vec::new();
-            let report =
-                seal_generation_streaming(&metadata, &key, &mut seal_reader, &mut encrypted)?;
+            let report = seal_generation_streaming(&metadata, &mut seal_reader, &mut encrypted)?;
             assert_eq!(report.container_bytes(), encrypted.len() as u64);
             let mut decrypted = Vec::new();
-            let opened =
-                open_generation_streaming(&mut encrypted.as_slice(), &key, &mut decrypted)?;
+            let opened = open_generation_streaming(&mut encrypted.as_slice(), &mut decrypted)?;
             assert_eq!(report, opened);
             assert_eq!(decrypted, canonical);
             let mut eof = [0_u8; 4];
@@ -1339,8 +1329,7 @@ mod tests {
     fn native_mutation_between_streaming_passes_fails_closed_without_new_generation()
     -> Result<(), Box<dyn std::error::Error>> {
         use encrypted_generation_domain::{
-            GenerationDek, GenerationIdentity, GenerationMetadata, KeyId, NoncePrefix,
-            seal_generation_streaming,
+            GenerationIdentity, GenerationMetadata, seal_generation_streaming,
         };
         let fixture = Fixture::new()?;
         let result = (|| {
@@ -1353,7 +1342,6 @@ mod tests {
             let native = source.path().join("prefs.js");
             fs::write(&native, b"original Firefox native bytes")?;
             let before = source.inventory()?;
-            let key = GenerationDek::new(KeyId::parse("direct_streaming_changed_key")?, [0x5c; 32]);
             let mut digest_reader = WorkspaceSnapshotReader::new(&source, &before)?;
             let metadata = GenerationMetadata::for_reader(
                 GenerationIdentity::new(
@@ -1362,9 +1350,6 @@ mod tests {
                     next.clone(),
                     Some(base),
                 ),
-                key.key_id().clone(),
-                NoncePrefix::new([0x32; 16]),
-                65_536,
                 &mut digest_reader,
             )?;
             fs::write(&native, b"modified Firefox native bytes")?;
@@ -1373,7 +1358,6 @@ mod tests {
             assert!(
                 seal_generation_streaming(
                     &metadata,
-                    &key,
                     &mut seal_reader,
                     &mut unpublishable_ciphertext,
                 )
@@ -1429,8 +1413,8 @@ mod tests {
     fn workspace_snapshot_and_bpgc_container_round_trip_using_only_file_spools()
     -> Result<(), Box<dyn std::error::Error>> {
         use encrypted_generation_domain::{
-            GenerationDek, GenerationIdentity, GenerationMetadata, KeyId, NoncePrefix,
-            open_generation_streaming, seal_generation_streaming,
+            GenerationIdentity, GenerationMetadata, open_generation_streaming,
+            seal_generation_streaming,
         };
         use std::io::{Read, Seek, SeekFrom};
         let fixture = Fixture::new()?;
@@ -1463,15 +1447,7 @@ mod tests {
                 next,
                 Some(base),
             );
-            let key = GenerationDek::new(KeyId::parse("streaming-snapshot-key")?, [0x21; 32]);
-            let nonce = NoncePrefix::new([0x2a; 16]);
-            let metadata = GenerationMetadata::for_reader(
-                identity,
-                key.key_id().clone(),
-                nonce,
-                65_536,
-                &mut snapshot,
-            )?;
+            let metadata = GenerationMetadata::for_reader(identity, &mut snapshot)?;
             assert_eq!(report.plaintext_bytes, metadata.plaintext_bytes());
             assert_eq!(report.plaintext_digest, metadata.plaintext_digest().bytes(),);
             snapshot.seek(SeekFrom::Start(0))?;
@@ -1480,7 +1456,7 @@ mod tests {
                 .write(true)
                 .read(true)
                 .open(&container_path)?;
-            let sealed = seal_generation_streaming(&metadata, &key, &mut snapshot, &mut container)?;
+            let sealed = seal_generation_streaming(&metadata, &mut snapshot, &mut container)?;
             container.sync_all()?;
             container.seek(SeekFrom::Start(0))?;
             let mut reopened = fs::OpenOptions::new()
@@ -1488,7 +1464,7 @@ mod tests {
                 .write(true)
                 .read(true)
                 .open(&reopened_path)?;
-            let opened = open_generation_streaming(&mut container, &key, &mut reopened)?;
+            let opened = open_generation_streaming(&mut container, &mut reopened)?;
             reopened.sync_all()?;
             assert_eq!(opened, sealed);
             assert_eq!(reopened.metadata()?.len(), snapshot.metadata()?.len());
@@ -1530,18 +1506,18 @@ mod tests {
         result
     }
 
-    // Expensive cross-platform acceptance exercise. Keep the stable test name
-    // used by scripts/test-k2-large-native-streaming.py; the cases now include 543 MiB.
+    // Expensive cross-platform acceptance exercise. Keep the exact test name
+    // synchronized with scripts/test-k2-large-native-streaming.py (including 543 MiB).
     // Run explicitly on CI machines
-    // with enough disk (each run writes > 1 GiB of encrypted and decrypted bytes).
+    // with enough disk (each run writes > 1 GiB of packaged and restored bytes).
     // This is FILE streaming proof, not a claim of signed R2/D1 or a Firefox launch.
     #[test]
     #[ignore = "K2 large file acceptance: run explicitly with --ignored"]
-    fn k2_full_256_and_512_mib_file_streaming_encrypt_cold_restore()
+    fn k2_full_256_and_512_mib_file_streaming_sha256_cold_restore()
     -> Result<(), Box<dyn std::error::Error>> {
         use encrypted_generation_domain::{
-            GenerationDek, GenerationIdentity, GenerationMetadata, KeyId, NoncePrefix,
-            open_generation_streaming, seal_generation_streaming,
+            GenerationIdentity, GenerationMetadata, open_generation_streaming,
+            seal_generation_streaming,
         };
         use std::io::{Seek, SeekFrom, Write};
         use std::time::Instant;
@@ -1591,8 +1567,6 @@ mod tests {
                 drop(payload);
                 let inventory = source.inventory()?;
                 assert_eq!(inventory.total_bytes(), target);
-                let key =
-                    GenerationDek::new(KeyId::parse("k2_large_file_roundtrip_key")?, [0x73; 32]);
                 let mut prehash = WorkspaceSnapshotReader::new(&source, &inventory)?;
                 let metadata = GenerationMetadata::for_reader(
                     GenerationIdentity::new(
@@ -1601,9 +1575,6 @@ mod tests {
                         next.clone(),
                         Some(base),
                     ),
-                    key.key_id().clone(),
-                    NoncePrefix::new([0x63; 16]),
-                    65_536,
                     &mut prehash,
                 )?;
                 let sealed_path = fixture.root.path().join("k2-sealed.bpgc");
@@ -1614,7 +1585,7 @@ mod tests {
                     .open(&sealed_path)?;
                 let mut seal_reader = WorkspaceSnapshotReader::new(&source, &inventory)?;
                 let sealed =
-                    seal_generation_streaming(&metadata, &key, &mut seal_reader, &mut ciphertext)?;
+                    seal_generation_streaming(&metadata, &mut seal_reader, &mut ciphertext)?;
                 ciphertext.sync_all()?;
                 assert_eq!(ciphertext.metadata()?.len(), sealed.container_bytes());
                 assert_eq!(source.inventory()?, inventory);
@@ -1626,7 +1597,7 @@ mod tests {
                     .read(true)
                     .write(true)
                     .open(fixture.root.path().join("k2-cold-plaintext.bpgw"))?;
-                let opened = open_generation_streaming(&mut ciphertext, &key, &mut plaintext)?;
+                let opened = open_generation_streaming(&mut ciphertext, &mut plaintext)?;
                 plaintext.sync_all()?;
                 assert_eq!(opened, sealed);
                 assert_eq!(plaintext.metadata()?.len(), metadata.plaintext_bytes());

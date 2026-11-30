@@ -6,7 +6,7 @@
 //! using these exact bytes. Never remove an unknown record during cleanup.
 use crate::browser_execution::browser_writer_locks_absent;
 use crate::dirty_generation::{
-    GenerationSealingMaterialPort, PreparedDirtyGeneration, SealingMaterialFailure,
+    GenerationWriteAdmissionPort, PreparedDirtyGeneration, WriteAdmissionFailure,
 };
 use crate::generation_object_spool::VerifiedGenerationObjectFile;
 use crate::generation_snapshot::{GenerationSnapshotError, WorkspaceSnapshotReader};
@@ -42,10 +42,10 @@ pub(crate) enum SaveAttemptEvidenceError {
     Invalid,
     Changed,
     SnapshotTooLarge,
-    SealingMaterialUnavailable,
-    SealingTransport,
-    SealingResponseUncertain,
-    SealingRejected,
+    WriteAdmissionUnavailable,
+    WriteAdmissionTransport,
+    WriteAdmissionResponseUncertain,
+    WriteAdmissionRejected,
     Unavailable,
 }
 
@@ -64,16 +64,18 @@ impl std::fmt::Display for SaveAttemptEvidenceError {
             Self::SnapshotTooLarge => formatter.write_str(
                 "native Firefox snapshot and framing exceed the 576 MiB streaming plaintext limit",
             ),
-            Self::SealingMaterialUnavailable => {
-                formatter.write_str("generation sealing material unavailable")
+            Self::WriteAdmissionUnavailable => {
+                formatter.write_str("generation write admission unavailable")
             }
-            Self::SealingTransport => {
-                formatter.write_str("generation sealing service transport unavailable")
+            Self::WriteAdmissionTransport => {
+                formatter.write_str("generation writer admission service transport unavailable")
             }
-            Self::SealingResponseUncertain => {
-                formatter.write_str("generation sealing service response uncertain")
+            Self::WriteAdmissionResponseUncertain => {
+                formatter.write_str("generation writer admission service response uncertain")
             }
-            Self::SealingRejected => formatter.write_str("generation sealing request rejected"),
+            Self::WriteAdmissionRejected => {
+                formatter.write_str("generation writer admission request rejected")
+            }
             Self::Unavailable => formatter.write_str("save-attempt atomic staging unavailable"),
         }
     }
@@ -1965,7 +1967,7 @@ pub(crate) fn persist_streaming_exact_save_attempt(
 /// remain in the ONE existing checkpoint owner. A torn stage remains a hard
 /// blocker; no N+2 and no source-file modification occurs.
 #[allow(dead_code)] // Activated by the K2 shipping owner integration gate.
-pub(crate) fn persist_streaming_exact_save_attempt_from_native<K: GenerationSealingMaterialPort>(
+pub(crate) fn persist_streaming_exact_save_attempt_from_native<K: GenerationWriteAdmissionPort>(
     root: &MaterializationRoot,
     source: &GenerationWorkspace,
     candidate: &GenerationWorkspace,
@@ -1981,7 +1983,7 @@ pub(crate) fn persist_streaming_exact_save_attempt_from_native<K: GenerationSeal
 /// The same fsynced BPAT checkpoint has a bounded header and on-disk ciphertext.
 #[cfg(any(windows, test))]
 pub(crate) fn persist_streaming_exact_save_attempt_from_lone_intent<
-    K: GenerationSealingMaterialPort,
+    K: GenerationWriteAdmissionPort,
 >(
     root: &MaterializationRoot,
     source: &GenerationWorkspace,
@@ -2000,9 +2002,7 @@ pub(crate) fn persist_streaming_exact_save_attempt_from_lone_intent<
     )
 }
 
-fn persist_streaming_exact_save_attempt_from_native_with_origin<
-    K: GenerationSealingMaterialPort,
->(
+fn persist_streaming_exact_save_attempt_from_native_with_origin<K: GenerationWriteAdmissionPort>(
     root: &MaterializationRoot,
     source: &GenerationWorkspace,
     candidate: &GenerationWorkspace,
@@ -2068,8 +2068,8 @@ fn persist_streaming_exact_save_attempt_from_native_with_origin<
         return Err(SaveAttemptEvidenceError::Changed);
     }
     let measured_digest: [u8; 32] = digest.finalize().into();
-    let material = sealer
-        .material_for(
+    let _admission = sealer
+        .admit_write(
             lease.tenant_id(),
             lease.profile_id(),
             source.generation_id(),
@@ -2077,19 +2077,17 @@ fn persist_streaming_exact_save_attempt_from_native_with_origin<
             measured_digest,
         )
         .map_err(|error| match K::classify_error(&error) {
-            SealingMaterialFailure::Transport => SaveAttemptEvidenceError::SealingTransport,
-            SealingMaterialFailure::ServerUncertain => {
-                SaveAttemptEvidenceError::SealingResponseUncertain
+            WriteAdmissionFailure::Transport => SaveAttemptEvidenceError::WriteAdmissionTransport,
+            WriteAdmissionFailure::ServerUncertain => {
+                SaveAttemptEvidenceError::WriteAdmissionResponseUncertain
             }
-            SealingMaterialFailure::Rejected => SaveAttemptEvidenceError::SealingRejected,
-            SealingMaterialFailure::Unavailable => {
-                SaveAttemptEvidenceError::SealingMaterialUnavailable
+            WriteAdmissionFailure::Rejected => SaveAttemptEvidenceError::WriteAdmissionRejected,
+            WriteAdmissionFailure::Unavailable => {
+                SaveAttemptEvidenceError::WriteAdmissionUnavailable
             }
         })?;
-    let (key, nonce, chunk_size) = material.into_parts();
-    // The first pass is bound to the original DEK request. Neither a
-    // changed key-owner source nor a subsequent same-size edit can change
-    // the ciphertext silently: both sealing passes authenticate this digest.
+    // The Worker admitted this exact fenced writer. Both subsequent native
+    // passes must match the first bounded SHA-256; no DEK/nonce is involved.
     let mut comparison =
         WorkspaceSnapshotReader::new(candidate, &inventory).map_err(snapshot_preflight_reason)?;
     let metadata = GenerationMetadata::for_prehashed_stream(
@@ -2099,16 +2097,12 @@ fn persist_streaming_exact_save_attempt_from_native_with_origin<
             candidate.generation_id().clone(),
             Some(source.generation_id().clone()),
         ),
-        key.key_id().clone(),
-        nonce,
-        chunk_size,
         expected_bytes,
         measured_digest,
     )
     .map_err(|_| SaveAttemptEvidenceError::Invalid)?;
-    let expected =
-        seal_generation_streaming(&metadata, &key, &mut comparison, &mut std::io::sink())
-            .map_err(|_| SaveAttemptEvidenceError::Changed)?;
+    let expected = seal_generation_streaming(&metadata, &mut comparison, &mut std::io::sink())
+        .map_err(|_| SaveAttemptEvidenceError::Changed)?;
     if source
         .inventory()
         .map_err(|_| SaveAttemptEvidenceError::Changed)?
@@ -2126,7 +2120,7 @@ fn persist_streaming_exact_save_attempt_from_native_with_origin<
         |output| {
             let mut actual_reader = WorkspaceSnapshotReader::new(candidate, &inventory)
                 .map_err(snapshot_preflight_reason)?;
-            let actual = seal_generation_streaming(&metadata, &key, &mut actual_reader, output)
+            let actual = seal_generation_streaming(&metadata, &mut actual_reader, output)
                 .map_err(|_| SaveAttemptEvidenceError::Changed)?;
             if actual != expected
                 || source
@@ -2304,7 +2298,7 @@ fn persist_streaming_checkpoint_with_writer(
 }
 
 /// Read-only streaming inspector: same scoped BPAT0001 name, bounded JSON and
-/// BPGC0001 prelude, SHA-256 over the single embedded ciphertext payload,
+/// BPGC0002 prelude, SHA-256 over the single immutable R2 object payload,
 /// exact generation metadata and BOTH original local inventories. It loads
 /// no generation-sized Vec and grants absolutely no cloud authority.
 #[allow(dead_code)] // Enabled by the future K2 operator save/replay integration.
@@ -2381,7 +2375,7 @@ pub(crate) fn inspect_streaming_exact_save_attempt(
     .map_err(|_| SaveAttemptEvidenceError::Changed)?;
     let mut bpgc_prefix = [0_u8; 12];
     payload.reader().read_exact(&mut bpgc_prefix)?;
-    if &bpgc_prefix[..8] != b"BPGC0001" {
+    if &bpgc_prefix[..8] != b"BPGC0002" {
         return Err(SaveAttemptEvidenceError::Invalid);
     }
     let metadata_len = u32::from_be_bytes(
@@ -2590,12 +2584,10 @@ mod direct_native_checkpoint_tests {
         reserve_original_native_for_rescue,
     };
     use crate::dirty_generation::{
-        GenerationSealingMaterial, GenerationSealingMaterialPort, SealingMaterialFailure,
+        GenerationWriteAdmission, GenerationWriteAdmissionPort, WriteAdmissionFailure,
     };
     use crate::local_profile::{GenerationWorkspace, MaterializationRoot};
-    use encrypted_generation_domain::{
-        GenerationDek, KeyId, NoncePrefix, open_generation_streaming,
-    };
+    use encrypted_generation_domain::open_generation_streaming;
     use profile_platform_primitives::{
         DeviceId, FencingToken, GenerationId, ProfileId, SessionId, TenantId,
     };
@@ -2611,46 +2603,39 @@ mod direct_native_checkpoint_tests {
         mutate: Option<PathBuf>,
     }
 
-    impl GenerationSealingMaterialPort for Keys {
+    impl GenerationWriteAdmissionPort for Keys {
         type Error = ();
 
-        fn material_for(
+        fn admit_write(
             &mut self,
             _tenant: &TenantId,
             _profile: &ProfileId,
             _base: &GenerationId,
             _successor: &GenerationId,
             _original_digest: [u8; 32],
-        ) -> Result<GenerationSealingMaterial, Self::Error> {
+        ) -> Result<GenerationWriteAdmission, Self::Error> {
             self.calls += 1;
             if let Some(path) = self.mutate.as_ref() {
                 fs::write(path, b"mutated same-length Firefox WAL").map_err(|_| ())?;
             }
-            Ok(GenerationSealingMaterial::new(
-                GenerationDek::new(
-                    KeyId::parse("native_direct_checkpoint_key_01").map_err(|_| ())?,
-                    [0x39; 32],
-                ),
-                NoncePrefix::new([0x19; 16]),
-                65_536,
-            ))
+            Ok(GenerationWriteAdmission::approved())
         }
     }
 
-    struct OfflineKeys(SealingMaterialFailure);
-    impl GenerationSealingMaterialPort for OfflineKeys {
-        type Error = SealingMaterialFailure;
-        fn classify_error(error: &Self::Error) -> SealingMaterialFailure {
+    struct OfflineKeys(WriteAdmissionFailure);
+    impl GenerationWriteAdmissionPort for OfflineKeys {
+        type Error = WriteAdmissionFailure;
+        fn classify_error(error: &Self::Error) -> WriteAdmissionFailure {
             *error
         }
-        fn material_for(
+        fn admit_write(
             &mut self,
             _tenant: &TenantId,
             _profile: &ProfileId,
             _base: &GenerationId,
             _successor: &GenerationId,
             _digest: [u8; 32],
-        ) -> Result<GenerationSealingMaterial, Self::Error> {
+        ) -> Result<GenerationWriteAdmission, Self::Error> {
             Err(self.0)
         }
     }
@@ -2664,20 +2649,20 @@ mod direct_native_checkpoint_tests {
         let before = source.inventory()?;
         for (cause, expected) in [
             (
-                SealingMaterialFailure::Transport,
-                SaveAttemptEvidenceError::SealingTransport,
+                WriteAdmissionFailure::Transport,
+                SaveAttemptEvidenceError::WriteAdmissionTransport,
             ),
             (
-                SealingMaterialFailure::ServerUncertain,
-                SaveAttemptEvidenceError::SealingResponseUncertain,
+                WriteAdmissionFailure::ServerUncertain,
+                SaveAttemptEvidenceError::WriteAdmissionResponseUncertain,
             ),
             (
-                SealingMaterialFailure::Rejected,
-                SaveAttemptEvidenceError::SealingRejected,
+                WriteAdmissionFailure::Rejected,
+                SaveAttemptEvidenceError::WriteAdmissionRejected,
             ),
             (
-                SealingMaterialFailure::Unavailable,
-                SaveAttemptEvidenceError::SealingMaterialUnavailable,
+                WriteAdmissionFailure::Unavailable,
+                SaveAttemptEvidenceError::WriteAdmissionUnavailable,
             ),
         ] {
             let result = persist_streaming_exact_save_attempt_from_native(
@@ -2717,8 +2702,8 @@ mod direct_native_checkpoint_tests {
         let wal_bytes = fs::read(&wal)?;
 
         for failure in [
-            SealingMaterialFailure::Transport,
-            SealingMaterialFailure::ServerUncertain,
+            WriteAdmissionFailure::Transport,
+            WriteAdmissionFailure::ServerUncertain,
         ] {
             assert!(
                 persist_streaming_exact_save_attempt_from_native(
@@ -3033,9 +3018,7 @@ mod direct_native_checkpoint_tests {
         assert!(exact.original_lease(&fixture.lease));
         assert!(exact.original_device(&fixture.lease));
         assert!(exact.container_bytes() > 2_400_109);
-        let key = GenerationDek::new(KeyId::parse("native_direct_checkpoint_key_01")?, [0x39; 32]);
-        let report =
-            open_generation_streaming(exact.ciphertext().reader(), &key, &mut std::io::sink())?;
+        let report = open_generation_streaming(exact.ciphertext().reader(), &mut std::io::sink())?;
         assert_eq!(report.metadata().generation_id(), &fixture.next);
         assert_eq!(report.metadata().base_generation_id(), Some(&fixture.n));
         exact.ciphertext().recheck_and_rewind()?;
@@ -3160,8 +3143,7 @@ mod streaming_checkpoint_tests {
     };
     use crate::local_profile::MaterializationRoot;
     use encrypted_generation_domain::{
-        GenerationDek, GenerationIdentity, GenerationMetadata, KeyId, NoncePrefix,
-        seal_generation_streaming,
+        GenerationIdentity, GenerationMetadata, seal_generation_streaming,
     };
     use profile_platform_primitives::{
         DeviceId, FencingToken, GenerationId, ProfileId, SessionId, TenantId,
@@ -3203,10 +3185,6 @@ mod streaming_checkpoint_tests {
         )?;
         let sealed_path = path.join("local-sealed.bpgc");
         let content_size = 1_500_031_u64;
-        let key = GenerationDek::new(
-            KeyId::parse("bridge_streaming_checkpoint_key_01")?,
-            [0x34; 32],
-        );
         let metadata = GenerationMetadata::for_reader(
             GenerationIdentity::new(
                 tenant.clone(),
@@ -3214,9 +3192,6 @@ mod streaming_checkpoint_tests {
                 next.clone(),
                 Some(n.clone()),
             ),
-            key.key_id().clone(),
-            NoncePrefix::new([0x27; 16]),
-            65_536,
             &mut std::io::repeat(0x5a).take(content_size),
         )?;
         let mut sealed = OpenOptions::new()
@@ -3225,7 +3200,6 @@ mod streaming_checkpoint_tests {
             .open(&sealed_path)?;
         let descriptor = seal_generation_streaming(
             &metadata,
-            &key,
             &mut std::io::repeat(0x5a).take(content_size),
             &mut sealed,
         )?;
@@ -3317,10 +3291,6 @@ mod streaming_checkpoint_tests {
             3,
             FencingToken::parse(format!("fence_foreign_{id}"))?,
         )?;
-        let key = GenerationDek::new(
-            KeyId::parse("bridge_streaming_checkpoint_key_02")?,
-            [0x20; 32],
-        );
         let metadata = GenerationMetadata::for_reader(
             GenerationIdentity::new(
                 tenant.clone(),
@@ -3328,9 +3298,6 @@ mod streaming_checkpoint_tests {
                 next.clone(),
                 Some(n.clone()),
             ),
-            key.key_id().clone(),
-            NoncePrefix::new([0x21; 16]),
-            65_536,
             &mut b"ciphertext".as_slice(),
         )?;
         let sealed_path = path.join("foreign.bpgc");
@@ -3339,7 +3306,7 @@ mod streaming_checkpoint_tests {
             .write(true)
             .open(&sealed_path)?;
         let descriptor =
-            seal_generation_streaming(&metadata, &key, &mut b"ciphertext".as_slice(), &mut file)?;
+            seal_generation_streaming(&metadata, &mut b"ciphertext".as_slice(), &mut file)?;
         file.sync_all()?;
         drop(file);
         assert_eq!(

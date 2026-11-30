@@ -254,7 +254,6 @@ def validate_overlay(value: dict[str, Any]) -> None:
         by_id[logical_id] = credential
     expected_ids = {
         "cloudflare.profile-launch-claim-key",
-        "cloudflare.profile-generation-root-keyring",
         "cloudflare.release-observation-api",
         "cloudflare.staging-zero-trust-observation-api",
         "windows.staging-delivery-integrity",
@@ -277,22 +276,6 @@ def validate_overlay(value: dict[str, Any]) -> None:
         or claim_key.get("externally_issued") is not False
     ):
         raise ValueError("profile launch claim key owner/binding/scope drifted")
-
-    generation_keyring = by_id["cloudflare.profile-generation-root-keyring"]
-    if (
-        generation_keyring.get("class") != "ENCRYPTION_KEYRING"
-        or generation_keyring.get("owner") != "crates/cloudflare-adapters/src/generation_keyring.rs"
-        or generation_keyring.get("environment_scope") != {
-            "kind": "environment", "environments": ["staging", "production"]
-        }
-        or generation_keyring.get("bindings") != [{
-            "surface": "cloudflare_worker_secret",
-            "name": "PROFILE_GENERATION_ROOT_KEYRING",
-            "environments": ["staging", "production"],
-        }]
-        or generation_keyring.get("externally_issued") is not False
-    ):
-        raise ValueError("generation root keyring owner/binding/scope drifted")
 
     observation = by_id["cloudflare.release-observation-api"]
     if (
@@ -597,7 +580,7 @@ def validate_repository(root: Path = ROOT) -> State:
 
 
 def negative_self_test(state: State, root: Path = ROOT) -> None:
-    for credential_id in ("cloudflare.profile-generation-root-keyring", "cloudflare.profile-launch-claim-key"):
+    for credential_id in ("cloudflare.profile-launch-claim-key",):
         for field, invalid in [
             ("owner", "unowned"),
             ("bindings", []),

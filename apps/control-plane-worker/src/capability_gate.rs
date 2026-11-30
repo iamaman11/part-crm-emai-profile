@@ -393,7 +393,7 @@ mod tests {
         for suffix in [
             "generation-successor/retry-decision",
             "generation-successor/local-unsynced/retry-decision",
-            "generation-reopen/opening-material",
+            "generation-successor/write-admission",
             "generation-working-candidate/download-capability",
             "generation-working-candidate/opening-material",
             "generation-working-candidate/certify",

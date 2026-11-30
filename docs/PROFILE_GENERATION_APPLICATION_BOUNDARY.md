@@ -118,7 +118,7 @@ The five technical mutation APIs above remain owner-only. Ordinary Profile openi
 as an owner or ask users to supply generation IDs, digests or registry commands. The existing Profile
 Operate permission admits an active owner or an active member with an explicit PROFILE_OPERATOR grant.
 The authenticated native device then uses the closed initialization protocol under the existing machine
-ingress. DRAFT preparation creates a real Camouhost identity, a base-less encrypted snapshot and an
+ingress. DRAFT preparation creates a real Camouhost identity, a base-less BPGC0002 snapshot and an
 immutable object; exact verification precedes the atomic register/verify/device-evidence/activate batch.
 Migration0036 adds initialization evidence to the existing command journal and rechecks membership,
 Profile grant, device and expected DRAFT version in the database. No second generation registry exists.
@@ -128,19 +128,22 @@ creating a snapshot or uploading data. Every authorized user can open through th
 computer. Generation-specific device rows are derived execution evidence, never a creator/last-writer
 business permission. CNG device trust, revocation, current Profile ACL and lease/fence remain mandatory.
 
-A confirmed copy proves consistent encrypted browser data and an authoritative commit, not successful
+A confirmed copy proves consistent browser data and an authoritative commit, not successful
 website login/account status. Failed saves retain the previous confirmed generation. User-labelled
 control copies remain outside this bounded implementation.
 
-The existing Worker secret `PROFILE_GENERATION_ROOT_KEYRING` is mandatory for generation sealing
-and restore. Core deployment readiness requires its name alongside the R2 credentials; secret-name
-observation never fabricates its presence or reads its value. Its strict versioned format and key
-derivation remain owned by `cloudflare-adapters::generation_keyring` and Worker composition. Missing
-or invalid material fails closed. An existing root key must be preserved for existing generations;
-credential provisioning is separately authorized and is never a browser/device setup step.
+The BPGC0002 generation container is SHA-256-checked, not application-encrypted.
+The existing Worker checks the authenticated actor, device, writer session, fencing
+token and content digest before issuing a non-secret write-admission verdict.
+The authoritative descriptor, immutable R2 object, complete SHA-256 check and D1
+CAS remain required. Cloudflare R2 encryption at rest and TLS protect the provider
+storage/transport boundaries; an R2 signed GET is a bearer capability exposing
+plaintext to its holder. The retired root keyring is not a runtime prerequisite.
+Previous BPGC0001 objects are retained without automatic conversion or deletion,
+but cannot be opened by a BPGC0002-only build.
 
 The same Core deployment closure also requires `PROFILE_LAUNCH_CLAIM_KEY`, owned by the existing
 profile launch authority. Initialization commits the verified first generation before issuing its
 launch claim. Claim issuance failure does not undo that confirmed generation; the next ordinary open
-uses the READY path. Generation encryption and launch claims use distinct keys and cannot substitute
-for each other. Both prerequisites must be provisioned before first-open readiness is asserted.
+uses the READY path. Launch claims still use their own key; it must be provisioned
+before first-open readiness is asserted, independently of R2 storage credentials.

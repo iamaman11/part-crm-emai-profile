@@ -1,7 +1,6 @@
-use crate::container::NonceDomain;
 use crate::{
-    ContainerDigest, EncryptedGenerationError, GenerationDek, GenerationMetadata, NoncePrefix,
-    open_generation_expected, seal_generation,
+    ContainerDigest, EncryptedGenerationError, GenerationMetadata, open_generation_expected,
+    seal_generation,
 };
 use profile_platform_primitives::{GenerationId, UnixMillis};
 use std::collections::BTreeMap;
@@ -200,7 +199,6 @@ impl FakeImmutableObjectStore {
 pub struct CloudGenerationRepository {
     objects: FakeImmutableObjectStore,
     records: BTreeMap<GenerationId, CloudGenerationRecord>,
-    nonce_claims: BTreeMap<(NonceDomain, NoncePrefix), GenerationId>,
     pointer: PointerSnapshot,
 }
 
@@ -218,17 +216,10 @@ impl CloudGenerationRepository {
     pub fn publish(
         &mut self,
         metadata: GenerationMetadata,
-        key: &GenerationDek,
         plaintext: &[u8],
         observed_at: UnixMillis,
     ) -> Result<PublishResult, EncryptedGenerationError> {
-        let sealed = seal_generation(&metadata, key, plaintext)?;
-        let nonce_claim = (key.nonce_domain(), metadata.nonce_prefix());
-        if let Some(claimed_generation_id) = self.nonce_claims.get(&nonce_claim)
-            && claimed_generation_id != metadata.generation_id()
-        {
-            return Err(EncryptedGenerationError::NonceReuse);
-        }
+        let sealed = seal_generation(&metadata, plaintext)?;
 
         let object_key = metadata.object_key();
         let object_created = self
@@ -241,14 +232,9 @@ impl CloudGenerationRepository {
             {
                 return Err(EncryptedGenerationError::ImmutableConflict);
             }
-            self.nonce_claims
-                .entry(nonce_claim)
-                .or_insert_with(|| metadata.generation_id().clone());
             return Ok(PublishResult::Idempotent);
         }
 
-        self.nonce_claims
-            .insert(nonce_claim, metadata.generation_id().clone());
         let record = CloudGenerationRecord {
             metadata: metadata.clone(),
             object_key: object_key.clone(),
@@ -262,7 +248,6 @@ impl CloudGenerationRepository {
 
         let opened = open_generation_expected(
             self.objects.get(&object_key)?,
-            key,
             metadata.tenant_id(),
             metadata.profile_id(),
             metadata.generation_id(),
@@ -291,7 +276,6 @@ impl CloudGenerationRepository {
     pub fn restore(
         &mut self,
         generation_id: &GenerationId,
-        key: &GenerationDek,
         observed_at: UnixMillis,
     ) -> Result<RestoreResult, EncryptedGenerationError> {
         let record = self
@@ -302,9 +286,6 @@ impl CloudGenerationRepository {
         if record.status == CloudGenerationStatus::Quarantined {
             return Err(EncryptedGenerationError::GenerationQuarantined);
         }
-        if record.metadata.key_id() != key.key_id() {
-            return Err(EncryptedGenerationError::MetadataMismatch);
-        }
         let container = self.objects.get(&record.object_key)?;
         if ContainerDigest::calculate(container) != record.container_digest {
             self.quarantine(generation_id)?;
@@ -312,7 +293,6 @@ impl CloudGenerationRepository {
         }
         let opened = open_generation_expected(
             container,
-            key,
             record.metadata.tenant_id(),
             record.metadata.profile_id(),
             generation_id,
@@ -399,7 +379,7 @@ impl CloudGenerationRepository {
         _created_before_or_at: UnixMillis,
     ) -> Result<OrphanPlan, EncryptedGenerationError> {
         // Synthetic lifecycle metadata cannot certify a WORKING generation:
-        // VERIFIED proves AEAD/descriptor integrity, not usable cookies,
+        // VERIFIED proves descriptor/SHA-256 integrity, not usable cookies,
         // native SQLite/WAL or retained historical root-key availability.
         // Merely being older than CURRENT or absent from the rollback pointer
         // is never R2 deletion permission. The live D1/R2 owner does not yet

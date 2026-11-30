@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Permanent policy checks for Repository Step 9 encrypted generations."""
+"""Permanent policy checks for the profile-generation R2/TLS/SHA-256 boundary."""
 
 from __future__ import annotations
 
@@ -11,10 +11,13 @@ from pathlib import Path
 CRATE = Path("crates/encrypted-generation-domain")
 
 REQUIRED_FRAGMENTS = (
-    "XChaCha20Poly1305",
-    "RECORD_FINAL",
-    "record_aad",
-    "EncryptedGenerationError::NonceReuse",
+    'b"BPGC0002"',
+    "Sha256::new()",
+    "PlaintextDigest(plain_hash.finalize().into())",
+    "EncryptedGenerationError::DigestMismatch",
+    "if source.read(&mut trailing)? != 0",
+    "MAX_STREAM_CONTAINER_BYTES",
+    "open_generation_streaming",
     "put_immutable",
     "commit_current",
     "rollback",
@@ -22,11 +25,8 @@ REQUIRED_FRAGMENTS = (
     "render_metadata_only",
     "zeroize",
     "Zeroizing",
-    "nonce_domain",
-    "impl Drop for NonceDomain",
     "let mut plaintext = Zeroizing::new(Vec::new())",
-    "wrong_key_does_not_quarantine_unchanged_object",
-    "malformed_headers_and_trailing_bytes_fail_closed",
+    "changed_payload_length_trailing_bytes_and_legacy_aead_fail_closed",
 )
 
 FORBIDDEN_FRAGMENTS = (
@@ -37,16 +37,18 @@ FORBIDDEN_FRAGMENTS = (
     "println!",
     "eprintln!",
     "dbg!",
+    "XChaCha20Poly1305",
+    "GenerationDek",
+    "NonceDomain",
+    "NoncePrefix",
+    "key_derivation",
+    "chacha20poly1305",
 )
 
 SENSITIVE_DEBUG = re.compile(
     r"#\[derive\([^\]]*Debug[^\]]*\)\]\s*(?:pub(?:\(crate\))?\s+)?struct\s+"
-    r"(?:GenerationDek|OpenedGeneration|RestoreResult|NonceDomain)",
+    r"(?:OpenedGeneration|RestoreResult)",
     re.MULTILINE,
-)
-GENERATION_DEK_BYTES = re.compile(
-    r"impl\s+GenerationDek\s*\{(?:(?!\n\}).)*pub\s+(?:const\s+)?fn\s+bytes\s*\(",
-    re.DOTALL,
 )
 
 
@@ -65,9 +67,7 @@ def check(root: Path) -> list[str]:
         if fragment in source_text:
             failures.append(f"forbidden Step 9 source fragment: {fragment}")
     if SENSITIVE_DEBUG.search(source_text):
-        failures.append("key and plaintext-bearing types must not derive Debug")
-    if GENERATION_DEK_BYTES.search(source_text):
-        failures.append("GenerationDek must not expose key bytes")
+        failures.append("plaintext-bearing types must not derive Debug")
 
     workspace = root / "Cargo.toml"
     if not workspace.is_file():
@@ -75,13 +75,12 @@ def check(root: Path) -> list[str]:
     else:
         workspace_text = workspace.read_text(encoding="utf-8")
         exact_pins = (
-            'chacha20poly1305 = { version = "=0.11.0"',
             'sha2 = { version = "=0.11.0"',
             'zeroize = { version = "=1.9.0"',
         )
         for pin in exact_pins:
             if pin not in workspace_text:
-                failures.append(f"missing exact crypto dependency pin: {pin}")
+                failures.append(f"missing exact integrity dependency pin: {pin}")
 
     bootstrap_workflows = sorted((root / ".github/workflows").glob("step9-*.yml"))
     if bootstrap_workflows:
@@ -100,7 +99,7 @@ def main() -> int:
         for failure in failures:
             print(f"ERROR: {failure}", file=sys.stderr)
         return 1
-    print("Repository Step 9 encrypted generation policy passed.")
+    print("Profile generation R2/TLS/SHA-256 integrity policy passed.")
     return 0
 
 

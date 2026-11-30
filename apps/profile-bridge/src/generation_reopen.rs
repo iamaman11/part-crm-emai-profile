@@ -1,5 +1,4 @@
 use crate::generation_object_spool::VerifiedGenerationObjectFile;
-use encrypted_generation_domain::GenerationDek;
 use encrypted_generation_domain::MAX_STREAM_CONTAINER_BYTES;
 use profile_platform_primitives::{GenerationId, ProfileId, TenantId};
 use sha2::{Digest, Sha256};
@@ -114,7 +113,7 @@ pub enum GenerationReopenControlError {
 }
 
 /// Control-plane half of authoritative reopen. Implementations must use the current live
-/// coordinator witness and must not accept caller-selected generation/key/digest authority.
+/// coordinator witness and must not accept caller-selected generation/digest authority.
 pub trait GenerationReopenControlPort {
     type Error;
 
@@ -124,12 +123,9 @@ pub trait GenerationReopenControlPort {
         profile_id: &ProfileId,
     ) -> Result<GenerationDownloadCapability, Self::Error>;
 
-    fn opening_material(
-        &mut self,
-        tenant_id: &TenantId,
-        profile_id: &ProfileId,
-        metadata_prelude: &[u8],
-    ) -> Result<GenerationDek, Self::Error>;
+    /// Optional evidence hook after the exact container SHA-256 has been
+    /// checked against the authorized D1/R2 descriptor. Never grants access.
+    fn record_verified_prelude(&mut self, _metadata_prelude: &[u8]) {}
 
     /// Optional historical read-only candidate. Never a WORKING certificate.
     /// Existing mocks/implementations fail closed until they deliberately
@@ -139,15 +135,6 @@ pub trait GenerationReopenControlPort {
         _tenant_id: &TenantId,
         _profile_id: &ProfileId,
     ) -> Result<Option<GenerationDownloadCapability>, Self::Error> {
-        Ok(None)
-    }
-
-    fn verified_predecessor_opening_material(
-        &mut self,
-        _tenant_id: &TenantId,
-        _profile_id: &ProfileId,
-        _metadata_prelude: &[u8],
-    ) -> Result<Option<GenerationDek>, Self::Error> {
         Ok(None)
     }
 
@@ -307,6 +294,7 @@ impl<T: SignedGenerationObjectStreamGetPort> VerifiedGenerationObjectStreamDownl
         let url = capability
             .signed_url()
             .ok_or(GenerationObjectDownloadError::InvalidCapability)?;
+        let fetch_started = std::time::Instant::now();
         let mut output = tempfile::tempfile_in(directory)
             .map_err(|_| GenerationObjectDownloadError::Transport)?;
         let mut writer = BoundedGenerationGetWriter {
@@ -332,12 +320,17 @@ impl<T: SignedGenerationObjectStreamGetPort> VerifiedGenerationObjectStreamDownl
         output
             .sync_all()
             .map_err(|_| GenerationObjectDownloadError::Transport)?;
-        VerifiedGenerationObjectFile::from_temporary_file(
+        let verified = VerifiedGenerationObjectFile::from_temporary_file(
             output,
             capability.container_bytes(),
             capability.container_digest(),
         )
-        .map_err(|_| GenerationObjectDownloadError::DigestMismatch)
+        .map_err(|_| GenerationObjectDownloadError::DigestMismatch)?;
+        crate::user_diagnostics::report::record_generation_phase(
+            crate::user_diagnostics::report::Stage::GenerationFetchVerify,
+            fetch_started,
+        );
+        Ok(verified)
     }
 }
 
@@ -589,12 +582,12 @@ mod tests {
     }
 
     #[test]
-    fn verified_r2_file_stream_then_authenticated_bpgc_open_reuses_existing_format()
+    fn verified_r2_file_stream_then_sha256_bpgc_open_reuses_existing_format()
     -> Result<(), Box<dyn std::error::Error>> {
         use super::VerifiedGenerationObjectStreamDownloader;
         use encrypted_generation_domain::{
-            GenerationDek, GenerationIdentity, GenerationMetadata, KeyId, NoncePrefix,
-            open_generation_streaming, seal_generation_streaming,
+            GenerationIdentity, GenerationMetadata, open_generation_streaming,
+            seal_generation_streaming,
         };
         use profile_platform_primitives::{ProfileId, TenantId};
         use std::io::{Read, Write};
@@ -608,7 +601,6 @@ mod tests {
         std::fs::create_dir(&dir)?;
         let original = dir.join("already-sealed.bpgc");
         let plaintext_bytes = 1_350_017_u64;
-        let key = GenerationDek::new(KeyId::parse("k2_verified_r2_stream_test_key")?, [0x35; 32]);
         let generation = GenerationId::parse("generation_signed_verified_stream")?;
         let metadata = GenerationMetadata::for_reader(
             GenerationIdentity::new(
@@ -617,9 +609,6 @@ mod tests {
                 generation.clone(),
                 None,
             ),
-            key.key_id().clone(),
-            NoncePrefix::new([0x42; 16]),
-            65_536,
             &mut std::io::repeat(0x73).take(plaintext_bytes),
         )?;
         let mut source = std::fs::OpenOptions::new()
@@ -628,7 +617,6 @@ mod tests {
             .open(&original)?;
         let expected = seal_generation_streaming(
             &metadata,
-            &key,
             &mut std::io::repeat(0x73).take(plaintext_bytes),
             &mut source,
         )?;
@@ -666,7 +654,7 @@ mod tests {
             }
         }
         let reopened =
-            open_generation_streaming(object.reader(), &key, &mut CountSink(&mut opened_count))?;
+            open_generation_streaming(object.reader(), &mut CountSink(&mut opened_count))?;
         assert_eq!(reopened, expected);
         assert_eq!(opened_count, plaintext_bytes);
         object.recheck_and_rewind()?;

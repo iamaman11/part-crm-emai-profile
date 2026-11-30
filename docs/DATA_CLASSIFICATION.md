@@ -11,7 +11,7 @@
 | `INTERNAL` | non-sensitive build metadata, aggregate metrics, feature flags | authenticated access, no unnecessary public export |
 | `CONFIDENTIAL` | client card, contact points, assignment history, device metadata, mailbox message metadata/body | tenant authorization, encryption in transit/at rest where persisted, bounded plaintext exposure, no ordinary logs/audit |
 | `SECRET` | proxy/mailbox secret handles, key identifiers, security configuration | least privilege, no logs/screenshots, rotation and access audit |
-| `CREDENTIAL_EQUIVALENT` | cookies, `key4.db`, `logins.db`, localStorage, OAuth tokens, DEK/KEK/root keys | application-layer encryption, bounded plaintext, no ordinary export, incident handling as credential exposure |
+| `CREDENTIAL_EQUIVALENT` | cookies, `key4.db`, `logins.db`, localStorage, OAuth tokens, encryption keys | strict ACL/capability access, R2 encryption at rest and TLS for cloud profiles, bounded local/plaintext exposure, no ordinary export, incident handling as credential exposure |
 
 Browser profile payload is always `CREDENTIAL_EQUIVALENT`, even when it does not
 contain an obvious plaintext password.
@@ -29,9 +29,9 @@ audit/event payloads, telemetry or browser-storage persistence.
 | IDs/status/version | yes | minimal coordination only | manifest reference | cache allowed | safe identifiers/status |
 | client contact display value | encrypted only | no | no | only when needed | never raw |
 | contact lookup token | tenant-keyed HMAC | no | no | no | never |
-| profile archive | no | no | encrypted immutable only | encrypted-at-rest workspace; plaintext only during active use | never |
-| root/KEK/DEK plaintext | no | no | no | bounded memory only when authorized | never |
-| wrapped keys/key IDs | governed metadata | hash/reference only | authenticated manifest metadata | cache only if policy permits | key ID/version only |
+| profile archive | no | no | immutable BPGC0002 object, provider encryption at rest; not application-encrypted | native working directory, Windows access control; never ordinary export | never |
+| contact-protection key plaintext | no | no | no | bounded memory only when authorized | never |
+| contact wrapped keys/key IDs | governed contact metadata | hash/reference only | no generation key metadata | cache only if policy permits | key ID/version only |
 | mailbox/proxy credential | secret handle only | no | no | OS-protected secret adapter | never |
 | mailbox message headers/subject/snippet | bounded governed projection only if required by product/query design | no | no by default | provider/local cache only under explicit policy | never raw unless a dedicated governed export requires it |
 | mailbox message body | no canonical copy by default; future encrypted cache/index requires separate design approval | no | no canonical copy by default | transient/provider cache or encrypted local cache only when required by adapter policy | never |
@@ -60,7 +60,7 @@ Prohibited:
 
 - cookies, authorization headers and JWT bodies;
 - mailbox/proxy passwords or tokens;
-- private/device/root/KEK/DEK material;
+- private/device/contact-protection key material;
 - full message body or attachment;
 - raw message subject/sender/recipient in ordinary infrastructure logs unless a dedicated governed support/export flow explicitly permits it;
 - raw client email/phone unless a dedicated governed export requires it;

@@ -1,4 +1,4 @@
-//! Read-only identity-bound source for an already fsynced BPGC0001 spool.
+//! Read-only identity-bound source for an already fsynced BPGC0002 spool.
 //!
 //! This is not another generation or authority. The existing save owner must
 //! persist the exact checkpoint and receive a fresh signed PUT capability
@@ -113,17 +113,23 @@ impl VerifiedGenerationObjectFile {
 
     /// Read only the bounded BPGC metadata prelude after checking the entire
     /// file against its original descriptor. The returned bytes can be sent to
-    /// the existing authenticated opening-material owner; this does NOT
-    /// establish AEAD validity, browser WORKING or launch authority.
+    /// the existing authorized exact-object descriptor; this does NOT
+    /// establish native browser WORKING or launch authority.
     ///
     /// Never allocate a generation-sized Vec for a 256/512 MiB R2 object.
-    /// Recheck the same open file handle after parsing and rewind it for
-    /// the later authenticated streaming decrypt.
+    /// Rewind the same handle for the later authenticated streaming decrypt.
+    /// The initial complete SHA-256 read already validated these bytes before
+    /// the prelude was trusted. The decrypt validates the entire container
+    /// again, including exact SHA-256 digest/length and strict EOF; the
+    /// authoritative Restore owner also rechecks the source after decryption.
+    /// A second full SHA-256
+    /// read immediately after parsing this small prelude adds no new effect
+    /// boundary or independent evidence.
     pub fn read_descriptor_verified_metadata_prelude(&mut self) -> io::Result<Vec<u8>> {
         self.recheck_and_rewind()?;
         let mut header = [0_u8; 12];
         self.file.read_exact(&mut header)?;
-        if &header[..8] != b"BPGC0001" {
+        if &header[..8] != b"BPGC0002" {
             return Err(invalid_source());
         }
         let metadata_len =
@@ -143,7 +149,7 @@ impl VerifiedGenerationObjectFile {
         if inspected.prelude_bytes() != prelude.len() {
             return Err(invalid_source());
         }
-        self.recheck_and_rewind()?;
+        self.file.seek(SeekFrom::Start(self.payload_offset))?;
         Ok(prelude)
     }
 
@@ -260,7 +266,7 @@ mod tests {
     {
         let fixture = Fixture::new()?;
         let path = fixture.path();
-        let original = b"BPGC0001exact-ciphertext";
+        let original = b"BPGC0002exact-object-data";
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -279,7 +285,7 @@ mod tests {
         assert_eq!(transmitted, original);
         spool.recheck_and_rewind()?;
         let mut changed = fs::OpenOptions::new().write(true).open(&path)?;
-        changed.write_all(b"BPGC0001mutated-ciphertext")?;
+        changed.write_all(b"BPGC0002changed-object-data")?;
         changed.sync_all()?;
         assert!(matches!(
             spool.recheck_and_rewind(),
@@ -293,11 +299,11 @@ mod tests {
     }
 
     #[test]
-    fn encrypted_stream_seals_directly_to_verified_spool_without_ciphertext_vec()
+    fn generation_stream_writes_directly_to_verified_spool_without_full_vec()
     -> Result<(), Box<dyn std::error::Error>> {
         use encrypted_generation_domain::{
-            GenerationDek, GenerationIdentity, GenerationMetadata, KeyId, NoncePrefix,
-            open_generation_streaming, seal_generation_streaming,
+            GenerationIdentity, GenerationMetadata, open_generation_streaming,
+            seal_generation_streaming,
         };
         use profile_platform_primitives::{GenerationId, ProfileId, TenantId};
         let fixture = Fixture::new()?;
@@ -308,14 +314,8 @@ mod tests {
             GenerationId::parse("generation_01JSTREAMOBJECT")?,
             None,
         );
-        let key = GenerationDek::new(KeyId::parse("k2_stream_verified_object")?, [0x39; 32]);
-        let metadata = GenerationMetadata::for_reader(
-            identity,
-            key.key_id().clone(),
-            NoncePrefix::new([0x41; 16]),
-            65_536,
-            &mut std::io::repeat(0xa7).take(source_len),
-        )?;
+        let metadata =
+            GenerationMetadata::for_reader(identity, &mut std::io::repeat(0xa7).take(source_len))?;
         let path = fixture.path();
         let mut sealed_file = fs::OpenOptions::new()
             .write(true)
@@ -324,7 +324,6 @@ mod tests {
             .open(&path)?;
         let report = seal_generation_streaming(
             &metadata,
-            &key,
             &mut std::io::repeat(0xa7).take(source_len),
             &mut sealed_file,
         )?;
@@ -347,9 +346,15 @@ mod tests {
             prelude.len() <= encrypted_generation_domain::MAX_GENERATION_METADATA_PRELUDE_BYTES
         );
         let mut sink = std::io::sink();
-        let opened = open_generation_streaming(sealed.reader(), &key, &mut sink)?;
+        let opened = open_generation_streaming(sealed.reader(), &mut sink)?;
         assert_eq!(opened, report);
         sealed.recheck_and_rewind()?;
+        // A prelude alone is never permission to trust changed ciphertext.
+        // The later source check still rejects an exact-size mutation.
+        let mut changed = fs::OpenOptions::new().write(true).open(&path)?;
+        changed.write_all(b"X")?;
+        changed.sync_all()?;
+        assert!(sealed.recheck_and_rewind().is_err());
         assert!(
             VerifiedGenerationObjectFile::open(&path, report.container_bytes(), [0x55; 32],)
                 .is_err(),
@@ -425,7 +430,7 @@ mod tests {
         let fixture = Fixture::new()?;
         let path = fixture.path();
         let header = b"BPAT0001----serialized-original-metadata";
-        let ciphertext = b"BPGC0001encrypted-specific-object";
+        let ciphertext = b"BPGC0002sha256-verified-object";
         let mut file = fs::OpenOptions::new()
             .create_new(true)
             .write(true)

@@ -1,6 +1,6 @@
 #[cfg(any(test, feature = "synthetic-test-bin"))]
 use crate::dirty_generation::{
-    DirtyGenerationError, GenerationSealingMaterialPort, PreparedDirtyGeneration,
+    DirtyGenerationError, GenerationWriteAdmissionPort, PreparedDirtyGeneration,
     prepare_dirty_generation_candidate,
 };
 use crate::generation_object_spool::VerifiedGenerationObjectFile;
@@ -107,7 +107,7 @@ pub enum GenerationUploadAuthorization {
 }
 
 #[cfg(any(test, feature = "synthetic-test-bin"))]
-pub trait GenerationSuccessorControlPort: GenerationSealingMaterialPort {
+pub trait GenerationSuccessorControlPort: GenerationWriteAdmissionPort {
     fn upload_authorization(
         &mut self,
         tenant_id: &TenantId,
@@ -448,13 +448,12 @@ mod tests {
         publish_verify_and_commit_successor,
     };
     use crate::dirty_generation::{
-        DirtyGenerationError, GenerationSealingMaterial, GenerationSealingMaterialPort,
+        DirtyGenerationError, GenerationWriteAdmission, GenerationWriteAdmissionPort,
         prepare_dirty_generation_candidate,
     };
     use crate::local_profile::{
         BridgeWorkspaceLock, LocalGenerationRecord, LocalProfileError, MaterializationRoot,
     };
-    use encrypted_generation_domain::{GenerationDek, KeyId, NoncePrefix};
     use profile_platform_primitives::{
         DeviceId, FencingToken, GenerationId, ProfileId, SessionId, TenantId, UnixMillis,
     };
@@ -483,25 +482,18 @@ mod tests {
         commit: GenerationSuccessorCommitOutcome,
     }
 
-    impl GenerationSealingMaterialPort for Control {
+    impl GenerationWriteAdmissionPort for Control {
         type Error = TestError;
 
-        fn material_for(
+        fn admit_write(
             &mut self,
             _tenant_id: &TenantId,
             _profile_id: &ProfileId,
             _base_generation_id: &GenerationId,
             _generation_id: &GenerationId,
             _plaintext_digest: [u8; 32],
-        ) -> Result<GenerationSealingMaterial, Self::Error> {
-            Ok(GenerationSealingMaterial::new(
-                GenerationDek::new(
-                    KeyId::parse("profile-generation-root-v1-7").map_err(|_| TestError)?,
-                    [7; 32],
-                ),
-                NoncePrefix::new([8; 16]),
-                4096,
-            ))
+        ) -> Result<GenerationWriteAdmission, Self::Error> {
+            Ok(GenerationWriteAdmission::approved())
         }
     }
 
@@ -613,7 +605,7 @@ mod tests {
 
         fn prepared(
             &self,
-            control: &mut impl GenerationSealingMaterialPort<Error = TestError>,
+            control: &mut impl GenerationWriteAdmissionPort<Error = TestError>,
         ) -> Result<crate::dirty_generation::PreparedDirtyGeneration, Box<dyn std::error::Error>>
         {
             let workspace = self
@@ -996,18 +988,18 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         struct NeverVerified(Control);
 
-        impl GenerationSealingMaterialPort for NeverVerified {
+        impl GenerationWriteAdmissionPort for NeverVerified {
             type Error = TestError;
 
-            fn material_for(
+            fn admit_write(
                 &mut self,
                 tenant_id: &TenantId,
                 profile_id: &ProfileId,
                 base_generation_id: &GenerationId,
                 generation_id: &GenerationId,
                 plaintext_digest: [u8; 32],
-            ) -> Result<GenerationSealingMaterial, Self::Error> {
-                self.0.material_for(
+            ) -> Result<GenerationWriteAdmission, Self::Error> {
+                self.0.admit_write(
                     tenant_id,
                     profile_id,
                     base_generation_id,
