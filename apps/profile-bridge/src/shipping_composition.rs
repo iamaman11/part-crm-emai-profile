@@ -850,21 +850,6 @@ mod windows {
     ///
     /// This does not launch Camoufox, clone Firefox into a generation folder,
     /// introduce a daemon or replace the stable local current path.
-    // Diagnostics only: duration cannot authorize an upload, a retry or a Delete.
-    // No source paths, browser state or secrets ever enter the observation.
-    fn observe_sync_phase(stage: Stage, started: Instant) {
-        let millis = u64::try_from(started.elapsed().as_millis())
-            .unwrap_or(u64::MAX)
-            .min(86_400_000);
-        report::record_current(
-            stage,
-            Outcome::Succeeded,
-            Cloud::Unknown,
-            Cause::None,
-            millis,
-        );
-    }
-
     fn pending_descriptor_matches_current(
         pending: &PendingSyncDescriptor,
         current: &crate::generation_reopen::GenerationDownloadCapability,
@@ -1375,6 +1360,7 @@ mod windows {
         // This is the EXISTING readback, not an extra probe or R2 download.
         // Local Open can proceed during this cloud wait, so re-read the local
         // marker and hash the ACTUAL closed bytes under the native writer.
+        let readback_started = Instant::now();
         let application = WindowsDeviceApplication::from_system(origin.to_owned(), binding.clone())
             .map_err(|_| ())?;
         let mut read_only =
@@ -1382,6 +1368,7 @@ mod windows {
         let current = read_only
             .download_capability(&intent.tenant_id, &intent.profile_id)
             .map_err(|_| ())?;
+        report::record_generation_phase(Stage::SyncCurrentReadback, readback_started);
 
         // Retry diagnostics only: identify a native snapshot attempt without
         // granting any Sync or filesystem authority.
@@ -1415,7 +1402,7 @@ mod windows {
         let unlock = lock.release().map_err(|_| ());
         let (original_inventory, plaintext_bytes, digest) = captured?;
         unlock?;
-        observe_sync_phase(Stage::SyncSnapshot, snapshot_started);
+        report::record_generation_phase(Stage::SyncSnapshot, snapshot_started);
         let candidate =
             closed_current_candidate_id(&intent.tenant_id, &intent.profile_id, &base, digest)
                 .map_err(|_| ())?;
@@ -1506,6 +1493,7 @@ mod windows {
             return Err(ClosedReadySyncError::Unconfirmed);
         }
 
+        let admission_started = Instant::now();
         let mut transport = application.transport();
         let actor = profile_platform_primitives::ActorContext::new(
             profile_platform_primitives::TenantScope::new(intent.tenant_id.clone()),
@@ -1538,7 +1526,9 @@ mod windows {
             )
             .map_err(classify_control_plane_refusal)?;
         let heartbeat = RetainedSaveHeartbeat::start(coordinator.clone(), lease.clone());
+        report::record_generation_phase(Stage::SyncAdmission, admission_started);
         let outcome = (|| {
+            let material_started = Instant::now();
             let mut sealer = coordinator.clone();
             let material = sealer
                 .material_for(
@@ -1549,6 +1539,7 @@ mod windows {
                     digest,
                 )
                 .map_err(|_| ())?;
+            report::record_generation_phase(Stage::SyncSealMaterial, material_started);
             // Network/key service does not hold the local admission. Only the
             // ORIGINAL closed folder is read for the streaming BPGC seal.
             let seal_started = Instant::now();
@@ -1590,7 +1581,7 @@ mod windows {
             let unlock = lock.release().map_err(|_| ());
             let (encrypted, pending) = encrypted?;
             unlock?;
-            observe_sync_phase(Stage::SyncSeal, seal_started);
+            report::record_generation_phase(Stage::SyncSeal, seal_started);
             if !heartbeat.is_healthy() {
                 return Err(());
             }
@@ -1619,7 +1610,7 @@ mod windows {
                 &mut upload,
             );
             publication.map_err(|_| ())?;
-            observe_sync_phase(Stage::SyncPublish, publish_started);
+            report::record_generation_phase(Stage::SyncPublish, publish_started);
             #[cfg(test)]
             test_only_abort_after_confirmed_commit(root, intent);
             if !heartbeat.is_healthy() {

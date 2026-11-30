@@ -711,7 +711,10 @@ where
             }
         }
     };
+    // Keep the historical aggregate for cross-run comparison. The completed
+    // subphases below partition its major costs; do not add them to this total.
     let opening_started = Instant::now();
+    let metadata_started = Instant::now();
     let prelude = ciphertext
         .read_descriptor_verified_metadata_prelude()
         .map_err(|_| prewrite(PreWrite::MetadataMismatch))?;
@@ -728,14 +731,18 @@ where
     {
         return Err(prewrite(PreWrite::MetadataMismatch));
     }
+    report::record_generation_phase(Stage::GenerationMetadataVerify, metadata_started);
+    let material_started = Instant::now();
     let key = control
         .opening_material(tenant_id, profile_id, &prelude)
         .map_err(|reason| prewrite(PreWrite::OpeningControl(reason.into())))?;
     if key.key_id() != metadata.key_id() {
         return Err(prewrite(PreWrite::OpeningMaterialMismatch));
     }
+    report::record_generation_phase(Stage::GenerationOpeningMaterial, material_started);
     // Never give disposable plaintext a durable pathname. The OS retires the
     // underlying bytes on close/process death, independent of Rust Drop.
+    let decrypt_started = Instant::now();
     let mut plaintext = tempfile::tempfile_in(root.path()).map_err(|_| Error::Local)?;
     let report = open_generation_streaming(ciphertext.reader(), &key, &mut plaintext)
         .map_err(|_| prewrite(PreWrite::Decryption))?;
@@ -746,9 +753,12 @@ where
     {
         return Err(prewrite(PreWrite::Decryption));
     }
+    report::record_generation_phase(Stage::GenerationAeadDecrypt, decrypt_started);
+    let recheck_started = Instant::now();
     ciphertext
         .recheck_and_rewind()
         .map_err(|_| prewrite(PreWrite::Decryption))?;
+    report::record_generation_phase(Stage::GenerationCiphertextRecheck, recheck_started);
     // The decrypted spool is an unnamed, process-owned scratch file. Making
     // its bytes durable cannot protect a recovery path: it has no pathname
     // and is discarded whether this operation succeeds or fails. Reading it

@@ -48,12 +48,19 @@ pub enum Stage {
     LocalUnsynced,
     CloudSaveAttempt,
     CloudSaveConfirmed,
+    SyncCurrentReadback,
     SyncSnapshot,
+    SyncAdmission,
+    SyncSealMaterial,
     SyncSeal,
     SyncPublish,
     SyncColdProof,
     GenerationFetchVerify,
     GenerationAeadOpen,
+    GenerationMetadataVerify,
+    GenerationOpeningMaterial,
+    GenerationAeadDecrypt,
+    GenerationCiphertextRecheck,
     GenerationNativeMaterialize,
     SyncColdCompare,
     LocalDelete,
@@ -231,10 +238,10 @@ pub fn record_current(
     }
 }
 
-/// One completed native generation subphase. The closed stage enum and bounded
-/// elapsed value can be inspected in an installed diagnostic journal or in the
-/// existing disposable Windows QA runner's captured stderr. Neither is an
-/// authority to save, retry, restore or retire an R2 generation.
+/// One completed native Save or generation subphase. The closed stage enum and
+/// bounded elapsed value are readable in the installed diagnostic journal or
+/// existing disposable Windows QA runner's stderr. Only successful boundaries
+/// call this; a diagnostic never grants Save, retry, Restore or R2 retirement.
 pub(crate) fn record_generation_phase(stage: Stage, started: Instant) {
     let elapsed_ms = u64::try_from(started.elapsed().as_millis())
         .unwrap_or(u64::MAX)
@@ -865,8 +872,21 @@ mod tests {
     fn generation_proof_phases_remain_closed_typed_diagnostic_observations()
     -> Result<(), Box<dyn std::error::Error>> {
         for (stage, wire_name) in [
+            (Stage::SyncCurrentReadback, "SYNC_CURRENT_READBACK"),
+            (Stage::SyncSnapshot, "SYNC_SNAPSHOT"),
+            (Stage::SyncAdmission, "SYNC_ADMISSION"),
+            (Stage::SyncSealMaterial, "SYNC_SEAL_MATERIAL"),
+            (Stage::SyncSeal, "SYNC_SEAL"),
+            (Stage::SyncPublish, "SYNC_PUBLISH"),
             (Stage::GenerationFetchVerify, "GENERATION_FETCH_VERIFY"),
             (Stage::GenerationAeadOpen, "GENERATION_AEAD_OPEN"),
+            (Stage::GenerationMetadataVerify, "GENERATION_METADATA_VERIFY"),
+            (Stage::GenerationOpeningMaterial, "GENERATION_OPENING_MATERIAL"),
+            (Stage::GenerationAeadDecrypt, "GENERATION_AEAD_DECRYPT"),
+            (
+                Stage::GenerationCiphertextRecheck,
+                "GENERATION_CIPHERTEXT_RECHECK",
+            ),
             (
                 Stage::GenerationNativeMaterialize,
                 "GENERATION_NATIVE_MATERIALIZE",
@@ -879,6 +899,47 @@ mod tests {
         }
         assert!(serde_json::from_str::<Stage>("\"GENERATION_OBJECT_URL\"").is_err());
         Ok(())
+    }
+
+    #[test]
+    fn completed_timing_subphases_cannot_confirm_a_cloud_save() {
+        let operation = "op_00000001_0000000000000001";
+        let records = [
+            observed(
+                operation,
+                Stage::LocalUnsynced,
+                Outcome::Observed,
+                Cloud::NotConfirmed,
+                Cause::None,
+            ),
+            observed(
+                operation,
+                Stage::SyncPublish,
+                Outcome::Succeeded,
+                Cloud::Unknown,
+                Cause::None,
+            ),
+            observed(
+                operation,
+                Stage::GenerationAeadDecrypt,
+                Outcome::Succeeded,
+                Cloud::Unknown,
+                Cause::None,
+            ),
+            observed(
+                operation,
+                Stage::SyncColdCompare,
+                Outcome::Succeeded,
+                Cloud::Unknown,
+                Cause::None,
+            ),
+        ];
+        let summary = latest_operation_summary(&records);
+        assert!(
+            summary
+                .contains("LATEST_OPERATION_STATUS=CLOUD_NOT_CONFIRMED_LOCAL_DATA_RETAINED_OR_UNPROVEN")
+        );
+        assert!(summary.contains("NEXT_STEP=PRESERVE_LOCAL_CHECK_NETWORK_THEN_OWNED_SYNC"));
     }
 
     #[test]
