@@ -301,17 +301,26 @@ mod tests {
         .expect("nullable pointer is not invented");
         assert!(draft.active_generation_id().is_none());
 
-        assert!(matches!(profile_projection(ProfileProjectionRow {
-            active_generation_id: Some("invalid generation id".to_owned()),
-            ..row()
-        }), Err(ProfileProjectionQueryError::IntegrityFailure)));
-        assert!(matches!(profile_projection(ProfileProjectionRow {
-            version: -1,
-            ..row()
-        }), Err(ProfileProjectionQueryError::IntegrityFailure)));
-        assert!(matches!(profile_projection(ProfileProjectionRow {
-            profile_id: "invalid profile id".to_owned(),
-            ..row()
-        }), Err(ProfileProjectionQueryError::IntegrityFailure)));
+        assert!(matches!(
+            profile_projection(ProfileProjectionRow {
+                active_generation_id: Some("invalid generation id".to_owned()),
+                ..row()
+            }),
+            Err(ProfileProjectionQueryError::IntegrityFailure)
+        ));
+        assert!(matches!(
+            profile_projection(ProfileProjectionRow {
+                version: -1,
+                ..row()
+            }),
+            Err(ProfileProjectionQueryError::IntegrityFailure)
+        ));
+        assert!(matches!(
+            profile_projection(ProfileProjectionRow {
+                profile_id: "invalid profile id".to_owned(),
+                ..row()
+            }),
+            Err(ProfileProjectionQueryError::IntegrityFailure)
+        ));
     }
 }

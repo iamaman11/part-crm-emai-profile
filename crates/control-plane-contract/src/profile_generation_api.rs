@@ -829,7 +829,11 @@ mod tests {
         assert_eq!(profile["status"], "DIRTY_LOCAL");
         assert_eq!(profile["metadataVersion"], 2);
         assert!(profile.get("linkedClientId").is_some_and(Value::is_null));
-        assert!(profile.get("activeGenerationId").is_some_and(Value::is_null));
+        assert!(
+            profile
+                .get("activeGenerationId")
+                .is_some_and(Value::is_null)
+        );
         assert_eq!(profile["canOperate"], false);
 
         let mut current: ProfileProjectionDto = serde_json::from_value(profile)?;

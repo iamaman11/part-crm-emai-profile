@@ -1,7 +1,5 @@
 use crate::d1_identity_acl::ResolvedMembershipRole;
-use crate::d1_identity_queries::{
-    D1IdentityQueryRepository, ProfileProjectionQueryError,
-};
+use crate::d1_identity_queries::{D1IdentityQueryRepository, ProfileProjectionQueryError};
 use crate::d1_profile_coordinator::{
     CoordinatorProjectionMutation, CoordinatorProjectionOutcome, D1ProfileCoordinatorRepository,
 };
