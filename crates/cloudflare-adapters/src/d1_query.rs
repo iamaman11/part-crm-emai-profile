@@ -22,6 +22,9 @@ use worker::query;
 const CLIENT_CURSOR_PREFIX: &str = "clients:";
 const PROFILE_CURSOR_PREFIX: &str = "profiles:";
 const PROFILE_DIRECTORY_CURSOR_PREFIX: &str = "profile-directory:";
+// workers-rs query! binds i64 via serde-wasm-bindgen's JS Number serializer.
+// Values above Number.MAX_SAFE_INTEGER fail before the D1 query is dispatched.
+const MAX_D1_JS_INTEGER: i64 = 9_007_199_254_740_991;
 const MEMBER_CURSOR_PREFIX: &str = "members:";
 const MAILBOX_CURSOR_PREFIX: &str = "mailboxes:";
 
@@ -450,7 +453,7 @@ fn profile_cursor(page: &QueryPageRequest) -> Result<String, QueryPortError> {
 fn profile_directory_cursor(page: &QueryPageRequest) -> Result<(i64, i64, String), QueryPortError> {
     let value = cursor_value(page, PROFILE_DIRECTORY_CURSOR_PREFIX)?;
     if value.is_empty() {
-        return Ok((0, i64::MAX, String::new()));
+        return Ok((0, MAX_D1_JS_INTEGER, String::new()));
     }
     let (bucket, remainder) = value.split_once(':').ok_or_else(invalid_cursor)?;
     let (created_at_ms, profile_id) = remainder.split_once(':').ok_or_else(invalid_cursor)?;
@@ -460,7 +463,7 @@ fn profile_directory_cursor(page: &QueryPageRequest) -> Result<(i64, i64, String
         _ => return Err(invalid_cursor()),
     };
     let created_at_ms = created_at_ms.parse::<i64>().map_err(|_| invalid_cursor())?;
-    if created_at_ms < 0 {
+    if !(0..=MAX_D1_JS_INTEGER).contains(&created_at_ms) {
         return Err(invalid_cursor());
     }
     ProfileId::parse(profile_id).map_err(|_| invalid_cursor())?;
@@ -468,7 +471,7 @@ fn profile_directory_cursor(page: &QueryPageRequest) -> Result<(i64, i64, String
 }
 
 fn profile_directory_next_cursor(row: &ProfileRow) -> Result<QueryCursor, QueryPortError> {
-    if row.created_at_ms < 0 {
+    if !(0..=MAX_D1_JS_INTEGER).contains(&row.created_at_ms) {
         return Err(integrity_error());
     }
     let bucket = if profile_status(&row.status)? == ProfileStatus::Deleted {
@@ -792,7 +795,20 @@ mod tests {
         let first_page = QueryPageRequest::new(page_size, None);
         assert_eq!(
             profile_directory_cursor(&first_page)?,
-            (0, i64::MAX, String::new())
+            (0, super::MAX_D1_JS_INTEGER, String::new())
+        );
+        assert!(super::MAX_D1_JS_INTEGER < i64::MAX);
+        let safe_boundary = QueryCursor::parse(format!(
+            "profile-directory:0:{}:profile_01JQUERYNEW",
+            super::MAX_D1_JS_INTEGER
+        ))?;
+        assert_eq!(
+            profile_directory_cursor(&QueryPageRequest::new(page_size, Some(safe_boundary)))?,
+            (
+                0,
+                super::MAX_D1_JS_INTEGER,
+                "profile_01JQUERYNEW".to_owned()
+            )
         );
         let page = profile_page(
             vec![
@@ -829,6 +845,27 @@ mod tests {
                 QueryPortErrorClass::InvalidCursor
             );
         }
+        let beyond_js_number = QueryCursor::parse(format!(
+            "profile-directory:0:{}:profile_01JQUERYNEW",
+            super::MAX_D1_JS_INTEGER + 1
+        ))?;
+        let page = QueryPageRequest::new(page_size, Some(beyond_js_number));
+        assert_eq!(
+            profile_directory_cursor(&page)
+                .expect_err("timestamp exceeding JS Number safety must fail before D1 binding")
+                .class(),
+            QueryPortErrorClass::InvalidCursor
+        );
+        assert_eq!(
+            profile_directory_next_cursor(&row(
+                "profile_01JQUERYNEW",
+                "READY",
+                super::MAX_D1_JS_INTEGER + 1
+            ))
+            .expect_err("out-of-range D1 row timestamp cannot yield a cursor")
+            .class(),
+            QueryPortErrorClass::IntegrityFailure
+        );
         let client_page = QueryPageRequest::new(
             page_size,
             Some(QueryCursor::parse("profiles:profile_01JQUERYNEW")?),
