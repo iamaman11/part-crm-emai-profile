@@ -46,7 +46,7 @@ An older AR implementation must conform to the current architecture, not the rev
 ## 0.1. Universal local browser resilience requirement
 
 Profile-related changes MUST preserve the accepted product invariant:
-**native Firefox/Camoufox local crash resilience is the baseline; encrypted
+**native Firefox/Camoufox local crash resilience is the baseline; verified
 cloud synchronization is additive**. Browser-owned SQLite/WAL/session files
 are working state, not disposable cloud-cache scratch files. A loss of
 Bridge/Windows/network must never silently delete/overwrite that state;
@@ -69,7 +69,7 @@ checkpoint; it does not supervise or drive the ordinary user browser. Lock
 release alone is quiescence, not a clean-close witness. Only the final
 `sessionstore-final-state-write-complete` marker plus a released native lock
 may trigger the existing save/generation owner, which retains durable unsynced
-intent until exact encrypted remote verification and authoritative CAS/commit. Heartbeat success is never
+intent until exact remote object SHA-256 verification and authoritative CAS/commit. Heartbeat success is never
 evidence of a browser close or a saved generation. A transport failure
 never grants offline writing authority and never licenses deleting local
 `user_data`. During confirmed revoke/expiry, remote publication must be

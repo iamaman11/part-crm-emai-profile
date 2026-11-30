@@ -34,7 +34,7 @@ Browser through Cloudflare Access
      -> D1 authoritative business/catalog data + audit/outbox/read projections
      -> per-profile Durable Object session coordinator
      -> Queues / Scheduled consumers
-     -> R2 encrypted immutable objects
+     -> R2 immutable generation objects (provider encryption at rest)
      -> Cloudflare secret/key providers
 
 Web UI
@@ -42,7 +42,7 @@ Web UI
      -> Windows Profile Bridge
         -> authenticated Worker/device protocol
         -> local SQLite cache/outbox
-        -> local encrypted materialization/workspace
+        -> local native browser materialization/workspace
         -> typed local IPC
            -> Camouhost
               -> separate Camoufox process
@@ -174,7 +174,7 @@ Phase 2F accepts `use-cases-devices` as the independent durable device-job appli
 keeps device/job state provider-independent. Device authorization, claim identity, base-generation
 freshness, certification, Coordinator lease/fencing and browser/network preconditions are checked before
 execution and revalidated before accepting results. Dirty browser state is persisted only through a new
-immutable encrypted generation, exact object verification and an authoritative fenced/CAS metadata
+immutable SHA-256-verified generation, exact object verification and an authoritative fenced/CAS metadata
 commit; graceful Bridge close retains the local writer lock and Coordinator lease until that commit or
 an explicit recovery outcome. Repository-local deterministic evidence proves this composition without
 claiming real physical-device/Camoufox/provider production evidence.
@@ -225,8 +225,8 @@ verification, authoritative fenced/CAS commit and local successor bookkeeping co
 presentation/navigation/remote-cache behavior only.
 
 Confirmed Save / Reopen closes that retained transition for ordinary interactive browser use. Only the
-positive native clean-close witness described above may enter the save path. The Bridge seals one
-deterministic encrypted successor from the retained owned workspace, uses the canonical Profile
+positive native clean-close witness described above may enter the save path. The Bridge packages one
+deterministic SHA-256-verified successor from the retained owned workspace, uses the canonical Profile
 Generation Successor Commit contract, and reports `Saved` only after exact immutable-object verification,
 atomic backend activation and successful local successor/ownership completion. Generic abort/error cleanup remains fail-closed as
 uncertain; only a committed confirmed save uses clean Coordinator release back to `Idle`. The next normal
@@ -245,11 +245,11 @@ only and is not part of the shipping Profile Bridge API or default compile graph
 | Profile/Assignment | Profile Catalog | D1 + audit/outbox |
 | Active generation pointer | Profile Catalog | D1 fenced/CAS activation after verification |
 | Lease/session/fencing | Runtime Sessions | one Durable Object per profile + `session-domain` |
-| Encrypted generation payload | Profile Storage | immutable R2 object |
+| Profile-generation payload | Profile Storage | immutable R2 object, provider encryption at rest |
 | Certification result/evidence | Certification | D1 sanitized decision + governed evidence object |
 | MailboxBinding/jobs/results | Mailbox Operations | D1 metadata; credential secret handle only |
 | Mailbox message body | Provider/authorized transient projection by default | not canonical D1/R2 storage in initial design |
-| Device local state | Profile Bridge | encrypted workspace + local SQLite cache/outbox |
+| Device local state | Profile Bridge | native Windows browser workspace + local SQLite cache/outbox |
 
 D1 is the current CRM application's business/catalog authority. Durable Object is **not** a parallel catalog;
 it serializes session work, issues monotonic fencing and keeps minimal recoverable coordinator
@@ -266,9 +266,9 @@ Generation lifecycle follows crash-safe saga/reconciliation semantics. For an or
 2. a positive clean-close witness moves the workspace to retained dirty ownership; for native user
    Open this requires both released native writer lock and the current-session Firefox CrashMonitor
    final checkpoint. Lock release alone is quiescence, not a clean-close witness;
-3. the Bridge snapshots the retained workspace and derives deterministic generation cryptographic
-   material for one exact successor identity;
-4. the immutable encrypted successor is uploaded through a bounded operation/object/digest/size/expiry
+3. the Bridge snapshots the retained workspace and packages one versioned BPGC0002 object
+   with exact identity, metadata and SHA-256;
+4. the immutable generation object is uploaded through a bounded operation/object/digest/size/expiry
    capability and then exactly verified;
 5. one canonical Profile Generation Successor Commit revalidates authenticated device authority,
    active verified base generation, expected profile version and exact Coordinator witness immediately
@@ -282,8 +282,8 @@ Generation lifecycle follows crash-safe saga/reconciliation semantics. For an or
    recovery/rematerialization is explicit;
 9. the next ordinary P2 launch again selects the authoritative active verified generation server-side;
    if its local materialization is absent, the Bridge downloads the exact server-described immutable
-   object, verifies exact size/digest and authenticated metadata before requesting historical opening
-   material, decrypts with exact identity binding, materializes it, and runs normal launch preflight.
+   object, verifies exact size/digest and identity metadata, checks the complete BPGW payload,
+   materializes it and runs normal launch preflight. The previous BPGC0001 format is rejected.
 
 Generic device-job and other generation transitions may reuse the same successor-commit semantic owner
 through their own outer application transaction, but no caller gains a second register/verify/activate
@@ -424,7 +424,7 @@ invariants remain stable beyond the phase:
   candidates are quarantined and rollback may target only a previously verified compatible generation.
 
 Phase 2F accepts the repository-local retained-close implementation of these rules: dirty browser state
-becomes durable only after writer shutdown, candidate validation, immutable encrypted upload, exact
+becomes durable only after writer shutdown, candidate validation, immutable generation upload, exact
 object verification and an authoritative fenced/CAS active-generation commit. The old base becomes
 superseded before ownership release; post-commit local candidate drift/failure requires rematerialization
 instead of reopening the base. Real browser/kernel-lock/device/provider execution remains External.
@@ -444,8 +444,8 @@ reopen path.
 ### 11.2 Local-first Windows crash resilience (accepted 2026-10-25)
 
 The baseline is the existing native Firefox profile/WAL/session recovery
-on a persistent local working directory. Cloud encrypted immutable
-generations, lease/fencing, and CAS are complementary remote coordination
+on a persistent local working directory. Immutable R2 generations with
+provider-managed at-rest encryption, lease/fencing and CAS are complementary remote coordination
 and backup, **not** a replacement for native local crash survival.
 Preserve unsynced working bytes and explicit recovery evidence across
 power loss, process failure and uncertain network/cloud saves. A
@@ -462,38 +462,29 @@ force-close-on-any-heartbeat-failure and 64 MiB full-RAM packaging
 remain *implementation gaps*, not target architecture. Provider/hosted
 staging and installed Windows acceptance are independent proofs.
 
-## 12. Key Hierarchy
+## 12. Profile Storage And Contact Key Boundaries
 
-```text
-versioned profile-generation root key in the protected Cloudflare keyring/provider
-  -> domain-separated HMAC-SHA256 derivation over
-     tenant + profile + generation + plaintext digest + root-key version
-     -> generation DEK domain
-     -> independent generation nonce-prefix domain
-        -> AEAD encrypted immutable generation in R2
-```
+Profile generations use the versioned BPGC0002 object with exact identity, bounded
+canonical metadata, SHA-256 and strict EOF. The application no longer issues a
+generation DEK/nonce, derives a generation root key or decrypts the payload.
+The immutable R2 object is encrypted at rest by the provider and transferred
+over TLS; private Worker access, device authorization, D1 descriptor binding and
+atomic CAS govern publication and recovery. SHA-256 proves bytes against the
+trusted descriptor, not end-to-end confidentiality or a keyed authentication tag.
+Existing BPGC0001 objects are unsupported by the new reader and remain untouched
+until a separately authorized source/target disposition.
 
-The root key never leaves its provider/keyring boundary. `encrypted-generation-domain` owns the KDF and
-canonical root-key identity (`profile-generation-root-v1-N`). DEK and nonce material are derived in
-separate domains from the exact generation context, so an exact pre-commit retry re-derives the same
-candidate material while a changed tenant/profile/generation/plaintext digest or root-key version changes
-the derived material. There is no authoritative D1 table of plaintext DEKs, no per-generation wrapped-DEK
-registry and no caller-selected nonce/key identity. A bounded authenticated machine response may carry
-only the exact derived DEK needed for current sealing/opening; owned secret buffers are zeroized where
-the implementation controls their lifetime. Generation metadata carries the canonical key id and is
-authenticated as part of the encrypted immutable object.
-
-Client contact protection is a separate application/adaptor key domain from generation storage:
+Client contact protection remains a separate application/adaptor key domain:
 contact display encryption keys and exact-lookup HMAC keys are distinct, versioned domains. The
 Phase 2A inner contract fixes separation, domain-separated lookup input and normalization metadata.
 Phase 2B accepts authoritative protected client-contact D1 persistence, current+legacy versioned
 keyring behavior, current-key writes, version-selected decrypt and lookup candidates across active
 lookup-key versions so planned rotation/backfill does not require plaintext database scans.
 
-Plain generation-root/derived-DEK/contact-encryption/HMAC key material never belongs in Git, D1, R2,
-logs, audit, events or client bundles. Production promotion still requires explicit root-key provider,
-rotation, recovery/escrow, restore and operator-separation proof; P3 repository-local acceptance does
-not grant Production authorization.
+Plain contact-encryption/HMAC key material never belongs in Git, D1, R2,
+logs, audit, events or client bundles. Production promotion still requires
+explicit provider-access, rotation, restore, retention and operator-separation
+proof; P3 repository-local acceptance does not grant Production authorization.
 
 ## 13. Events, Queues And Realtime
 

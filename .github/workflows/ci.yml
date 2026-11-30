@@ -2492,7 +2492,7 @@ jobs:
       # exact previous EXE does not. Keep this after the trusted attempt, but
       # before the fallback cleanup/build so stale cache binaries cannot leak.
       - name: Restore versioned Rust dependencies
-        if: steps.native-bridge.outcome != 'success' || (github.event_name == 'pull_request' && github.event.pull_request.number == 947)
+        if: steps.native-bridge.outcome != 'success'
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2 (immutable)
         with:
           shared-key: profile-bridge-ci-v1
@@ -2516,58 +2516,6 @@ jobs:
           --exclude cloudflare-adapters
           -- --skip fresh_lone_intent_first_seals_then_commit_and_next_claim_finishes_active_exact
           --skip production_verifier_accepts_only_exact_pinned_application_signature
-
-      # Temporary QA #870 transport only: publish the existing libtest executable
-      # for PR #947 physical acceptance. Remove these steps before merging.
-      # This builds but never executes ignored staging tests on the hosted runner.
-      - name: Compile disposable QA870 Windows libtest runner
-        if: github.event_name == 'pull_request' && github.event.pull_request.number == 947
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          $eventsPath = Join-Path $env:RUNNER_TEMP 'profile-bridge-libtest-build.jsonl'
-          cargo test --locked -p profile-bridge --lib --no-run --message-format=json | Out-File -LiteralPath $eventsPath -Encoding utf8
-          if ($LASTEXITCODE -ne 0) { throw 'Native libtest compilation failed' }
-          $executables = @(
-            Get-Content -LiteralPath $eventsPath | ForEach-Object {
-              if (-not $_.StartsWith('{')) { return }
-              $event = $_ | ConvertFrom-Json
-              if ($event.reason -eq 'compiler-artifact' -and
-                  $event.target.name -eq 'profile_bridge' -and
-                  @($event.target.kind) -contains 'lib' -and
-                  $event.executable) {
-                $event.executable
-              }
-            }
-          )
-          if ($executables.Count -ne 1 -or -not (Test-Path -LiteralPath $executables[0] -PathType Leaf)) {
-            throw "Expected one exact-head Profile Bridge libtest executable; observed $($executables.Count)"
-          }
-          $destination = Join-Path $env:RUNNER_TEMP 'profile-bridge-libtest-qa870.exe'
-          Copy-Item -LiteralPath $executables[0] -Destination $destination -ErrorAction Stop
-          Write-Host "Disposable native libtest bytes: $((Get-Item -LiteralPath $destination).Length)"
-
-      - name: Upload disposable QA870 Windows libtest runner
-        if: github.event_name == 'pull_request' && github.event.pull_request.number == 947
-        id: qa870-native-libtest-upload
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        with:
-          path: ${{ runner.temp }}/profile-bridge-libtest-qa870.exe
-          archive: false
-          if-no-files-found: error
-          retention-days: 3
-
-      - name: Verify disposable QA870 Windows libtest digest
-        if: github.event_name == 'pull_request' && github.event.pull_request.number == 947
-        shell: pwsh
-        env:
-          UPLOADED_DIGEST: ${{ steps.qa870-native-libtest-upload.outputs.artifact-digest }}
-        run: |
-          $expected = (Get-FileHash -Algorithm SHA256 (Join-Path $env:RUNNER_TEMP 'profile-bridge-libtest-qa870.exe')).Hash.ToLowerInvariant()
-          if (-not $env:UPLOADED_DIGEST -or $env:UPLOADED_DIGEST -ne $expected) {
-            throw 'Disposable QA870 native libtest artifact digest mismatch'
-          }
 
       - name: Build release Profile Bridge executable
         if: steps.native-bridge.outcome != 'success'

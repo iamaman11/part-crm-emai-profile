@@ -14,7 +14,7 @@ Release/Capability admission. Those concerns are composed through their natural 
 
 ## 1.1. Permanent local-first crash-resilience invariant (accepted 2026-10-25)
 
-**Local Firefox/Camoufox crash resilience is the baseline product property; encrypted cloud
+**Local Firefox/Camoufox crash resilience is the baseline product property; verified cloud
 synchronization is an additive, independently recoverable layer.** A managed browser Profile
 must not become less durable or ordinarily less recoverable on the same Windows device solely
 because Bridge, the coordinator, the network, or the cloud-save transport failed.
@@ -65,8 +65,8 @@ safe recovery mechanism for an interrupted local writer. The Bridge MUST:
   Firefox browser usability (`WORKING`).
 - Make the cloud operation bounded and independent of browsing: after a verified
   quiescent snapshot boundary, stream the profile in bounded memory into an immutable
-  encrypted generation, exact-verify its storage object, CAS the active cloud
-  pointer and retain recoverable N-1 with separately restorable keys. Large
+  BPGC0002 generation, exact-verify its SHA-256 storage object, CAS the active cloud
+  pointer and retain recoverable prior evidence without a generation keyring. Large
   256/512 MiB profiles, quotas, 100 sequential saves and 100 profiles are
   acceptance requirements; the current 64 MiB full-RAM snapshot is not a
   compliant design.
@@ -107,26 +107,26 @@ current shipping code is **OPEN** until code and installed-Windows evidence prov
   Reconcile after fresh rights, coordinator writer proof, native OS handles/
   processes and the existing local lock owner; never admit a second writer.
 - **One automatic save path:** witnessed normal browser close → durable
-  unsynced intent → bounded encrypted upload → exact R2 verification →
+  unsynced intent → bounded BPGC0002 upload → exact R2 verification →
   authorized D1/CAS commit. When network is lost, retain original files and
   the exact attempt. On recovery while the application is alive, or on the
   *next application start* when it was not alive, the same existing owner
   automatically performs read-only exact commit observation before any
-  authorized continuation. No new candidate, key, blind PUT or commit is
+  authorized continuation. No new candidate, blind PUT or commit is
   invented after an unknown response. A stopped application cannot act on
   reconnect until it is launched; do not add a second background sync agent.
-- **Steady-state retention:** no more than current encrypted cloud generation
-  plus **one independently decryptable/browser-proven WORKING LKG** per
+- **Steady-state retention:** no more than current immutable cloud generation
+  plus **one independently verifiable/browser-proven WORKING LKG** per
   Profile; LKG may be N-k rather than chronological N−1. Full snapshots
   include cookies, WAL, IndexedDB, extension state, sessions and settings.
   One principal local working directory remains; all normal superseded
   snapshots, temporary plaintext/sealed staging and unneeded R2 full
   objects are eventually reclaimed by current generation/local-profile
-  owners using verified references and keys. Auditable *metadata* can
-  remain without keeping corresponding redundant encrypted full objects.
+  owners using verified references. Auditable *metadata* can
+  remain without keeping corresponding redundant full R2 objects.
 - **Safety exception to quotas:** while a save, recovery, conflict or prune
   effect is pending/uncertain, preserve all dirty, only-copy, current and
-  last-working full objects and needed root-key versions. A strict two-file
+  last-working full objects. A strict two-file
   deletion rule must never destroy data in order to meet the normal budget.
   Cleanup is no-replace, crash-safe, retried and idempotent only after proving
   the exact objects expendable; never silently roll back the server pointer.
@@ -137,7 +137,7 @@ lost PUT/commit HTTP response → read-only exact observation before retry;
 Bridge/Windows crash with persistent lock → same original Firefox directory
 after fresh single-writer proof; active foreign writer/revoked ACL → bytes
 retained but no launch; repeated 100 saves → settled full R2 copies
-at most N+LKG, no old local full clones, last-good key restorable;
+at most N+LKG, no old local full clones, last-good object independently restorable;
 interrupted cleanup protects originals; 256/512 MiB snapshots retain
 full browser state with bounded RAM, disk and retries.
 
@@ -282,7 +282,7 @@ claims, profile data or local paths. Close-observation failure never fabricates 
    after launch), `sessionstore-final-state-write-complete`, and a released
    native writer lock. Lock release alone is not a clean-close witness. This
    positive witness is the **automatic** save trigger: retain the same working
-   `user_data` and durable unsynced intent, then perform encrypted generation
+   `user_data` and durable unsynced intent, then perform verified generation
    upload, storage verification, authoritative CAS/commit, and truthful status.
    The entire save must still have **fresh** allowed ownership/effect authority.
    Do not wait for a heartbeat tick to notice close, and do not equate a
@@ -368,7 +368,7 @@ Observed progression:
       -> BROWSER_READY (official Playwright event)
       -> BROWSER_CLOSED (SDK observation and native Firefox writer release)
       -> DIRTY_CLOSED (original .local-unsynced marker)
-      -> SYNCING (same Rust owner; exact encrypted successor)
+      -> SYNCING (same Rust owner; exact SHA-256 generation successor)
       -> CURRENT_CONFIRMED (D1 receipt and durable clean marker)
 
 An observed native writer that exits **before BrowserReady** has a distinct recoverable diagnostic
@@ -519,7 +519,8 @@ download the object. A different cached generation, regardless of mtime, is not 
 
 A missing binding on an existing generation is **not** permission to delete or adopt data.
 With the currently claimed coordinator lease and exact local device/epoch lock, the existing owner
-requests the exact current VERIFIED server descriptor and decrypts its authenticated object.
+requests the exact current VERIFIED server descriptor and validates its full
+BPGC0002 identity, size, SHA-256 and BPGW snapshot before local publication.
 Recovery of host-local binding is permitted only when a full byte-for-byte comparison, including
 mutable `user_data`, succeeds with no Firefox writer lock. Diverging local bytes and uncertain
 locks are retained and produce a typed recovery refusal. Malformed/foreign binding evidence is
