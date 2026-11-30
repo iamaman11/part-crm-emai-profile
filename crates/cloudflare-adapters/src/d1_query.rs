@@ -804,7 +804,11 @@ mod tests {
         ))?;
         assert_eq!(
             profile_directory_cursor(&QueryPageRequest::new(page_size, Some(safe_boundary)))?,
-            (0, super::MAX_D1_JS_INTEGER, "profile_01JQUERYNEW".to_owned())
+            (
+                0,
+                super::MAX_D1_JS_INTEGER,
+                "profile_01JQUERYNEW".to_owned()
+            )
         );
         let page = profile_page(
             vec![
