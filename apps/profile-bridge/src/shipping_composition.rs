@@ -212,6 +212,7 @@ mod windows {
         BRIDGE_PROFILE_GENERATION_OBSERVE_PATH_TEMPLATE, BridgeGenerationSuccessorCommitOutcomeDto,
         BridgeGenerationSuccessorCommitResponse, BridgeGenerationSuccessorObserveResponse,
     };
+    use encrypted_generation_domain::inspect_generation_metadata_prelude;
     #[cfg(test)]
     use profile_platform_primitives::CorrelationId;
     use profile_platform_primitives::{GenerationId, UnixMillis};
@@ -1837,6 +1838,51 @@ mod windows {
         }
     }
 
+    /// An initial generation has no predecessor to retire. Its independent
+    /// cold-current proof is still successful; only successor generations
+    /// need the optional D1 retirement admission.
+    fn cold_current_has_retirable_predecessor(prelude: &[u8]) -> Result<bool, Cause> {
+        inspect_generation_metadata_prelude(prelude)
+            .map(|inspected| inspected.metadata().base_generation_id().is_some())
+            .map_err(|_| Cause::IntegrityFailed)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn cold_current_retirement_is_not_applicable_to_initial_generation() {
+        use encrypted_generation_domain::{
+            GenerationIdentity, GenerationMetadata, seal_generation,
+        };
+        use profile_platform_primitives::{ProfileId, TenantId};
+
+        let tenant = TenantId::parse("tenant_01JSTEP9").expect("tenant");
+        let profile = ProfileId::parse("profile_01JSTEP9").expect("profile");
+        let generation = GenerationId::parse("generation_01JSTEP9").expect("generation");
+        let predecessor = GenerationId::parse("generation_01JSTEP8").expect("predecessor");
+        for (base, expected) in [(None, false), (Some(predecessor), true)] {
+            let metadata = GenerationMetadata::for_plaintext(
+                GenerationIdentity::new(tenant.clone(), profile.clone(), generation.clone(), base),
+                b"native snapshot",
+            )
+            .expect("metadata");
+            let sealed = seal_generation(&metadata, b"native snapshot").expect("sealed");
+            let inspected = inspect_generation_metadata_prelude(sealed.container())
+                .expect("canonical metadata prelude");
+            let prelude = &sealed.container()[..inspected.prelude_bytes()];
+            assert_eq!(
+                cold_current_has_retirable_predecessor(prelude),
+                Ok(expected)
+            );
+
+            let mut corrupted = prelude.to_vec();
+            corrupted[0] ^= 1;
+            assert_eq!(
+                cold_current_has_retirable_predecessor(&corrupted),
+                Err(Cause::IntegrityFailed)
+            );
+        }
+    }
+
     #[cfg(test)]
     #[test]
     fn post_save_proof_classifies_existing_typed_failures_without_reclassifying_save() {
@@ -1939,23 +1985,36 @@ mod windows {
             )
             .map_err(cold_current_proof_failure_cause)
         })();
-        let (admitted, cause) = match evidence {
-            Ok((digest, prelude)) => {
-                let admitted = try_admit_retirement_after_cold_restore(
-                    intent, binding, origin, generation, version, digest, &prelude,
-                );
-                (
-                    admitted,
-                    if admitted {
-                        Cause::None
-                    } else {
-                        Cause::OtherSafeFailure
-                    },
-                )
-            }
+        let (admitted, outcome, cause) = match evidence {
+            Ok((digest, prelude)) => match cold_current_has_retirable_predecessor(&prelude) {
+                Ok(false) => {
+                    // First confirmed generation: full cold read-back passed,
+                    // but no predecessor exists and no retirement is needed.
+                    (false, Outcome::Succeeded, Cause::None)
+                }
+                Ok(true) => {
+                    let admitted = try_admit_retirement_after_cold_restore(
+                        intent, binding, origin, generation, version, digest, &prelude,
+                    );
+                    (
+                        admitted,
+                        if admitted {
+                            Outcome::Succeeded
+                        } else {
+                            Outcome::Unconfirmed
+                        },
+                        if admitted {
+                            Cause::None
+                        } else {
+                            Cause::OtherSafeFailure
+                        },
+                    )
+                }
+                Err(cause) => (false, Outcome::Unconfirmed, cause),
+            },
             Err(cause) => {
                 eprintln!("BRIDGE_COLD_CURRENT_RETIREMENT_PROOF_DEFERRED");
-                (false, cause)
+                (false, Outcome::Unconfirmed, cause)
             }
         };
         let duration_ms = u64::try_from(started.elapsed().as_millis())
@@ -1963,11 +2022,7 @@ mod windows {
             .min(86_400_000);
         report::record_current(
             Stage::SyncColdProof,
-            if admitted {
-                Outcome::Succeeded
-            } else {
-                Outcome::Unconfirmed
-            },
+            outcome,
             Cloud::CommittedExact,
             cause,
             duration_ms,
