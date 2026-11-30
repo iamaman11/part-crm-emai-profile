@@ -4,6 +4,8 @@ import type { dispatchBrowserProfileOpen, ProfileListPageDto } from './api';
 
 type ListedProfile = ProfileListPageDto['profiles'][number];
 
+export const PROFILE_OPEN_REQUESTED = 'Open requested. The first launch can take more than a minute.';
+
 /** A list-row user gesture. The installed Bridge owns launch admission; the
  * CRM read projection only explains whether this actor may request Open.
  */
@@ -67,7 +69,7 @@ export function ProfileOpenAction({
       </details>
       {openRequested && (
         <small className="profile-open-reason" role="status">
-          Windows Open requested. This page cannot confirm BrowserReady or cloud Saved; check the Bridge diagnostics if no window appears.
+          {PROFILE_OPEN_REQUESTED}
         </small>
       )}
       {unavailable && <small className="profile-open-reason" id={reasonId}>{unavailable}</small>}

@@ -2,8 +2,22 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { TenantProvider } from '../../app/TenantContext';
+import { listClients } from '../../shared/api/generated/operations';
 import { assignProfile, changeGenerationActivation, deleteProfile, detachProfile, dispatchBrowserProfileDelete, dispatchBrowserProfileOpen, dispatchReadyLocalCopyEviction, getCoordinator, getGeneration, getProfile, renameProfile } from './api';
 import { ProfilesWorkspace } from './ProfilesWorkspace';
+
+vi.mock('../../shared/api/generated/operations', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../shared/api/generated/operations')>(),
+  listClients: vi.fn(),
+}));
+beforeEach(() => {
+  vi.mocked(listClients).mockResolvedValue({
+    clients: [
+      { clientId: 'client_test', displayName: 'Test Client', status: 'ACTIVE', kind: 'PERSON', version: 1 },
+      { clientId: 'client_archived', displayName: 'Archived Client', status: 'ARCHIVED', kind: 'PERSON', version: 2 },
+    ],
+  });
+});
 
 vi.mock('./api', () => ({
   dispatchBrowserProfileOpen: vi.fn(),
@@ -178,11 +192,13 @@ describe('Profile card client relationship (#870)', () => {
 
     expect(await screen.findByRole('heading', { name: 'profile_test' })).toBeTruthy();
     fireEvent.click(await screen.findByText('Manage client association'));
-    fireEvent.change(screen.getByLabelText('Client ID'), { target: { value: 'client_test' } });
+    await screen.findByRole('option', { name: 'Test Client' });
+    expect(screen.queryByRole('option', { name: 'Archived Client' })).toBeNull();
+    fireEvent.change(screen.getByRole('combobox', { name: 'Client' }), { target: { value: 'client_test' } });
     fireEvent.change(screen.getByLabelText('Reason', { selector: '#profile-client-association-reason' }), { target: { value: 'Verified relationship' } });
     fireEvent.click(screen.getByRole('button', { name: 'Attach client' }));
     await waitFor(() => expect(assignProfile).toHaveBeenCalledTimes(1));
-    await waitFor(() => expect(screen.getByText('client_test')).toBeTruthy());
+    await waitFor(() => expect(screen.getByText('Test Client', { selector: 'dd' })).toBeTruthy());
 
     fireEvent.change(screen.getByLabelText('Reason', { selector: '#profile-client-association-reason' }), { target: { value: 'Verified detachment' } });
     fireEvent.click(screen.getByRole('button', { name: 'Detach client' }));
@@ -216,7 +232,8 @@ describe('Profile card client relationship (#870)', () => {
     );
     await screen.findByRole('heading', { name: 'profile_test' });
     fireEvent.click(await screen.findByText('Manage client association'));
-    fireEvent.change(screen.getByLabelText('Client ID'), { target: { value: 'client_test' } });
+    await screen.findByRole('option', { name: 'Test Client' });
+    fireEvent.change(screen.getByRole('combobox', { name: 'Client' }), { target: { value: 'client_test' } });
     fireEvent.change(screen.getByLabelText('Reason', { selector: '#profile-client-association-reason' }), { target: { value: 'Test assignment' } });
     fireEvent.click(screen.getByRole('button', { name: 'Attach client' }));
     expect(await screen.findByText(/Relationship command completed, but the new metadata version was not confirmed/)).toBeTruthy();
@@ -224,7 +241,7 @@ describe('Profile card client relationship (#870)', () => {
     expect(assignProfile).toHaveBeenCalledTimes(1);
     current = { ...current, metadataVersion: 5, linkedClientId: 'client_test' };
     fireEvent.click(screen.getByRole('button', { name: 'Refresh relationship' }));
-    await waitFor(() => expect(screen.getByText('client_test')).toBeTruthy());
+    await waitFor(() => expect(screen.getByText('Test Client', { selector: 'dd' })).toBeTruthy());
     expect(screen.queryByText(/Relationship command completed, but the new metadata version was not confirmed/)).toBeNull();
     expect(assignProfile).toHaveBeenCalledTimes(1);
   });
@@ -338,7 +355,14 @@ describe('ProfilesWorkspace generation refresh (#802 F06)', () => {
     expect(localOpen).toHaveBeenCalledWith(
       'tenant_test', 'actor_test', 'profile_test', 7, 'READY',
     );
+    expect(screen.getByText('Open requested. The first launch can take more than a minute.')).toBeTruthy();
+    expect(screen.getByText('Verified copy recorded')).toBeTruthy();
     expect(profileLookup).toHaveBeenCalledTimes(1);
+
+    localOpen.mockImplementationOnce(() => { throw new Error('protocol unavailable'); });
+    fireEvent.click(open);
+    expect(screen.getByRole('alert').textContent).toContain('Could not send the Open request');
+    expect(screen.queryByText(/Open requested/)).toBeNull();
   });
 
   beforeEach(() => {

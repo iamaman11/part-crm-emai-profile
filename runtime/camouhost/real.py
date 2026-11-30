@@ -1881,14 +1881,13 @@ async def run_local_profile(root: Path, config: dict[str, Any] | None, first_run
         # Warm local Open must not re-import and rehash the pinned model.
         # Only the first empty DRAFT calls materialize_candidate_identity(),
         # which performs the official model verification before fpgen.
-        lock, _ = load_runtime_lock()
         # Rust owns and holds exclusive local workspace admission. The
         # canonical configuration and first-run decision arrive in memory.
-        options = (
-            first_sdk_options
-            if first_sdk_options is not None
-            else native_sdk_replay_options(lock, root, config)
-        )
+        if first_sdk_options is None:
+            lock, _ = load_runtime_lock()
+            options = native_sdk_replay_options(lock, root, config)
+        else:
+            options = first_sdk_options
         report_runtime_stage("launch", "options_ready")
         report_runtime_stage("launch", "before_browser_enter")
         session = await launch_native_camoufox(
