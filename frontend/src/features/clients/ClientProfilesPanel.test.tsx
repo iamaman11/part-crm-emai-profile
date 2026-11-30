@@ -11,7 +11,7 @@ import {
   dispatchBrowserProfileOpen,
 } from '../profiles';
 import { ClientProfilesPanel } from './ClientProfilesPanel';
-import { listClientProfiles } from './api';
+import { getClient, listClientProfiles } from './api';
 import { invokeProfileBridgeDiagnostics } from '../../shared/bridgeDiagnostics';
 
 vi.mock('../profiles', async (importOriginal) => ({
@@ -25,6 +25,7 @@ vi.mock('../profiles', async (importOriginal) => ({
 }));
 
 vi.mock('./api', () => ({
+  getClient: vi.fn(),
   listClientProfiles: vi.fn(),
 }));
 vi.mock('../../shared/bridgeDiagnostics', () => ({ invokeProfileBridgeDiagnostics: vi.fn() }));
@@ -35,6 +36,7 @@ const mockedDetachProfile = vi.mocked(detachProfile);
 const mockedGetProfile = vi.mocked(getProfile);
 const mockedListProfiles = vi.mocked(listProfiles);
 const mockedListClientProfiles = vi.mocked(listClientProfiles);
+const mockedGetClient = vi.mocked(getClient);
 const mockedOpen = vi.mocked(dispatchBrowserProfileOpen);
 
 const tenantId = 'tenant_01JCLIENTPROFILES';
@@ -54,7 +56,11 @@ function profileItem(profileId: string, version: number) {
   };
 }
 
-function renderPanel(onMutated = vi.fn().mockResolvedValue(undefined), selectedActorId: string | null = actorId) {
+function renderPanel(
+  onMutated = vi.fn().mockResolvedValue(undefined),
+  selectedActorId: string | null = actorId,
+  clientStatus: 'ACTIVE' | 'ARCHIVED' | 'MERGED' = 'ACTIVE',
+) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
@@ -62,7 +68,8 @@ function renderPanel(onMutated = vi.fn().mockResolvedValue(undefined), selectedA
     onMutated,
     ...render(
       <QueryClientProvider client={queryClient}>
-        <ClientProfilesPanel tenantId={tenantId} actorId={selectedActorId} clientId={clientId} onMutated={onMutated} />
+        <ClientProfilesPanel tenantId={tenantId} actorId={selectedActorId} clientId={clientId}
+          clientStatus={clientStatus} onMutated={onMutated} />
       </QueryClientProvider>,
     ),
   };
@@ -71,6 +78,13 @@ function renderPanel(onMutated = vi.fn().mockResolvedValue(undefined), selectedA
 describe('ClientProfilesPanel relationship and native Open navigation', () => {
   beforeEach(() => {
     vi.resetAllMocks();
+    mockedGetClient.mockResolvedValue({
+      clientId,
+      displayName: 'Test client',
+      kind: 'PERSON',
+      status: 'ACTIVE',
+      version: 1,
+    });
     mockedListClientProfiles.mockResolvedValue({ profiles: [], nextCursor: null });
     mockedListProfiles.mockResolvedValue({ profiles: [], nextCursor: null });
     mockedCreateProfile.mockResolvedValue({
@@ -134,15 +148,87 @@ describe('ClientProfilesPanel relationship and native Open navigation', () => {
     await waitFor(() => expect(picker.textContent).toContain('Sales mailbox'));
     expect(picker.textContent).not.toContain('Already linked');
     await user.selectOptions(picker, 'profile_01JCLIENTPROFILES_PICK');
-    await user.type(screen.getByLabelText('Reason for association'), 'used by this client');
-    await user.click(screen.getByRole('button', { name: 'Attach / reassign' }));
+    await user.click(screen.getByRole('button', { name: 'Attach selected profile' }));
 
     await waitFor(() => expect(mockedAssignProfile).toHaveBeenCalledWith(
       tenantId,
       'profile_01JCLIENTPROFILES_PICK',
-      { clientId, reason: 'used by this client', expectedMetadataVersion: 5 },
+      { clientId, reason: 'Attached from the client card', expectedMetadataVersion: 5 },
       expect.any(String),
     ));
+  });
+
+  it('attaches an existing DRAFT by name without exposing an advanced ID or asking for a reason', async () => {
+    const profileId = 'profile_01JCLIENTPROFILES_DRAFTLINK';
+    mockedListProfiles.mockResolvedValue({
+      profiles: [{ ...profileItem(profileId, 1), status: 'DRAFT', displayName: 'First-time browser', linkedClientId: null }],
+      nextCursor: null,
+    });
+    mockedGetProfile.mockResolvedValue({ ...profileItem(profileId, 1), status: 'DRAFT', linkedClientId: null });
+    const user = userEvent.setup();
+    renderPanel();
+
+    const picker = await screen.findByRole('combobox', { name: 'Available profiles' });
+    await waitFor(() => expect(picker.textContent).toContain('First-time browser'));
+    await user.selectOptions(picker, profileId);
+    expect(screen.getByLabelText('Profile ID').closest('details')?.open).toBe(false);
+    await user.click(screen.getByRole('button', { name: 'Attach selected profile' }));
+
+    await waitFor(() => expect(mockedAssignProfile).toHaveBeenCalledExactlyOnceWith(
+      tenantId,
+      profileId,
+      { clientId, reason: 'Attached from the client card', expectedMetadataVersion: 1 },
+      expect.any(String),
+    ));
+    expect(mockedCreateProfile).not.toHaveBeenCalled();
+  });
+
+  it('does not silently override a selected profile with a conflicting advanced identifier', async () => {
+    const profileId = 'profile_01JCLIENTPROFILES_VISIBLE';
+    mockedListProfiles.mockResolvedValue({
+      profiles: [{ ...profileItem(profileId, 2), linkedClientId: null }],
+      nextCursor: null,
+    });
+    const user = userEvent.setup();
+    renderPanel();
+
+    const picker = await screen.findByRole('combobox', { name: 'Available profiles' });
+    await waitFor(() => expect(picker.textContent).toContain(profileId));
+    await user.selectOptions(picker, profileId);
+    await user.click(screen.getByText('Advanced options'));
+    await user.type(screen.getByLabelText('Profile ID'), 'profile_01JCLIENTPROFILES_OTHER');
+    await user.click(screen.getByRole('button', { name: 'Attach selected profile' }));
+
+    expect(screen.getByText(/Choose one profile. Clear the advanced identifier/)).toBeTruthy();
+    expect(mockedAssignProfile).not.toHaveBeenCalled();
+    expect(mockedGetProfile).not.toHaveBeenCalled();
+  });
+
+  it('blocks both create and attachment for an archived client', async () => {
+    mockedListProfiles.mockResolvedValue({
+      profiles: [{ ...profileItem('profile_01JCLIENTPROFILES_TEST', 1), linkedClientId: null }],
+      nextCursor: null,
+    });
+    renderPanel(undefined, actorId, 'ARCHIVED');
+
+    expect(await screen.findByText(/Profile creation and attachment require an active client/)).toBeTruthy();
+    expect((screen.getByRole('button', { name: 'Create and attach profile' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: 'Attach selected profile' }) as HTMLButtonElement).disabled).toBe(true);
+    expect(mockedCreateProfile).not.toHaveBeenCalled();
+    expect(mockedAssignProfile).not.toHaveBeenCalled();
+  });
+
+  it('rechecks server client status before profile creation, even when the visible card is stale', async () => {
+    mockedGetClient.mockResolvedValueOnce({ clientId, kind: 'PERSON', displayName: 'Archived meanwhile', status: 'ARCHIVED', version: 2 });
+    const user = userEvent.setup();
+    renderPanel();
+    await user.type(screen.getByLabelText('New profile name'), 'Must not create');
+    await user.click(screen.getByRole('button', { name: 'Create and attach profile' }));
+
+    await screen.findByRole('alert');
+    expect(mockedGetClient).toHaveBeenCalledTimes(1);
+    expect(mockedCreateProfile).not.toHaveBeenCalled();
+    expect(mockedAssignProfile).not.toHaveBeenCalled();
   });
 
   it('paginates the accessible profile picker instead of limiting selection to the first page', async () => {
@@ -216,6 +302,74 @@ describe('ClientProfilesPanel relationship and native Open navigation', () => {
     expect(mockedCreateProfile.mock.calls[1]![3]).toBe(mockedCreateProfile.mock.calls[0]![3]);
     expect(mockedAssignProfile).toHaveBeenCalledTimes(1);
     expect(mockedGetProfile).toHaveBeenCalledTimes(3);
+  });
+
+  it('reuses the original assignment key when an unconfirmed Create-and-attach is retried', async () => {
+    let readCount = 0;
+    mockedGetProfile.mockImplementation(async (_tenant, id) => ({
+      ...profileItem(id, 1),
+      linkedClientId: ++readCount === 3 ? clientId : null,
+    }));
+    mockedAssignProfile.mockRejectedValueOnce(new Error('Lost association acknowledgement'));
+    const user = userEvent.setup();
+    renderPanel();
+
+    await user.type(screen.getByLabelText('New profile name'), 'Stable retry identity');
+    await user.click(screen.getByRole('button', { name: 'Create and attach profile' }));
+    await screen.findByRole('alert');
+    await user.click(screen.getByRole('button', { name: 'Retry creation / attachment' }));
+
+    expect((await screen.findByRole('status')).textContent).toContain('Profile created and linked');
+    expect(mockedCreateProfile).toHaveBeenCalledTimes(2);
+    expect(mockedCreateProfile.mock.calls[0]![1]).toBe(mockedCreateProfile.mock.calls[1]![1]);
+    expect(mockedCreateProfile.mock.calls[0]![3]).toBe(mockedCreateProfile.mock.calls[1]![3]);
+    expect(mockedAssignProfile).toHaveBeenCalledTimes(2);
+    expect(mockedAssignProfile.mock.calls[0]![3]).toBe(mockedAssignProfile.mock.calls[1]![3]);
+    expect(mockedAssignProfile.mock.calls[0]![3]).not.toBe(mockedCreateProfile.mock.calls[0]![3]);
+  });
+
+  it('preserves the original attachment key after a lost response and checks the relationship before retry', async () => {
+    const profileId = 'profile_01JCLIENTPROFILES_ACK';
+    mockedListProfiles.mockResolvedValue({
+      profiles: [{ ...profileItem(profileId, 2), linkedClientId: null }], nextCursor: null,
+    });
+    mockedGetProfile.mockResolvedValue({ ...profileItem(profileId, 2), linkedClientId: null });
+    mockedAssignProfile.mockRejectedValueOnce(new Error('Network failed after dispatch'));
+    const user = userEvent.setup();
+    renderPanel();
+
+    const picker = await screen.findByRole('combobox', { name: 'Available profiles' });
+    await waitFor(() => expect(picker.textContent).toContain(profileId));
+    await user.selectOptions(picker, profileId);
+    await user.click(screen.getByRole('button', { name: 'Attach selected profile' }));
+    await waitFor(() => expect(mockedAssignProfile).toHaveBeenCalledTimes(1));
+    expect((await screen.findByRole('button', { name: 'Attach selected profile' }) as HTMLButtonElement).disabled).toBe(true);
+    await user.click(await screen.findByRole('button', { name: 'Retry same attachment' }));
+
+    await waitFor(() => expect(mockedAssignProfile).toHaveBeenCalledTimes(2));
+    expect(mockedAssignProfile.mock.calls[0]![3]).toBe(mockedAssignProfile.mock.calls[1]![3]);
+    expect(mockedCreateProfile).not.toHaveBeenCalled();
+  });
+
+  it('does not report a successful attachment from a receipt without a matching server readback', async () => {
+    const profileId = 'profile_01JCLIENTPROFILES_UNCONFIRMED';
+    mockedListProfiles.mockResolvedValue({
+      profiles: [{ ...profileItem(profileId, 2), linkedClientId: null }], nextCursor: null,
+    });
+    mockedGetProfile.mockResolvedValue({ ...profileItem(profileId, 2), linkedClientId: null });
+    const user = userEvent.setup();
+    const { onMutated } = renderPanel();
+
+    const picker = await screen.findByRole('combobox', { name: 'Available profiles' });
+    await waitFor(() => expect(picker.textContent).toContain(profileId));
+    await user.selectOptions(picker, profileId);
+    await user.click(screen.getByRole('button', { name: 'Attach selected profile' }));
+
+    const warning = await screen.findByRole('button', { name: 'Retry same attachment' });
+    expect(warning.closest('[role="alert"]')?.textContent).toContain('Profile attachment is not confirmed');
+    expect(mockedAssignProfile).toHaveBeenCalledTimes(1);
+    expect(mockedGetProfile).toHaveBeenCalledTimes(2);
+    expect(onMutated).not.toHaveBeenCalled();
   });
 
   it('does not claim a linked profile when the authoritative association readback is missing', async () => {
@@ -372,23 +526,28 @@ describe('ClientProfilesPanel relationship and native Open navigation', () => {
   });
 
   it('loads the profile through its own visibility boundary before attach or atomic reassign', async () => {
-    mockedGetProfile.mockResolvedValue({
+    const assignedToOther = {
       profileId: 'profile_01JCLIENTPROFILES_ATTACH',
       displayName: 'profile_01JCLIENTPROFILES_ATTACH',
       status: 'READY',
       version: 7,
       metadataVersion: 7,
       linkedClientId: 'client_01JOTHER',
-    });
+      activeGenerationId: null,
+      canOperate: true,
+    } as const;
+    mockedGetProfile
+      .mockResolvedValueOnce(assignedToOther)
+      .mockResolvedValue({ ...assignedToOther, linkedClientId: clientId });
 
     const user = userEvent.setup();
     const { onMutated } = renderPanel();
 
     await screen.findByText(/No profiles attached to this client are visible to your account/);
-    await user.click(screen.getByText('Advanced: enter a profile ID'));
+    await user.click(screen.getByText('Advanced options'));
     await user.type(screen.getByLabelText('Profile ID'), 'profile_01JCLIENTPROFILES_ATTACH');
     await user.type(screen.getByLabelText('Reason for association'), 'move to selected client');
-    await user.click(screen.getByRole('button', { name: 'Attach / reassign' }));
+    await user.click(screen.getByRole('button', { name: 'Attach selected profile' }));
 
     await waitFor(() => expect(mockedAssignProfile).toHaveBeenCalledTimes(1));
     expect(mockedGetProfile).toHaveBeenCalledWith(tenantId, 'profile_01JCLIENTPROFILES_ATTACH');

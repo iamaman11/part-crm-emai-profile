@@ -6,18 +6,22 @@ export function ClientRegistryList({
   clients,
   selectedClientId,
   onSelect,
+  onCreate,
 }: {
   clients: ReadonlyArray<ClientProjection>;
   selectedClientId: string | null;
   onSelect: (clientId: string) => void;
+  onCreate: (source: HTMLButtonElement) => void;
 }) {
   const [search, setSearch] = useState('');
   const [showArchived, setShowArchived] = useState(false);
   const term = search.trim().toLocaleLowerCase();
   const visible = clients
-    .filter((client) => (showArchived || client.status === 'ACTIVE' || client.clientId === selectedClientId) && (
-      client.displayName.toLocaleLowerCase().includes(term)
-      || client.clientId.toLocaleLowerCase().includes(term)
+    .filter((client) => client.clientId === selectedClientId || (
+      (showArchived || client.status === 'ACTIVE') && (
+        client.displayName.toLocaleLowerCase().includes(term)
+        || client.clientId.toLocaleLowerCase().includes(term)
+      )
     ))
     .sort((a, b) => a.displayName.localeCompare(b.displayName));
   const archivedCount = clients.filter((client) => client.status !== 'ACTIVE').length;
@@ -55,7 +59,9 @@ export function ClientRegistryList({
           ))}
         </div>
       )}
-      <p className="muted"><a href="#create-client">+ Create client</a></p>
+      <button type="button" className="secondary" onClick={(event) => onCreate(event.currentTarget)}>
+        + Create client
+      </button>
     </section>
   );
 }

@@ -88,6 +88,8 @@ tbody tr:hover { background: var(--subtle); }
 .profile-row-actions button { white-space: nowrap; }
 .profile-row-id { display: block; margin-top: .18rem; color: var(--muted); font-size: .75rem; overflow-wrap: anywhere; }
 .profile-open-control { display: flex; flex-direction: column; align-items: flex-start; gap: .3rem; }
+.profile-observation { display: grid; gap: .15rem; width: min(100%, 22rem); min-width: 0; }
+.profile-observation small { font-size: .78rem; line-height: 1.4; overflow-wrap: anywhere; }
 .profile-open-diagnostics { background: transparent; color: var(--ink); border-color: var(--line); padding: .35rem .6rem; min-height: 2rem; font-size: .78rem; }
 .profile-open-reason { color: var(--muted); font-size: .78rem; line-height: 1.35; max-width: 22rem; }
 .status-pill { display: inline-flex; align-items: center; gap: .4rem; padding: .25rem .55rem; border-radius: 999px; background: var(--neutral-bg); color: var(--neutral-fg); font-size: .74rem; font-weight: 750; white-space: nowrap; }
@@ -101,6 +103,8 @@ tbody tr:hover { background: var(--subtle); }
 .client-picker .client-name { display: block; font-weight: 700; overflow-wrap: anywhere; }
 .client-picker .client-kind { display: block; margin-top: .2rem; color: var(--muted); font-size: .75rem; }
 .client-registry-list + .muted { margin-bottom: 0; }
+.client-contact-list { list-style: none; display: grid; gap: .45rem; padding: 0; }
+.client-contact-list li { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; min-width: 0; padding: .6rem; border: 1px solid var(--line); border-radius: .65rem; }
 .client-overview .projection { margin-top: .65rem; }
 .client-create-panel > summary { font-weight: 700; font-size: 1rem; cursor: pointer; }
 .client-create-panel[open] > summary { margin-bottom: .85rem; }

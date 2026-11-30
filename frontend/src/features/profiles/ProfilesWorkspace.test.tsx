@@ -357,7 +357,7 @@ describe('ProfilesWorkspace generation refresh (#802 F06)', () => {
     );
     expect(screen.getByText('Open requested. The first launch can take more than a minute.')).toBeTruthy();
     expect(screen.getByText('Verified copy recorded')).toBeTruthy();
-    expect(profileLookup).toHaveBeenCalledTimes(1);
+    expect(profileLookup).toHaveBeenCalledTimes(2); // initial projection + read-only observation after handoff
 
     localOpen.mockImplementationOnce(() => { throw new Error('protocol unavailable'); });
     fireEvent.click(open);
@@ -479,7 +479,7 @@ describe('ProfilesWorkspace generation refresh (#802 F06)', () => {
   it('replaces a pending Delete receipt with terminal DELETED after Refresh', async () => {
     let current: Awaited<ReturnType<typeof getProfile>> = {
       profileId: 'profile_disposable', displayName: 'profile_disposable', status: 'READY', version: 2, metadataVersion: 2,
-      linkedClientId: null, canOperate: true,
+      linkedClientId: null, activeGenerationId: 'generation_disposable', canOperate: true,
     };
     profileLookup.mockImplementation(async () => ({ ...current! }));
     vi.mocked(deleteProfile).mockImplementation(async () => {
@@ -503,7 +503,7 @@ describe('ProfilesWorkspace generation refresh (#802 F06)', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Confirm Delete profile' }));
     await screen.findByText(/Deletion is pending; the server resumes automatically/i);
     current = { ...current!, status: 'DELETED', version: 4 };
-    fireEvent.click(screen.getByRole('button', { name: 'Refresh status' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Check status' }));
     await screen.findByText(terminalDeletedText);
     expect(screen.queryByText(/Deletion is pending/)).toBeNull();
     expect((screen.getByRole('button', { name: 'Open browser' }) as HTMLButtonElement).disabled).toBe(true);
@@ -513,7 +513,7 @@ describe('ProfilesWorkspace generation refresh (#802 F06)', () => {
   it('automatically reads terminal DELETED without replaying the cloud Delete command', async () => {
     let current: Awaited<ReturnType<typeof getProfile>> = {
       profileId: 'profile_pending', displayName: 'profile_pending', status: 'DELETING', version: 3, metadataVersion: 3,
-      linkedClientId: null, canOperate: false,
+      linkedClientId: null, activeGenerationId: null, canOperate: false,
     };
     profileLookup.mockImplementation(async () => ({ ...current! }));
     const cache = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -574,8 +574,8 @@ describe('ProfilesWorkspace generation refresh (#802 F06)', () => {
         </TenantProvider>
       </QueryClientProvider>,
     );
-    await screen.findByRole('button', { name: 'Refresh status' });
-    fireEvent.click(screen.getByRole('button', { name: 'Refresh status' }));
+    await screen.findByRole('button', { name: 'Check status' });
+    fireEvent.click(screen.getByRole('button', { name: 'Check status' }));
     await waitFor(() => expect(profileLookup).toHaveBeenCalledTimes(2));
     fireEvent.click(screen.getByRole('button', { name: 'Delete profile' }));
     fireEvent.click(screen.getByRole('button', { name: 'Confirm Delete profile' }));

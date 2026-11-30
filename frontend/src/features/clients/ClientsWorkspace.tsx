@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { useRef, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { useCapabilities } from '../../app/CapabilityContext';
 import { useTenant } from '../../app/TenantContext';
 import { createClient, getClient, getClientHistory, listClients } from './api';
@@ -29,7 +29,22 @@ export function ClientsWorkspace({
   const { enabled } = useCapabilities();
   const queryClient = useQueryClient();
   const createDetails = useRef<HTMLDetailsElement>(null);
+  const createForm = useRef<HTMLFormElement>(null);
+  const createName = useRef<HTMLInputElement>(null);
+  const createOrigin = useRef<HTMLButtonElement | null>(null);
+  const createSubmitting = useRef<{ tenantId: string; clientId: string } | null>(null);
+  const selectedTenant = useRef(tenantId);
+  selectedTenant.current = tenantId;
+  const [nameError, setNameError] = useState<string | null>(null);
   const requireTenant = tenantId.length > 0;
+
+  const openCreate = (origin: HTMLButtonElement | null) => {
+    if (origin) createOrigin.current = origin;
+    if (!createDetails.current) return;
+    createDetails.current.open = true;
+    createDetails.current.scrollIntoView?.({ block: 'nearest' });
+    createName.current?.focus();
+  };
 
   const list = useQuery({
     queryKey: ['client-registry', tenantId],
@@ -47,16 +62,52 @@ export function ClientsWorkspace({
     enabled: requireTenant && selectedClientId !== null,
   });
   const create = useLogicalCommandMutation(
-    (input: { clientId: string; kind: 'PERSON' | 'ORGANIZATION'; displayName: string }, idempotencyKey) =>
-      createClient(tenantId, input, idempotencyKey),
-    { onSuccess: async (receipt) => {
-      await queryClient.invalidateQueries({ queryKey: ['client-registry', tenantId] });
-      if (createDetails.current) createDetails.current.open = false;
-      if (receipt?.resourceId) {
-        onClientSelected(receipt.resourceId);
-      }
-    } },
+    (input: { tenantId: string; clientId: string; kind: 'PERSON' | 'ORGANIZATION'; displayName: string }, idempotencyKey) =>
+      createClient(input.tenantId, { clientId: input.clientId, kind: input.kind, displayName: input.displayName }, idempotencyKey),
+    {
+      onSuccess: async (receipt, input) => {
+        if (createSubmitting.current?.tenantId === input.tenantId && createSubmitting.current.clientId === input.clientId) {
+          createSubmitting.current = null;
+        }
+        await queryClient.invalidateQueries({ queryKey: ['client-registry', input.tenantId] });
+        if (selectedTenant.current !== input.tenantId) return;
+        if (createDetails.current) createDetails.current.open = false;
+        createForm.current?.reset();
+        setNameError(null);
+        if (receipt?.resourceId) onClientSelected(receipt.resourceId);
+      },
+      onError: (_error, input) => {
+        if (createSubmitting.current?.tenantId === input.tenantId && createSubmitting.current.clientId === input.clientId) {
+          createSubmitting.current = null;
+        }
+      },
+    },
   );
+
+  useEffect(() => {
+    // A previous tenant's failed or still-pending command must not block a
+    // different tenant or leave its entered client name visible.
+    create.reset();
+    createSubmitting.current = null;
+    createForm.current?.reset();
+    if (createDetails.current) createDetails.current.open = false;
+    createOrigin.current = null;
+    setNameError(null);
+    const openFromUrl = () => {
+      if (globalThis.location.hash === '#create-client') openCreate(null);
+    };
+    openFromUrl();
+    globalThis.addEventListener('hashchange', openFromUrl);
+    return () => globalThis.removeEventListener('hashchange', openFromUrl);
+  }, [tenantId]);
+
+  const cancelCreate = () => {
+    if (create.isPending || create.isError) return;
+    createForm.current?.reset();
+    setNameError(null);
+    if (createDetails.current) createDetails.current.open = false;
+    createOrigin.current?.focus();
+  };
 
   const refreshSelected = async () => {
     await queryClient.invalidateQueries({ queryKey: ['client-registry', tenantId] });
@@ -71,6 +122,7 @@ export function ClientsWorkspace({
         clients={clients}
         selectedClientId={selectedClientId}
         onSelect={onClientSelected}
+        onCreate={(origin) => openCreate(origin)}
       />
 
       <section className="panel client-overview">
@@ -109,19 +161,24 @@ export function ClientsWorkspace({
             tenantId={tenantId}
             actorId={actorId}
             clientId={selectedClient.clientId}
+            clientStatus={selectedClient.status}
             onMutated={refreshSelected}
           />
           <ClientMutationPanels
-            key={`${selectedClient.clientId}:${selectedClient.version}`}
+            key={`${tenantId}:${selectedClient.clientId}`}
             tenantId={tenantId}
             client={selectedClient}
+            {...(history.data ? { history: history.data } : {})}
             onMutated={refreshSelected}
           />
-          <ClientGrantPanel
-            tenantId={tenantId}
-            client={selectedClient}
-            onMutated={refreshSelected}
-          />
+          <details className="full-span relationship-tools">
+            <summary>Manage access</summary>
+            <ClientGrantPanel
+              tenantId={tenantId}
+              client={selectedClient}
+              onMutated={refreshSelected}
+            />
+          </details>
           {enabled('mailbox_read') ? (
             <ClientMailPanel
               clientId={selectedClient.clientId}
@@ -132,27 +189,46 @@ export function ClientsWorkspace({
       )}
 
       <details id="create-client" ref={createDetails} className="panel full-span client-create-panel">
-        <summary>+ Create a client</summary>
+        <summary>New client</summary>
         <p>Name the person or organization. The technical identifier is generated automatically. New client access is granted only to its creator.</p>
-        <form className="stack-form" onSubmit={(event: FormEvent<HTMLFormElement>) => {
+        <form ref={createForm} className="stack-form" noValidate onSubmit={(event: FormEvent<HTMLFormElement>) => {
           event.preventDefault();
-          if (create.isPending || create.isError) return;
+          if (createSubmitting.current?.tenantId === tenantId || create.isPending || create.isError || !requireTenant) return;
           const data = new FormData(event.currentTarget);
           const displayName = field(data, 'displayName');
-          if (!displayName) return;
+          if (!displayName) {
+            setNameError('Enter a client name. Spaces alone are not a name.');
+            createName.current?.focus();
+            return;
+          }
+          if (new TextEncoder().encode(displayName).byteLength > 200) {
+            setNameError('Client name is too long. Shorten it to 200 UTF-8 bytes or fewer.');
+            createName.current?.focus();
+            return;
+          }
+          const kind = field(data, 'kind');
+          if (kind !== 'PERSON' && kind !== 'ORGANIZATION') return;
+          setNameError(null);
+          const clientId = `client_${globalThis.crypto.randomUUID().replaceAll('-', '')}`;
+          createSubmitting.current = { tenantId, clientId };
           create.mutate({
-            clientId: `client_${globalThis.crypto.randomUUID().replaceAll('-', '')}`,
-            kind: field(data, 'kind') as 'PERSON' | 'ORGANIZATION',
+            tenantId,
+            clientId,
+            kind,
             displayName,
           });
         }}>
           <label htmlFor="client-name">Client name</label>
-          <input id="client-name" name="displayName" maxLength={200} required disabled={!requireTenant || create.isPending || create.isError} placeholder="Name or organization" />
+          <input id="client-name" ref={createName} name="displayName" maxLength={200} required aria-invalid={Boolean(nameError)} aria-describedby={nameError ? 'client-name-error' : undefined} onChange={() => setNameError(null)} disabled={!requireTenant || create.isPending || create.isError} placeholder="Name or organization" />
+          {nameError && <p id="client-name-error" role="alert">{nameError}</p>}
           <label htmlFor="client-kind">Type</label>
           <select id="client-kind" name="kind" defaultValue="PERSON" disabled={!requireTenant || create.isPending || create.isError}>
             <option value="PERSON">Person</option><option value="ORGANIZATION">Organization</option>
           </select>
-          <button type="submit" disabled={!requireTenant || create.isPending || create.isError}>Create client</button>
+          <div className="row-actions">
+            <button type="submit" disabled={!requireTenant || create.isPending || create.isError}>Create client</button>
+            <button type="button" className="secondary" disabled={create.isPending || create.isError} onClick={cancelCreate}>Cancel</button>
+          </div>
         </form>
         {create.isError && <div role="alert">
           <p>Creation was not confirmed. To avoid duplicates, retry the original request with the same identifier.</p>

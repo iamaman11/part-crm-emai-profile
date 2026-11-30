@@ -507,6 +507,7 @@ pub struct ProfileReadModel {
     status: ProfileStatus,
     version: AggregateVersion,
     metadata_version: AggregateVersion,
+    active_generation_id: Option<GenerationId>,
     linked_client_id: Option<ClientId>,
 }
 
@@ -517,6 +518,7 @@ impl ProfileReadModel {
         status: ProfileStatus,
         version: AggregateVersion,
         metadata_version: AggregateVersion,
+        active_generation_id: Option<GenerationId>,
         linked_client_id: Option<ClientId>,
         display_name: String,
     ) -> Self {
@@ -526,6 +528,7 @@ impl ProfileReadModel {
             status,
             version,
             metadata_version,
+            active_generation_id,
             linked_client_id,
         }
     }
@@ -552,6 +555,11 @@ impl ProfileReadModel {
     #[must_use]
     pub const fn metadata_version(&self) -> AggregateVersion {
         self.metadata_version
+    }
+
+    #[must_use]
+    pub const fn active_generation_id(&self) -> Option<&GenerationId> {
+        self.active_generation_id.as_ref()
     }
 
     #[must_use]

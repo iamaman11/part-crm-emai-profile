@@ -1,6 +1,8 @@
 import { useId, useState } from 'react';
 import { invokeProfileBridgeDiagnostics } from '../../shared/bridgeDiagnostics';
 import type { dispatchBrowserProfileOpen, ProfileListPageDto } from './api';
+import { useProfileObservation } from './useProfileObservation';
+import { ProfileObservationStatus } from './ProfileObservationStatus';
 
 type ListedProfile = ProfileListPageDto['profiles'][number];
 
@@ -24,6 +26,7 @@ export function ProfileOpenAction({
 }) {
   const reasonId = useId();
   const [openRequested, setOpenRequested] = useState(false);
+  const observation = useProfileObservation({ tenantId, profile });
   const unavailable = !actorId ? 'Organization access is unavailable.'
     : !profile.canOperate ? 'Operator permission is required.'
       : profile.status !== 'DRAFT' && profile.status !== 'READY'
@@ -39,6 +42,7 @@ export function ProfileOpenAction({
       dispatchOpen(tenantId, actorId, profile.profileId, profile.version, profile.status);
       // Protocol handoff is not a witness of BrowserReady, Close or cloud Saved.
       setOpenRequested(true);
+      observation.start();
     } catch {
       onError(new Error(`Could not hand off ${profile.displayName} to the installed Profile Bridge. Check the installation and try again.`));
     }
@@ -56,6 +60,15 @@ export function ProfileOpenAction({
       >
         Open browser
       </button>
+      <button
+        type="button"
+        className="secondary"
+        aria-label={`Check status for ${profile.displayName}`}
+        disabled={observation.checking}
+        onClick={() => { void observation.check(); }}
+      >
+        Check status
+      </button>
       <details className="profile-row-tools">
         <summary className="inline-summary" aria-label={`More actions for ${profile.displayName}`}>More</summary>
         <button
@@ -72,6 +85,7 @@ export function ProfileOpenAction({
           {PROFILE_OPEN_REQUESTED}
         </small>
       )}
+      <ProfileObservationStatus observation={observation} />
       {unavailable && <small className="profile-open-reason" id={reasonId}>{unavailable}</small>}
     </div>
   );

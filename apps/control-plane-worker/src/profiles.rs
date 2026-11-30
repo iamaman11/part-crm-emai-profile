@@ -547,6 +547,9 @@ pub(crate) fn profile_projection(
         status: profile_status(profile.status()),
         version: profile.version().value(),
         metadata_version: profile.metadata_version().value(),
+        active_generation_id: profile
+            .active_generation_id()
+            .map(|value| value.as_str().to_owned()),
         linked_client_id: profile
             .linked_client_id()
             .map(|value| value.as_str().to_owned()),

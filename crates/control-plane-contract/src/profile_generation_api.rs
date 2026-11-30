@@ -166,6 +166,8 @@ pub struct ProfileProjectionDto {
     pub status: ProfileStatusDto,
     pub version: u64,
     pub metadata_version: u64,
+    /// D1 CURRENT pointer only. A pointer change is not by itself a new Save receipt.
+    pub active_generation_id: Option<String>,
     pub linked_client_id: Option<String>,
     /// Explicit profile Operate permission; View alone never authorizes Open.
     pub can_operate: bool,
@@ -417,13 +419,14 @@ pub fn openapi_fragment() -> Value {
                 "ProfileProjectionDto": {
                     "type": "object",
                     "additionalProperties": false,
-                    "required": ["profileId", "displayName", "status", "version", "metadataVersion", "linkedClientId"],
+                    "required": ["profileId", "displayName", "status", "version", "metadataVersion", "activeGenerationId", "linkedClientId", "canOperate"],
                     "properties": {
                         "profileId": opaque_id_schema(),
                         "displayName": {"type": "string", "minLength": 1, "maxLength": 80},
                         "status": schema_ref("ProfileStatusDto"),
                         "version": positive_version_schema(),
                         "metadataVersion": positive_version_schema(),
+                        "activeGenerationId": nullable_opaque_id_schema(),
                         "linkedClientId": nullable_opaque_id_schema(),
                         "canOperate": {"type": "boolean"}
                     }
@@ -819,13 +822,24 @@ mod tests {
             status: ProfileStatusDto::DirtyLocal,
             version: 7,
             metadata_version: 2,
+            active_generation_id: None,
             linked_client_id: None,
             can_operate: false,
         })?;
         assert_eq!(profile["status"], "DIRTY_LOCAL");
         assert_eq!(profile["metadataVersion"], 2);
         assert!(profile.get("linkedClientId").is_some_and(Value::is_null));
+        assert!(
+            profile
+                .get("activeGenerationId")
+                .is_some_and(Value::is_null)
+        );
         assert_eq!(profile["canOperate"], false);
+
+        let mut current: ProfileProjectionDto = serde_json::from_value(profile)?;
+        current.active_generation_id = Some("generation_01JTEST".to_owned());
+        let current = serde_json::to_value(current)?;
+        assert_eq!(current["activeGenerationId"], "generation_01JTEST");
         Ok(())
     }
 

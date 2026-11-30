@@ -10,16 +10,19 @@ export function ClientHistoryPanel({ history }: { history: ClientHistoryProjecti
       ) : (
         <div className="workspace-grid">
           <article>
-            <h3>Contacts</h3>
-            {history.contacts.length === 0 ? <p>No contact metadata.</p> : (
-              <ul>
-                {history.contacts.map((contact) => (
-                  <li key={contact.contactPointId}>
-                    <strong>{contact.kind}</strong> · {contact.status} · <code>{contact.contactPointId}</code>
-                  </li>
-                ))}
-              </ul>
-            )}
+            <details>
+              <summary>Contact metadata history ({history.contacts.length})</summary>
+              {history.contacts.length === 0 ? <p>No contact metadata.</p> : (
+                <ul>
+                  {history.contacts.map((contact) => (
+                    <li key={contact.contactPointId}>
+                      <strong>{contact.kind}</strong> · {contact.status}
+                      <details><summary>Technical ID</summary><code>{contact.contactPointId}</code></details>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </details>
           </article>
           <article>
             <h3>Profile assignments</h3>

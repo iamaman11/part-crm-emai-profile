@@ -4,7 +4,9 @@ use crate::d1_identity_acl::{
     CreateProfileMutation, MutationEnvelope, ProfileAssignmentMutation, ProfileGrantMutation,
     ProfileGrantValue, ProfileRenameMutation, ResolvedMembershipRole,
 };
-use crate::d1_identity_queries::{D1IdentityQueryRepository, ProfileProjection};
+use crate::d1_identity_queries::{
+    D1IdentityQueryRepository, ProfileProjection, ProfileProjectionQueryError,
+};
 use application_ports::CommandExecutionEvidence;
 use application_ports::profile_creation::ProfileCreateGrantSpec;
 use application_ports::profiles::{
@@ -115,7 +117,7 @@ impl ProfileApplicationPort for D1ProfileApplicationRepository {
         self.queries
             .find_visible_profile(scope, actor_id, resolved_role(role), profile_id)
             .await
-            .map_err(map_dependency_error)?
+            .map_err(map_profile_query_error)?
             .map(profile_read_model)
             .transpose()
     }
@@ -311,6 +313,7 @@ fn profile_read_model(projection: ProfileProjection) -> Result<ProfileReadModel,
         status,
         version,
         metadata_version,
+        projection.active_generation_id().cloned(),
         projection.linked_client_id().cloned(),
         projection.display_name().to_owned(),
     ))
@@ -322,6 +325,15 @@ fn map_write_error(error: Error) -> ProfilePortError {
 
 fn map_dependency_error(_error: Error) -> ProfilePortError {
     ProfilePortError::new(ProfilePortErrorClass::DependencyUnavailable)
+}
+
+const fn map_profile_query_error(error: ProfileProjectionQueryError) -> ProfilePortError {
+    ProfilePortError::new(match error {
+        ProfileProjectionQueryError::DependencyUnavailable => {
+            ProfilePortErrorClass::DependencyUnavailable
+        }
+        ProfileProjectionQueryError::IntegrityFailure => ProfilePortErrorClass::IntegrityFailure,
+    })
 }
 
 const fn integrity_failure() -> ProfilePortError {
@@ -453,8 +465,9 @@ fn classify_profile_grant_write_failure(message: &str) -> ProfileGrantPortErrorC
 mod tests {
     use super::{
         classify_assignment_write_failure, classify_profile_grant_write_failure,
-        classify_write_failure,
+        classify_write_failure, map_profile_query_error,
     };
+    use crate::d1_identity_queries::ProfileProjectionQueryError;
     use application_ports::profiles::{
         ProfileAssignmentPortErrorClass, ProfileGrantPortErrorClass, ProfilePortErrorClass,
     };
@@ -485,6 +498,18 @@ mod tests {
         );
         assert_eq!(
             classify_write_failure("network request failed"),
+            ProfilePortErrorClass::DependencyUnavailable
+        );
+    }
+
+    #[test]
+    fn malformed_d1_profile_is_integrity_not_dependency() {
+        assert_eq!(
+            map_profile_query_error(ProfileProjectionQueryError::IntegrityFailure).class(),
+            ProfilePortErrorClass::IntegrityFailure
+        );
+        assert_eq!(
+            map_profile_query_error(ProfileProjectionQueryError::DependencyUnavailable).class(),
             ProfilePortErrorClass::DependencyUnavailable
         );
     }
