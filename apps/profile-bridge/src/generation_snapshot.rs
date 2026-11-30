@@ -1506,10 +1506,10 @@ mod tests {
         result
     }
 
-    // Expensive cross-platform acceptance exercise. Keep the stable test name
-    // used by scripts/test-k2-large-native-streaming.py; the cases now include 543 MiB.
+    // Expensive cross-platform acceptance exercise. Keep the exact test name
+    // synchronized with scripts/test-k2-large-native-streaming.py (including 543 MiB).
     // Run explicitly on CI machines
-    // with enough disk (each run writes > 1 GiB of encrypted and decrypted bytes).
+    // with enough disk (each run writes > 1 GiB of packaged and restored bytes).
     // This is FILE streaming proof, not a claim of signed R2/D1 or a Firefox launch.
     #[test]
     #[ignore = "K2 large file acceptance: run explicitly with --ignored"]
