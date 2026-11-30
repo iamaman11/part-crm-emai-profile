@@ -2345,7 +2345,7 @@ def self_test() -> None:
                         globals()["api_reader"] = lambda _token: (
                             lambda key: active_pages[key])
                     with contextlib.redirect_stdout(io.StringIO()):
-                        status = main()
+                        status = main(as_of=fixture_now)
                     require(status == 0 and output_path.read_text(encoding="utf-8")
                             == f"reuse={expected}\n",
                             f"D1 main gate did not fail FULL safely for {mode}")
@@ -3621,7 +3621,7 @@ def self_test() -> None:
     print("Accepted-main exact PR proof: positive and negative fixtures PASS")
 
 
-def main() -> int:
+def main(*, as_of: datetime | None = None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--gate", choices=sorted(CRITICAL))
     parser.add_argument("--release-component", choices=("cloud", "bridge", "runtime"))
@@ -3784,7 +3784,9 @@ def main() -> int:
                 api = api_reader(token)
                 if args.release_component is None:
                     if args.gate == "d1":
-                        candidate, receipt = prove_accepted_d1_full(main_sha, api, token)
+                        candidate, receipt = prove_accepted_d1_full(
+                            main_sha, api, token, as_of=as_of,
+                        )
                         print(f"Reuse pre-merge FULL D1 Linux+Windows and SHA-verified "
                               f"20-scenario PR ZIP from exact tree {candidate};"
                               f"artifact_id={receipt['id']}")
