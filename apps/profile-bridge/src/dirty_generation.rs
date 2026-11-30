@@ -56,7 +56,7 @@ pub struct GenerationWriteAdmission;
 
 impl GenerationWriteAdmission {
     #[must_use]
-    pub const fn new() -> Self {
+    pub const fn approved() -> Self {
         Self
     }
 }
@@ -420,9 +420,7 @@ mod tests {
     };
     use crate::generation_snapshot::encode_workspace_snapshot;
     use crate::local_profile::{LocalGenerationRecord, MaterializationRoot};
-    use encrypted_generation_domain::{
-        open_generation_expected,
-    };
+    use encrypted_generation_domain::open_generation_expected;
     use profile_platform_primitives::{GenerationId, ProfileId, TenantId, UnixMillis};
     use std::fs;
     use std::path::PathBuf;
@@ -449,7 +447,7 @@ mod tests {
         ) -> Result<GenerationWriteAdmission, Self::Error> {
             self.observed_base_generation_id = Some(base_generation_id.clone());
             self.observed_plaintext_digest = Some(plaintext_digest);
-            Ok(GenerationWriteAdmission::new())
+            Ok(GenerationWriteAdmission::approved())
         }
     }
 

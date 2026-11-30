@@ -302,8 +302,8 @@ mod tests {
     fn generation_stream_writes_directly_to_verified_spool_without_full_vec()
     -> Result<(), Box<dyn std::error::Error>> {
         use encrypted_generation_domain::{
-            GenerationIdentity, GenerationMetadata,
-            open_generation_streaming, seal_generation_streaming,
+            GenerationIdentity, GenerationMetadata, open_generation_streaming,
+            seal_generation_streaming,
         };
         use profile_platform_primitives::{GenerationId, ProfileId, TenantId};
         let fixture = Fixture::new()?;
@@ -314,10 +314,8 @@ mod tests {
             GenerationId::parse("generation_01JSTREAMOBJECT")?,
             None,
         );
-        let metadata = GenerationMetadata::for_reader(
-            identity,
-            &mut std::io::repeat(0xa7).take(source_len),
-        )?;
+        let metadata =
+            GenerationMetadata::for_reader(identity, &mut std::io::repeat(0xa7).take(source_len))?;
         let path = fixture.path();
         let mut sealed_file = fs::OpenOptions::new()
             .write(true)

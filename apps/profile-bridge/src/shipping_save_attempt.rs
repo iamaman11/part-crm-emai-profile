@@ -73,7 +73,9 @@ impl std::fmt::Display for SaveAttemptEvidenceError {
             Self::WriteAdmissionResponseUncertain => {
                 formatter.write_str("generation writer admission service response uncertain")
             }
-            Self::WriteAdmissionRejected => formatter.write_str("generation writer admission request rejected"),
+            Self::WriteAdmissionRejected => {
+                formatter.write_str("generation writer admission request rejected")
+            }
             Self::Unavailable => formatter.write_str("save-attempt atomic staging unavailable"),
         }
     }
@@ -2000,9 +2002,7 @@ pub(crate) fn persist_streaming_exact_save_attempt_from_lone_intent<
     )
 }
 
-fn persist_streaming_exact_save_attempt_from_native_with_origin<
-    K: GenerationWriteAdmissionPort,
->(
+fn persist_streaming_exact_save_attempt_from_native_with_origin<K: GenerationWriteAdmissionPort>(
     root: &MaterializationRoot,
     source: &GenerationWorkspace,
     candidate: &GenerationWorkspace,
@@ -2101,9 +2101,8 @@ fn persist_streaming_exact_save_attempt_from_native_with_origin<
         measured_digest,
     )
     .map_err(|_| SaveAttemptEvidenceError::Invalid)?;
-    let expected =
-        seal_generation_streaming(&metadata, &mut comparison, &mut std::io::sink())
-            .map_err(|_| SaveAttemptEvidenceError::Changed)?;
+    let expected = seal_generation_streaming(&metadata, &mut comparison, &mut std::io::sink())
+        .map_err(|_| SaveAttemptEvidenceError::Changed)?;
     if source
         .inventory()
         .map_err(|_| SaveAttemptEvidenceError::Changed)?
@@ -2619,7 +2618,7 @@ mod direct_native_checkpoint_tests {
             if let Some(path) = self.mutate.as_ref() {
                 fs::write(path, b"mutated same-length Firefox WAL").map_err(|_| ())?;
             }
-            Ok(GenerationWriteAdmission::new())
+            Ok(GenerationWriteAdmission::approved())
         }
     }
 
@@ -3019,8 +3018,7 @@ mod direct_native_checkpoint_tests {
         assert!(exact.original_lease(&fixture.lease));
         assert!(exact.original_device(&fixture.lease));
         assert!(exact.container_bytes() > 2_400_109);
-        let report =
-            open_generation_streaming(exact.ciphertext().reader(), &mut std::io::sink())?;
+        let report = open_generation_streaming(exact.ciphertext().reader(), &mut std::io::sink())?;
         assert_eq!(report.metadata().generation_id(), &fixture.next);
         assert_eq!(report.metadata().base_generation_id(), Some(&fixture.n));
         exact.ciphertext().recheck_and_rewind()?;
@@ -3145,8 +3143,7 @@ mod streaming_checkpoint_tests {
     };
     use crate::local_profile::MaterializationRoot;
     use encrypted_generation_domain::{
-        GenerationIdentity, GenerationMetadata,
-        seal_generation_streaming,
+        GenerationIdentity, GenerationMetadata, seal_generation_streaming,
     };
     use profile_platform_primitives::{
         DeviceId, FencingToken, GenerationId, ProfileId, SessionId, TenantId,

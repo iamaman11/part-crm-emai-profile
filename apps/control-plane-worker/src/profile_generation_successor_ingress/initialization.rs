@@ -80,7 +80,7 @@ pub(super) async fn dispatch(
             if decode_lower_sha256(plaintext_digest).is_none() {
                 return invalid_request(actor.correlation_id().as_str());
             }
-            machine_json(&BridgeGenerationWriteAdmissionResponse::new())
+            machine_json(&BridgeGenerationWriteAdmissionResponse::approved())
         }
         InitialGenerationRequest::UploadCapability {
             metadata_digest,

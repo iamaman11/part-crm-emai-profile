@@ -122,8 +122,7 @@ where
 mod tests {
     use super::{DirtyGenerationPublishError, publish_prepared_dirty_generation};
     use crate::dirty_generation::{
-        GenerationWriteAdmission, GenerationWriteAdmissionPort,
-        prepare_dirty_generation_candidate,
+        GenerationWriteAdmission, GenerationWriteAdmissionPort, prepare_dirty_generation_candidate,
     };
     use crate::local_profile::{LocalGenerationRecord, MaterializationRoot};
     use application_ports::generation_objects::{
@@ -165,7 +164,7 @@ mod tests {
             _generation_id: &GenerationId,
             _plaintext_digest: [u8; 32],
         ) -> Result<GenerationWriteAdmission, Self::Error> {
-            Ok(GenerationWriteAdmission::new())
+            Ok(GenerationWriteAdmission::approved())
         }
     }
 

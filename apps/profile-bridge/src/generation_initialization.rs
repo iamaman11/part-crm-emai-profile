@@ -695,8 +695,8 @@ fn seal_upload_commit_initial<T: MachineHttpPort, U: SignedGenerationObjectPutPo
         plaintext,
     )
     .map_err(|_| InitialProfileError::ContainerWrite)?;
-    let sealed = seal_generation(&metadata, plaintext)
-        .map_err(|_| InitialProfileError::ContainerWrite)?;
+    let sealed =
+        seal_generation(&metadata, plaintext).map_err(|_| InitialProfileError::ContainerWrite)?;
     if PlaintextDigest::calculate(plaintext).bytes() != digest {
         return Err(InitialProfileError::Snapshot);
     }
@@ -949,8 +949,8 @@ mod tests {
                     }
                     Request::WriteAdmission { .. } => {
                         self.operations.push("seal");
-                        serde_json::to_value(BridgeGenerationWriteAdmissionResponse::new())
-                        .map_err(|_| ())?
+                        serde_json::to_value(BridgeGenerationWriteAdmissionResponse::approved())
+                            .map_err(|_| ())?
                     }
                     Request::UploadCapability { .. } => {
                         self.operations.push("verify-upload");
@@ -1356,8 +1356,8 @@ mod tests {
                         })
                     }
                     Request::WriteAdmission { .. } => {
-                        serde_json::to_value(BridgeGenerationWriteAdmissionResponse::new())
-                        .map_err(|_| ())?
+                        serde_json::to_value(BridgeGenerationWriteAdmissionResponse::approved())
+                            .map_err(|_| ())?
                     }
                     Request::UploadCapability { .. } => {
                         self.upload_capability_count += 1;

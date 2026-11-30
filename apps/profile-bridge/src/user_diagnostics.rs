@@ -667,7 +667,7 @@ impl UserDiagnostic {
                         )
                         | crate::authoritative_generation::AuthoritativeGenerationMaterializationError::ControlPlaneBeforeLocalUse(
                             crate::generation_reopen::GenerationReopenControlError::Transport,
-                        )
+                        ),
                     ..
                 },
             )) => {
@@ -681,7 +681,7 @@ impl UserDiagnostic {
                         )
                         | crate::authoritative_generation::AuthoritativeGenerationMaterializationError::ControlPlaneBeforeLocalUse(
                             crate::generation_reopen::GenerationReopenControlError::ServiceTemporarilyUnavailable,
-                        )
+                        ),
                     ..
                 },
             )) => {
@@ -695,7 +695,7 @@ impl UserDiagnostic {
                         )
                         | crate::authoritative_generation::AuthoritativeGenerationMaterializationError::ControlPlaneBeforeLocalUse(
                             crate::generation_reopen::GenerationReopenControlError::HttpStatus,
-                        )
+                        ),
                     ..
                 },
             )) => {
@@ -709,7 +709,7 @@ impl UserDiagnostic {
                         )
                         | crate::authoritative_generation::AuthoritativeGenerationMaterializationError::ControlPlaneBeforeLocalUse(
                             crate::generation_reopen::GenerationReopenControlError::InvalidResponse,
-                        )
+                        ),
                     ..
                 },
             )) => {
@@ -995,7 +995,7 @@ const fn operator_code(error: crate::operator_flow::OperatorFlowError) -> &'stat
                 )
                 | crate::authoritative_generation::AuthoritativeGenerationMaterializationError::ControlPlaneBeforeLocalUse(
                     crate::generation_reopen::GenerationReopenControlError::Transport,
-                )
+                ),
             ..
         } => "BRIDGE_SERVICE_UNREACHABLE",
         Error::AuthoritativeGeneration {
@@ -1005,7 +1005,7 @@ const fn operator_code(error: crate::operator_flow::OperatorFlowError) -> &'stat
                 )
                 | crate::authoritative_generation::AuthoritativeGenerationMaterializationError::ControlPlaneBeforeLocalUse(
                     crate::generation_reopen::GenerationReopenControlError::ServiceTemporarilyUnavailable,
-                )
+                ),
             ..
         } => "BRIDGE_SERVICE_TEMPORARILY_UNAVAILABLE",
         Error::AuthoritativeGeneration {
@@ -1015,7 +1015,7 @@ const fn operator_code(error: crate::operator_flow::OperatorFlowError) -> &'stat
                 )
                 | crate::authoritative_generation::AuthoritativeGenerationMaterializationError::ControlPlaneBeforeLocalUse(
                     crate::generation_reopen::GenerationReopenControlError::HttpStatus,
-                )
+                ),
             ..
         } => "BRIDGE_GENERATION_REQUEST_REJECTED",
         Error::AuthoritativeGeneration {
@@ -1025,7 +1025,7 @@ const fn operator_code(error: crate::operator_flow::OperatorFlowError) -> &'stat
                 )
                 | crate::authoritative_generation::AuthoritativeGenerationMaterializationError::ControlPlaneBeforeLocalUse(
                     crate::generation_reopen::GenerationReopenControlError::InvalidResponse,
-                )
+                ),
             ..
         } => "BRIDGE_GENERATION_RESPONSE_INVALID",
         Error::AuthoritativeGeneration {
@@ -1035,7 +1035,7 @@ const fn operator_code(error: crate::operator_flow::OperatorFlowError) -> &'stat
                 )
                 | crate::authoritative_generation::AuthoritativeGenerationMaterializationError::ControlPlaneBeforeLocalUse(
                     crate::generation_reopen::GenerationReopenControlError::Clock,
-                )
+                ),
             ..
         } => "BRIDGE_CLOCK_UNAVAILABLE",
         Error::AuthoritativeGeneration {
@@ -1378,7 +1378,10 @@ mod tests {
             (Initial::RuntimeBundle, "BRIDGE_RUNTIME_BUNDLE_INVALID"),
             (Initial::Runtime, "BRIDGE_FIRST_OPEN_RUNTIME_FAILED"),
             (Initial::Snapshot, "BRIDGE_FIRST_OPEN_SNAPSHOT_FAILED"),
-            (Initial::ContainerWrite, "BRIDGE_FIRST_OPEN_CONTAINER_WRITE_FAILED"),
+            (
+                Initial::ContainerWrite,
+                "BRIDGE_FIRST_OPEN_CONTAINER_WRITE_FAILED",
+            ),
             (Initial::Upload, "BRIDGE_FIRST_SAVE_UPLOAD_FAILED"),
             (Initial::Commit, "BRIDGE_FIRST_SAVE_COMMIT_UNCONFIRMED"),
             (

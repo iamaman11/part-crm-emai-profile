@@ -883,11 +883,11 @@ mod tests {
                 Stage::GenerationMetadataVerify,
                 "GENERATION_METADATA_VERIFY",
             ),
-            (Stage::GenerationSha256StreamCopy, "GENERATION_SHA256_STREAM_COPY"),
             (
-                Stage::GenerationObjectRecheck,
-                "GENERATION_OBJECT_RECHECK",
+                Stage::GenerationSha256StreamCopy,
+                "GENERATION_SHA256_STREAM_COPY",
             ),
+            (Stage::GenerationObjectRecheck, "GENERATION_OBJECT_RECHECK"),
             (
                 Stage::GenerationNativeMaterialize,
                 "GENERATION_NATIVE_MATERIALIZE",

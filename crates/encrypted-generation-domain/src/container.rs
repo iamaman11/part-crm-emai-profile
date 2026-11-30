@@ -425,10 +425,13 @@ pub fn seal_generation(
 ) -> Result<SealedGeneration, EncryptedGenerationError> {
     metadata.validate_plaintext(plaintext)?;
     let mut container = Vec::with_capacity(plaintext.len().saturating_add(512));
-    let report = seal_generation_streaming(metadata, &mut plaintext.as_ref(), &mut container)
-        .map_err(|error| match error {
-            StreamingGenerationError::Crypto(reason) => reason,
-            StreamingGenerationError::Io(_) => EncryptedGenerationError::InvalidContainer,
+    let mut source = plaintext;
+    let report =
+        seal_generation_streaming(metadata, &mut source, &mut container).map_err(|error| {
+            match error {
+                StreamingGenerationError::Crypto(reason) => reason,
+                StreamingGenerationError::Io(_) => EncryptedGenerationError::InvalidContainer,
+            }
         })?;
     if container.len() > MAX_CONTAINER_BYTES {
         return Err(EncryptedGenerationError::PlaintextTooLarge);
@@ -441,9 +444,7 @@ pub fn seal_generation(
     })
 }
 
-pub fn open_generation(
-    container: &[u8],
-) -> Result<OpenedGeneration, EncryptedGenerationError> {
+pub fn open_generation(container: &[u8]) -> Result<OpenedGeneration, EncryptedGenerationError> {
     let inspected = inspect_generation_metadata_prelude(container)?;
     // Legacy Vec-returning entrypoint must NOT allocate 512 MiB just because
     // streamed metadata decode can now parse that amount.
@@ -451,8 +452,9 @@ pub fn open_generation(
         return Err(EncryptedGenerationError::PlaintextTooLarge);
     }
     let mut plaintext = Zeroizing::new(Vec::new());
-    let report = open_generation_streaming(&mut container.as_ref(), &mut *plaintext)
-        .map_err(|error| match error {
+    let mut source = container;
+    let report =
+        open_generation_streaming(&mut source, &mut *plaintext).map_err(|error| match error {
             StreamingGenerationError::Crypto(reason) => reason,
             StreamingGenerationError::Io(_) => EncryptedGenerationError::InvalidContainer,
         })?;
@@ -683,10 +685,6 @@ fn push_string(output: &mut Vec<u8>, value: &str) -> Result<(), EncryptedGenerat
 }
 
 fn push_u16(output: &mut Vec<u8>, value: u16) {
-    output.extend_from_slice(&value.to_be_bytes());
-}
-
-fn push_u32(output: &mut Vec<u8>, value: u32) {
     output.extend_from_slice(&value.to_be_bytes());
 }
 

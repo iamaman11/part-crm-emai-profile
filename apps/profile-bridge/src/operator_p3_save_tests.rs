@@ -145,7 +145,7 @@ impl GenerationWriteAdmissionPort for FakeCoordinator {
         {
             return Err(BridgePortError::InvalidResponse);
         }
-        Ok(GenerationWriteAdmission::new())
+        Ok(GenerationWriteAdmission::approved())
     }
 }
 

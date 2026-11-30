@@ -586,8 +586,8 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         use super::VerifiedGenerationObjectStreamDownloader;
         use encrypted_generation_domain::{
-            GenerationIdentity, GenerationMetadata,
-            open_generation_streaming, seal_generation_streaming,
+            GenerationIdentity, GenerationMetadata, open_generation_streaming,
+            seal_generation_streaming,
         };
         use profile_platform_primitives::{ProfileId, TenantId};
         use std::io::{Read, Write};

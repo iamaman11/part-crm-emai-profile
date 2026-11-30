@@ -364,7 +364,7 @@ impl GenerationWriteAdmissionPort for SyntheticWriteAdmission {
         _generation_id: &GenerationId,
         _plaintext_digest: [u8; 32],
     ) -> Result<GenerationWriteAdmission, Self::Error> {
-        Ok(GenerationWriteAdmission::new())
+        Ok(GenerationWriteAdmission::approved())
     }
 }
 

@@ -5,8 +5,8 @@ use crate::capability_gate::RuntimeCapabilityContext;
 use crate::composition::{
     device_execution_preconditions, device_job_authorization,
     generation_download_capability_signer, generation_object_retention, generation_object_verifier,
-    generation_upload_capability_signer,
-    profile_generation_successor_commit, profile_generation_successor_observer,
+    generation_upload_capability_signer, profile_generation_successor_commit,
+    profile_generation_successor_observer,
 };
 use application_ports::device_jobs::{DeviceJobAuthorizationPort, DeviceJobCapability};
 use application_ports::generation_objects::{
@@ -1372,7 +1372,7 @@ async fn dispatch_write_admission(
         return successor_failure(actor.correlation_id().as_str(), error.class());
     }
 
-    machine_json(&BridgeGenerationWriteAdmissionResponse::new())
+    machine_json(&BridgeGenerationWriteAdmissionResponse::approved())
 }
 
 async fn device_authorized(

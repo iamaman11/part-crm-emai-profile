@@ -77,7 +77,7 @@ pub struct BridgeGenerationWriteAdmissionResponse {
 
 impl BridgeGenerationWriteAdmissionResponse {
     #[must_use]
-    pub const fn new() -> Self {
+    pub const fn approved() -> Self {
         Self { admitted: true }
     }
 
@@ -143,13 +143,17 @@ mod tests {
 
     #[test]
     fn writer_admission_is_strictly_non_secret_and_fail_closed() {
-        let response = BridgeGenerationWriteAdmissionResponse::new();
+        let response = BridgeGenerationWriteAdmissionResponse::approved();
         assert!(response.admitted());
-        assert_eq!(serde_json::to_string(&response).unwrap(), r#"{"admitted":true}"#);
+        assert_eq!(
+            serde_json::to_string(&response).unwrap(),
+            r#"{"admitted":true}"#
+        );
         assert!(
             !serde_json::from_str::<BridgeGenerationWriteAdmissionResponse>(
                 r#"{"admitted":true,"dekHex":"abcd"}"#
-            ).is_ok()
+            )
+            .is_ok()
         );
         let denied: BridgeGenerationWriteAdmissionResponse =
             serde_json::from_str(r#"{"admitted":false}"#).unwrap();

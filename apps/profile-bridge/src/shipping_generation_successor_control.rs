@@ -1825,8 +1825,7 @@ mod tests {
     };
     use crate::browser_execution::load_materialization_binding;
     use crate::dirty_generation::{
-        GenerationWriteAdmission, GenerationWriteAdmissionPort,
-        prepare_dirty_generation_candidate,
+        GenerationWriteAdmission, GenerationWriteAdmissionPort, prepare_dirty_generation_candidate,
     };
     use crate::local_profile::{BridgeWorkspaceLock, LocalGenerationRecord, MaterializationRoot};
     use crate::shipping_control_plane::{
@@ -2314,7 +2313,7 @@ mod tests {
             _generation_id: &GenerationId,
             _plaintext_digest: [u8; 32],
         ) -> Result<GenerationWriteAdmission, Self::Error> {
-            Ok(GenerationWriteAdmission::new())
+            Ok(GenerationWriteAdmission::approved())
         }
     }
 

@@ -364,7 +364,7 @@ impl BackendState {
         }
         self.events
             .push(format!("seal:{}", request.generation_id()));
-        json_response(&BridgeGenerationWriteAdmissionResponse::new())
+        json_response(&BridgeGenerationWriteAdmissionResponse::approved())
     }
 
     fn retry_decision(&mut self, body: &[u8]) -> Result<MachineHttpResponse, BridgePortError> {

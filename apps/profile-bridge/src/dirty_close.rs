@@ -457,8 +457,7 @@ mod tests {
     use super::{DirtyCloseLocalOutcome, RetainedDirtyClose, RetainedDirtyCloseError};
     use crate::browser_mail_query::BrowserMailExecutionProof;
     use crate::dirty_generation::{
-        GenerationWriteAdmission, GenerationWriteAdmissionPort,
-        prepare_dirty_generation_candidate,
+        GenerationWriteAdmission, GenerationWriteAdmissionPort, prepare_dirty_generation_candidate,
     };
     use crate::dirty_generation_finalize::{
         DirtyGenerationCommitClientPort, DirtyGenerationCommitOutcome,
@@ -510,7 +509,7 @@ mod tests {
             _generation_id: &GenerationId,
             _plaintext_digest: [u8; 32],
         ) -> Result<GenerationWriteAdmission, Self::Error> {
-            Ok(GenerationWriteAdmission::new())
+            Ok(GenerationWriteAdmission::approved())
         }
     }
 

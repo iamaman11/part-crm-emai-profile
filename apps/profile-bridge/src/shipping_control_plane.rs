@@ -30,8 +30,7 @@ use control_plane_contract::profile_launch_api::{
 use control_plane_contract::public_api::{ProblemPayload, problem_type_for_code};
 use encrypted_generation_domain::{
     MAX_GENERATION_METADATA_PRELUDE_BYTES, MAX_STREAM_CONTAINER_BYTES,
-    canonical_generation_object_key,
-    inspect_generation_metadata_prelude,
+    canonical_generation_object_key, inspect_generation_metadata_prelude,
 };
 use profile_platform_primitives::{
     ActorContext, ActorId, CorrelationId, DeviceId, FencingToken, GenerationId, IdempotencyKey,
@@ -897,7 +896,6 @@ where
             expires_seconds,
         ))
     }
-
 }
 
 impl<T> GenerationReopenControlPort for ControlPlaneCoordinator<T>
@@ -1556,7 +1554,7 @@ pub(crate) fn write_admission_from_response(
     if !response.admitted() {
         return Err(ShippingControlPlaneError::InvalidResponse);
     }
-    Ok(GenerationWriteAdmission::new())
+    Ok(GenerationWriteAdmission::approved())
 }
 
 #[cfg(test)]
@@ -2673,7 +2671,7 @@ mod tests {
     #[test]
     fn sealing_material_uses_live_cursor_authority_and_canonical_route()
     -> Result<(), Box<dyn std::error::Error>> {
-        let response = BridgeGenerationWriteAdmissionResponse::new();
+        let response = BridgeGenerationWriteAdmissionResponse::approved();
         let mut fixture = SealingFixture::new(MachineHttpResponse::new(
             200,
             serde_json::to_vec(&response)?,

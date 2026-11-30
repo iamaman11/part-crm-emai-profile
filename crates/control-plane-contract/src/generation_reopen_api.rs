@@ -383,5 +383,4 @@ mod tests {
         assert!(transferred.contains("SECRET_DOWNLOAD_SENTINEL"));
         assert!(response.url().is_empty());
     }
-
 }

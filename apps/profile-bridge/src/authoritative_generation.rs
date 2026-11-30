@@ -910,8 +910,7 @@ mod tests {
     use crate::test_support::browser_identity_fixture;
     use browser_execution_domain::MaterializationBinding;
     use encrypted_generation_domain::{
-        GenerationIdentity, GenerationMetadata,
-        canonical_generation_object_key, seal_generation,
+        GenerationIdentity, GenerationMetadata, canonical_generation_object_key, seal_generation,
     };
     use profile_platform_primitives::{DeviceId, GenerationId, ProfileId, TenantId};
     use sha2::{Digest, Sha256};

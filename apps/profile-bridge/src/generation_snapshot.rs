@@ -1278,8 +1278,8 @@ mod tests {
     fn direct_two_pass_snapshot_reader_seals_original_firefox_without_plaintext_spool()
     -> Result<(), Box<dyn std::error::Error>> {
         use encrypted_generation_domain::{
-            GenerationIdentity, GenerationMetadata,
-            open_generation_streaming, seal_generation_streaming,
+            GenerationIdentity, GenerationMetadata, open_generation_streaming,
+            seal_generation_streaming,
         };
         use std::io::Read;
         let fixture = Fixture::new()?;
@@ -1310,12 +1310,10 @@ mod tests {
             )?;
             let mut seal_reader = WorkspaceSnapshotReader::new(&source, &inventory)?;
             let mut encrypted = Vec::new();
-            let report =
-                seal_generation_streaming(&metadata, &mut seal_reader, &mut encrypted)?;
+            let report = seal_generation_streaming(&metadata, &mut seal_reader, &mut encrypted)?;
             assert_eq!(report.container_bytes(), encrypted.len() as u64);
             let mut decrypted = Vec::new();
-            let opened =
-                open_generation_streaming(&mut encrypted.as_slice(), &mut decrypted)?;
+            let opened = open_generation_streaming(&mut encrypted.as_slice(), &mut decrypted)?;
             assert_eq!(report, opened);
             assert_eq!(decrypted, canonical);
             let mut eof = [0_u8; 4];
@@ -1331,8 +1329,7 @@ mod tests {
     fn native_mutation_between_streaming_passes_fails_closed_without_new_generation()
     -> Result<(), Box<dyn std::error::Error>> {
         use encrypted_generation_domain::{
-            GenerationIdentity, GenerationMetadata,
-            seal_generation_streaming,
+            GenerationIdentity, GenerationMetadata, seal_generation_streaming,
         };
         let fixture = Fixture::new()?;
         let result = (|| {
@@ -1416,8 +1413,8 @@ mod tests {
     fn workspace_snapshot_and_bpgc_container_round_trip_using_only_file_spools()
     -> Result<(), Box<dyn std::error::Error>> {
         use encrypted_generation_domain::{
-            GenerationIdentity, GenerationMetadata,
-            open_generation_streaming, seal_generation_streaming,
+            GenerationIdentity, GenerationMetadata, open_generation_streaming,
+            seal_generation_streaming,
         };
         use std::io::{Read, Seek, SeekFrom};
         let fixture = Fixture::new()?;
@@ -1450,10 +1447,7 @@ mod tests {
                 next,
                 Some(base),
             );
-            let metadata = GenerationMetadata::for_reader(
-                identity,
-                &mut snapshot,
-            )?;
+            let metadata = GenerationMetadata::for_reader(identity, &mut snapshot)?;
             assert_eq!(report.plaintext_bytes, metadata.plaintext_bytes());
             assert_eq!(report.plaintext_digest, metadata.plaintext_digest().bytes(),);
             snapshot.seek(SeekFrom::Start(0))?;
@@ -1522,8 +1516,8 @@ mod tests {
     fn k2_full_256_and_512_mib_file_streaming_sha256_cold_restore()
     -> Result<(), Box<dyn std::error::Error>> {
         use encrypted_generation_domain::{
-            GenerationIdentity, GenerationMetadata,
-            open_generation_streaming, seal_generation_streaming,
+            GenerationIdentity, GenerationMetadata, open_generation_streaming,
+            seal_generation_streaming,
         };
         use std::io::{Seek, SeekFrom, Write};
         use std::time::Instant;

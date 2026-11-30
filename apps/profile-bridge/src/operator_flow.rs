@@ -358,7 +358,9 @@ impl GenerationSaveFailureReason {
             Self::SnapshotTooLarge => "BRIDGE_SAVE_SNAPSHOT_TOO_LARGE",
             Self::WriteAdmission => "BRIDGE_SAVE_WRITE_ADMISSION_MATERIAL_UNAVAILABLE",
             Self::WriteAdmissionTransport => "BRIDGE_SAVE_WRITE_ADMISSION_TRANSPORT_UNKNOWN",
-            Self::WriteAdmissionResponseUncertain => "BRIDGE_SAVE_WRITE_ADMISSION_RESPONSE_UNCERTAIN",
+            Self::WriteAdmissionResponseUncertain => {
+                "BRIDGE_SAVE_WRITE_ADMISSION_RESPONSE_UNCERTAIN"
+            }
             Self::WriteAdmissionRejected => "BRIDGE_SAVE_WRITE_ADMISSION_REJECTED",
             Self::ContainerWrite => "BRIDGE_SAVE_CONTAINER_WRITE_FAILED",
             Self::LocalPreparation => "BRIDGE_SAVE_LOCAL_PREPARATION_FAILED",
@@ -435,11 +437,15 @@ fn save_checkpoint_reason(source: SaveAttemptEvidenceError) -> GenerationSaveFai
         }
         // No sealed BPAT exists yet: DO NOT enter the exact-checkpoint live
         // reconnect loop, even for a transport/unknown HTTP result.
-        SaveAttemptEvidenceError::WriteAdmissionTransport => GenerationSaveFailureReason::WriteAdmissionTransport,
+        SaveAttemptEvidenceError::WriteAdmissionTransport => {
+            GenerationSaveFailureReason::WriteAdmissionTransport
+        }
         SaveAttemptEvidenceError::WriteAdmissionResponseUncertain => {
             GenerationSaveFailureReason::WriteAdmissionResponseUncertain
         }
-        SaveAttemptEvidenceError::WriteAdmissionRejected => GenerationSaveFailureReason::WriteAdmissionRejected,
+        SaveAttemptEvidenceError::WriteAdmissionRejected => {
+            GenerationSaveFailureReason::WriteAdmissionRejected
+        }
         SaveAttemptEvidenceError::Invalid | SaveAttemptEvidenceError::Changed => {
             GenerationSaveFailureReason::CheckpointIntegrity
         }
@@ -458,11 +464,15 @@ fn save_checkpoint_read_reason(source: SaveAttemptEvidenceError) -> GenerationSa
         }
         // No sealed BPAT exists yet: DO NOT enter the exact-checkpoint live
         // reconnect loop, even for a transport/unknown HTTP result.
-        SaveAttemptEvidenceError::WriteAdmissionTransport => GenerationSaveFailureReason::WriteAdmissionTransport,
+        SaveAttemptEvidenceError::WriteAdmissionTransport => {
+            GenerationSaveFailureReason::WriteAdmissionTransport
+        }
         SaveAttemptEvidenceError::WriteAdmissionResponseUncertain => {
             GenerationSaveFailureReason::WriteAdmissionResponseUncertain
         }
-        SaveAttemptEvidenceError::WriteAdmissionRejected => GenerationSaveFailureReason::WriteAdmissionRejected,
+        SaveAttemptEvidenceError::WriteAdmissionRejected => {
+            GenerationSaveFailureReason::WriteAdmissionRejected
+        }
         SaveAttemptEvidenceError::Invalid | SaveAttemptEvidenceError::Changed => {
             GenerationSaveFailureReason::CheckpointIntegrity
         }
@@ -2549,12 +2559,18 @@ mod tests {
             Reason::WriteAdmission
         );
         for (error, expected) in [
-            (Evidence::WriteAdmissionTransport, Reason::WriteAdmissionTransport),
+            (
+                Evidence::WriteAdmissionTransport,
+                Reason::WriteAdmissionTransport,
+            ),
             (
                 Evidence::WriteAdmissionResponseUncertain,
                 Reason::WriteAdmissionResponseUncertain,
             ),
-            (Evidence::WriteAdmissionRejected, Reason::WriteAdmissionRejected),
+            (
+                Evidence::WriteAdmissionRejected,
+                Reason::WriteAdmissionRejected,
+            ),
         ] {
             assert_eq!(save_checkpoint_reason(error), expected);
             assert!(
@@ -2592,7 +2608,10 @@ mod tests {
         // Only transport/ambiguous material lookup may repeat locally after
         // a successful current-session heartbeat. Explicit denial, invalid
         // local evidence and oversize must never enter that loop.
-        for reason in [Reason::WriteAdmissionTransport, Reason::WriteAdmissionResponseUncertain] {
+        for reason in [
+            Reason::WriteAdmissionTransport,
+            Reason::WriteAdmissionResponseUncertain,
+        ] {
             assert!(reason.allows_bounded_preseal_reconnect());
             assert!(!reason.allows_bounded_cloud_reconcile());
         }
