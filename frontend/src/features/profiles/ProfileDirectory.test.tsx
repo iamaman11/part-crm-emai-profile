@@ -1,15 +1,17 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { TenantProvider } from '../../app/TenantContext';
-import { dispatchBrowserProfileOpen, listProfiles } from './api';
+import { dispatchBrowserProfileOpen, getProfile, listProfiles } from './api';
 import { invokeProfileBridgeDiagnostics } from '../../shared/bridgeDiagnostics';
+import { ApiProblem } from '../../shared/api/openapi-runtime';
 import { ProfileDirectory } from './ProfileDirectory';
 
-vi.mock('./api', () => ({ listProfiles: vi.fn(), dispatchBrowserProfileOpen: vi.fn() }));
+vi.mock('./api', () => ({ listProfiles: vi.fn(), getProfile: vi.fn(), dispatchBrowserProfileOpen: vi.fn() }));
 vi.mock('../../shared/bridgeDiagnostics', () => ({ invokeProfileBridgeDiagnostics: vi.fn() }));
 
 const mockedListProfiles = vi.mocked(listProfiles);
+const mockedGetProfile = vi.mocked(getProfile);
 const mockedOpen = vi.mocked(dispatchBrowserProfileOpen);
 
 type TenantContextsLoader = NonNullable<Parameters<typeof TenantProvider>[0]['loadTenantContexts']>;
@@ -27,8 +29,12 @@ function renderDirectory(loadTenantContexts: TenantContextsLoader, onSelect = vi
 
 describe('ProfileDirectory tenant bootstrap boundary', () => {
   beforeEach(() => {
-    vi.clearAllMocks();
+    vi.resetAllMocks();
     window.history.replaceState(null, '', '/profiles');
+    mockedGetProfile.mockImplementation(async (_tenant, profileId) => ({
+      profileId, displayName: profileId, status: 'READY', version: 1,
+      metadataVersion: 1, activeGenerationId: null, linkedClientId: null, canOperate: true,
+    }));
   });
 
   it('does not start a tenant-scoped profile request while tenant authorization is unresolved', async () => {
@@ -317,5 +323,83 @@ describe('ProfileDirectory tenant bootstrap boundary', () => {
     expect(screen.queryByText(/Open requested. The first launch can take more than a minute/)).toBeNull();
     expect((await screen.findByRole('alert')).textContent).toContain('Could not hand off Failed handoff');
     expect(screen.queryByText(/sensitive native details/)).toBeNull();
+  });
+
+  it('only watches the clicked row and does not confuse activation of an older cloud copy with this Open saving', async () => {
+    mockedListProfiles.mockResolvedValue({ profiles: [
+      { profileId: 'profile_observed', displayName: 'Observed browser', status: 'READY', version: 5,
+        metadataVersion: 2, linkedClientId: null, activeGenerationId: 'generation_before', canOperate: true },
+      { profileId: 'profile_unobserved', displayName: 'Other browser', status: 'READY', version: 5,
+        metadataVersion: 2, linkedClientId: null, activeGenerationId: 'generation_other', canOperate: true },
+    ], nextCursor: null });
+    mockedGetProfile.mockImplementation(async (_tenant, profileId) => ({
+      profileId, displayName: profileId, status: 'READY', version: 6, metadataVersion: 3,
+      linkedClientId: null, activeGenerationId: 'generation_before', canOperate: true,
+    }));
+    renderDirectory(async () => ({ tenants: [{
+      tenantId: 'tenant_01JAUTH', displayName: 'Organization', actorId: 'actor_01JAUTH', role: 'MEMBER',
+    }] }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Open browser for Observed browser' }));
+    await waitFor(() => expect(mockedGetProfile).toHaveBeenCalledTimes(1));
+    expect(mockedGetProfile).toHaveBeenCalledWith('tenant_01JAUTH', 'profile_observed');
+    expect(screen.getByText('Previous cloud copy available. Waiting for a profile update.')).toBeTruthy();
+    await waitFor(() => expect((screen.getByRole('button', { name: 'Check status for Observed browser' }) as HTMLButtonElement).disabled).toBe(false));
+
+    mockedGetProfile.mockResolvedValueOnce({
+      profileId: 'profile_observed', displayName: 'Renamed browser', status: 'READY', version: 6,
+      metadataVersion: 4, linkedClientId: null, activeGenerationId: 'generation_before', canOperate: true,
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Check status for Observed browser' }));
+    await waitFor(() => expect(mockedGetProfile).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect((screen.getByRole('button', { name: 'Check status for Observed browser' }) as HTMLButtonElement).disabled).toBe(false));
+    expect(screen.getByText('Previous cloud copy available. Waiting for a profile update.')).toBeTruthy();
+    expect(screen.queryByText(/New cloud copy confirmed/)).toBeNull();
+
+    mockedGetProfile.mockResolvedValueOnce({
+      profileId: 'profile_observed', displayName: 'Renamed browser', status: 'READY', version: 7,
+      metadataVersion: 4, linkedClientId: null, activeGenerationId: 'generation_activated', canOperate: true,
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Check status for Observed browser' }));
+    expect(await screen.findByText('Active cloud copy updated. This does not confirm which browser session saved it.')).toBeTruthy();
+    expect(mockedOpen).toHaveBeenCalledTimes(1);
+    expect(mockedGetProfile).toHaveBeenCalledTimes(3);
+    expect(screen.queryByText(/New cloud copy confirmed/)).toBeNull();
+  });
+
+  it('reports the first cloud pointer safely and never attributes it to the just-opened browser', async () => {
+    mockedListProfiles.mockResolvedValue({ profiles: [{
+      profileId: 'profile_first_cloud', displayName: 'Fresh browser', status: 'DRAFT', version: 1,
+      metadataVersion: 1, linkedClientId: null, activeGenerationId: null, canOperate: true,
+    }], nextCursor: null });
+    mockedGetProfile.mockResolvedValue({
+      profileId: 'profile_first_cloud', displayName: 'Fresh browser', status: 'READY', version: 2,
+      metadataVersion: 1, linkedClientId: null, activeGenerationId: 'generation_first_cloud', canOperate: true,
+    });
+    renderDirectory(async () => ({ tenants: [{
+      tenantId: 'tenant_01JAUTH', displayName: 'Organization', actorId: 'actor_01JAUTH', role: 'MEMBER',
+    }] }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Open browser for Fresh browser' }));
+    expect(await screen.findByText('Cloud copy available. The saving browser session is not confirmed.')).toBeTruthy();
+    expect(mockedOpen).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText(/New cloud copy confirmed/)).toBeNull();
+  });
+
+  it('stops automatic status reads on revoked access while retaining the last known state', async () => {
+    mockedListProfiles.mockResolvedValue({ profiles: [{
+      profileId: 'profile_revoked', displayName: 'Revoked browser', status: 'READY', version: 3,
+      metadataVersion: 2, linkedClientId: null, activeGenerationId: 'generation_before', canOperate: true,
+    }], nextCursor: null });
+    mockedGetProfile.mockRejectedValue(new ApiProblem({
+      type: 'about:blank', title: 'Not found', status: 404, code: 'not_found', correlation_id: 'corr_test',
+    }));
+    renderDirectory(async () => ({ tenants: [{
+      tenantId: 'tenant_01JAUTH', displayName: 'Organization', actorId: 'actor_01JAUTH', role: 'MEMBER',
+    }] }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Open browser for Revoked browser' }));
+    expect(await screen.findByText('Profile access is no longer available. Automatic checks stopped.')).toBeTruthy();
+    expect(screen.getByText(/Status: Ready · Cloud copy available/)).toBeTruthy();
+    expect(mockedGetProfile).toHaveBeenCalledTimes(1);
+    await act(async () => { fireEvent.focus(window); await Promise.resolve(); });
+    expect(mockedGetProfile).toHaveBeenCalledTimes(1);
   });
 });

@@ -27,6 +27,8 @@ import { StatusBadge } from '../../shared/ui/StatusBadge';
 import { invokeProfileBridgeDiagnostics } from '../../shared/bridgeDiagnostics';
 import { listClients } from '../../shared/api/generated/operations';
 import { PROFILE_OPEN_REQUESTED } from './ProfileOpenAction';
+import { useProfileObservation } from './useProfileObservation';
+import { ProfileObservationStatus } from './ProfileObservationStatus';
 
 function field(data: FormData, name: string): string {
   return String(data.get(name) ?? '').trim();
@@ -123,6 +125,21 @@ export function ProfilesWorkspace({
   const [localDeleteError, setLocalDeleteError] = useState<Error | null>(null);
   const readyLocalEvictionTicket = useRef<ReadyLocalEvictionTicket | null>(null);
   const readyLocalEvictionArm = useRef(0);
+  const observation = useProfileObservation({
+    tenantId,
+    profile: profile ?? {
+      profileId,
+      status: 'DRAFT',
+      version: 0,
+      metadataVersion: 0,
+      activeGenerationId: null,
+    },
+    onRead: (latest) => {
+      if (selected.current.tenantId === tenantId && selected.current.profileId === latest.profileId) {
+        setProfile((previous) => acceptProfileReadback(previous, latest));
+      }
+    },
+  });
   const requestLocalDeletion = (terminal: ProfileProjection) => {
     if (!owner || !activeTenant || terminal.status !== 'DELETED'
       || terminal.profileId !== profileId) return;
@@ -209,6 +226,7 @@ export function ProfilesWorkspace({
         tenantId, activeTenant.actorId, profile.profileId, profile.version, profile.status,
       );
       setOpenFeedback(PROFILE_OPEN_REQUESTED);
+      observation.start();
     } catch {
       setOpenFeedback(new Error('Could not send the Open request. Check that ProfileBridge is installed and try again.'));
     }
@@ -461,7 +479,7 @@ export function ProfilesWorkspace({
     const refresh = () => {
       if (!tenantId) return;
       void cache.invalidateQueries({ queryKey: ['operator-query', tenantId, 'profiles'] });
-      if (selectedProfileId) lookup.mutate({ tenantId, profileId: selectedProfileId });
+      if (selectedProfileId && !observation.observing) lookup.mutate({ tenantId, profileId: selectedProfileId });
     };
     const onVisibility = () => {
       if (globalThis.document.visibilityState === 'visible') refresh();
@@ -472,7 +490,7 @@ export function ProfilesWorkspace({
       globalThis.removeEventListener('focus', refresh);
       globalThis.document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [tenantId, selectedProfileId, cache]);
+  }, [tenantId, selectedProfileId, cache, observation.observing]);
 
   useEffect(() => {
     // Only a confirmed DELETING projection needs periodic readback. The existing
@@ -559,13 +577,14 @@ export function ProfilesWorkspace({
         {profile && <>
           <div className="action-row">
             <button type="button" disabled={openUnavailableReason !== null} aria-describedby={openUnavailableReason ? 'profile-open-status' : undefined} onClick={openSelectedProfile}>Open browser</button>
-            <button className="secondary" type="button" disabled={lookup.isPending} onClick={() => {
+            <button className="secondary" type="button" disabled={lookup.isPending || observation.checking} onClick={() => {
               void cache.invalidateQueries({ queryKey: ['operator-query', tenantId, 'profiles'] });
-              lookup.mutate({ tenantId, profileId });
-            }}>Refresh status</button>
+              void observation.check();
+            }}>Check status</button>
           </div>
           {openUnavailableReason && <p id="profile-open-status" role="status">{openUnavailableReason}</p>}
           <StatusMessage state={openFeedback} />
+          <ProfileObservationStatus observation={observation} />
           <StatusMessage state={deletionStatus} />
           {owner && (
             <details className="danger-zone">

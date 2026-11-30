@@ -18,6 +18,7 @@ interface CapabilityContextValue {
   ready: boolean;
   error: string | null;
   enabled: (unit: ActivationUnit) => boolean;
+  retry: () => void;
 }
 
 const CapabilityContext = createContext<CapabilityContextValue | null>(null);
@@ -28,9 +29,14 @@ export function CapabilityProvider({ children }: { children: ReactNode }) {
   const [capabilities, setCapabilities] = useState<ReadonlySet<ActivationUnit>>(new Set());
   const [ready, setReady] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // A tenant switch renders before the next effect clears the old snapshot.
+  // Keep the previous tenant's capabilities invisible in that render.
+  const [resolvedTenantId, setResolvedTenantId] = useState<string | null>(null);
+  const [requestVersion, setRequestVersion] = useState(0);
 
   useEffect(() => {
     const controller = new AbortController();
+    setResolvedTenantId(null);
     setReady(false);
     setError(null);
     setProfileId(null);
@@ -44,32 +50,46 @@ export function CapabilityProvider({ children }: { children: ReactNode }) {
     void (async () => {
       try {
         const session = await getSession(tenantId, controller.signal);
+        if (session.tenantId !== tenantId) {
+          throw new TypeError('Capability projection belongs to another organization');
+        }
         const nextCapabilities = new Set<ActivationUnit>(session.capabilities);
         if (!nextCapabilities.has('foundation')) {
           throw new TypeError('Capability projection is missing foundation');
         }
+        if (controller.signal.aborted) return;
         setProfileId(session.profileId);
         setProfileDigest(session.profileDigest);
         setCapabilities(nextCapabilities);
+        setResolvedTenantId(tenantId);
         setReady(true);
       } catch (caught) {
         if (controller.signal.aborted) return;
         setError(caught instanceof Error ? caught.message : 'Capability projection unavailable');
+        setResolvedTenantId(tenantId);
         setReady(false);
       }
     })();
 
     return () => controller.abort();
-  }, [tenantId]);
+  }, [tenantId, requestVersion]);
 
-  const value = useMemo<CapabilityContextValue>(() => ({
-    profileId,
-    profileDigest,
-    capabilities,
-    ready,
-    error,
-    enabled: (unit) => ready && capabilities.has(unit),
-  }), [profileId, profileDigest, capabilities, ready, error]);
+  const value = useMemo<CapabilityContextValue>(() => {
+    const currentTenant = Boolean(tenantId) && resolvedTenantId === tenantId;
+    const currentReady = currentTenant && ready;
+    return {
+      profileId: currentReady ? profileId : null,
+      profileDigest: currentReady ? profileDigest : null,
+      capabilities: currentReady ? capabilities : new Set<ActivationUnit>(),
+      ready: currentReady,
+      error: currentTenant ? error : null,
+      enabled: (unit) => currentReady && capabilities.has(unit),
+      retry: () => {
+        setResolvedTenantId(null);
+        setRequestVersion((version) => version + 1);
+      },
+    };
+  }, [tenantId, resolvedTenantId, profileId, profileDigest, capabilities, ready, error]);
 
   return <CapabilityContext.Provider value={value}>{children}</CapabilityContext.Provider>;
 }

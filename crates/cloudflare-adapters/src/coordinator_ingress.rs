@@ -1,5 +1,7 @@
 use crate::d1_identity_acl::ResolvedMembershipRole;
-use crate::d1_identity_queries::D1IdentityQueryRepository;
+use crate::d1_identity_queries::{
+    D1IdentityQueryRepository, ProfileProjectionQueryError,
+};
 use crate::d1_profile_coordinator::{
     CoordinatorProjectionMutation, CoordinatorProjectionOutcome, D1ProfileCoordinatorRepository,
 };
@@ -370,7 +372,12 @@ impl CoordinatorIngressApplicationPort for CloudflareCoordinatorIngressApplicati
                 )
             })
         })
-        .map_err(map_worker_dependency)
+        .map_err(|error| match error {
+            ProfileProjectionQueryError::DependencyUnavailable => CoordinatorIngressPortError::new(
+                CoordinatorIngressPortErrorClass::DependencyUnavailable,
+            ),
+            ProfileProjectionQueryError::IntegrityFailure => integrity_failure(),
+        })
     }
 
     fn new_fencing_token(&self) -> Result<FencingToken, CoordinatorIngressPortError> {

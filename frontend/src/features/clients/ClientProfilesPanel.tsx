@@ -13,7 +13,7 @@ import { newIdempotencyKey } from '../../shared/api/idempotency';
 import { ConfirmAction } from '../../shared/ui/ConfirmAction';
 import { StatusMessage } from '../../shared/ui/StatusMessage';
 import { useLogicalCommandMutation } from '../../shared/ui/useLogicalCommandMutation';
-import { listClientProfiles } from './api';
+import { getClient, listClientProfiles, type ClientProjection } from './api';
 import { StatusBadge } from '../../shared/ui/StatusBadge';
 
 function field(data: FormData, name: string): string {
@@ -49,17 +49,21 @@ export function ClientProfilesPanel({
   tenantId,
   actorId,
   clientId,
+  clientStatus,
   onMutated,
 }: {
   tenantId: string;
   actorId: string | null;
   clientId: string;
+  clientStatus: ClientProjection['status'];
   onMutated: () => Promise<void>;
 }) {
   const queryClient = useQueryClient();
   const [attachError, setAttachError] = useState<string | null>(null);
   const createForm = useRef<HTMLFormElement>(null);
   const missingActor = !actorId || !tenantId;
+  const inactiveClient = clientStatus !== 'ACTIVE';
+  const relationshipUnavailable = missingActor || inactiveClient;
   const [openError, setOpenError] = useState<{ tenantId: string; clientId: string; error: Error } | null>(null);
   const queryKey = ['client-registry', tenantId, clientId, 'profiles'] as const;
 
@@ -77,6 +81,7 @@ export function ClientProfilesPanel({
     initialPageParam: null as string | null,
     queryFn: ({ pageParam, signal }) => listProfiles(tenantId, signal, pageParam),
     getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
+    enabled: !relationshipUnavailable,
   });
 
   const refreshRelationship = async () => {
@@ -93,8 +98,17 @@ export function ClientProfilesPanel({
       input: { profileId: string; reason: string },
       idempotencyKey,
     ) => {
+      // The client card is a projection; a changed server status must not
+      // produce a command against an archived Client.
+      const currentClient = await getClient(tenantId, clientId);
+      if (currentClient.status !== 'ACTIVE') {
+        throw new Error('This client is no longer active. Refresh the client before attaching a profile.');
+      }
       const profile = await getProfile(tenantId, input.profileId);
-      return assignProfile(
+      if (profile.linkedClientId === clientId) {
+        return { kind: 'already-linked' as const };
+      }
+      const receipt = await assignProfile(
         tenantId,
         input.profileId,
         {
@@ -104,14 +118,26 @@ export function ClientProfilesPanel({
         },
         idempotencyKey,
       );
+      const confirmed = await getProfile(tenantId, input.profileId);
+      if (confirmed.linkedClientId !== clientId) {
+        throw new Error('Profile attachment was not confirmed. Check the relationship before retrying.');
+      }
+      return { kind: 'assigned' as const, receipt };
     },
     { onSuccess: refreshRelationship },
   );
 
   const createForClient = useLogicalCommandMutation(
-    async (input: { tenantId: string; clientId: string; profileId: string; displayName: string }, idempotencyKey) => {
+    async (input: { tenantId: string; clientId: string; profileId: string; displayName: string; assignmentKey: string }, idempotencyKey) => {
+      // A stale client card must not create a Profile when the Client has
+      // already been archived. This is a read-before-effect guard; the server
+      // remains the final authority and may still reject a racing archive.
+      const currentClient = await getClient(input.tenantId, input.clientId);
+      if (currentClient.status !== 'ACTIVE') {
+        throw new Error('This client is no longer active. No profile creation was requested.');
+      }
       // Create and association are separate canonical commands. Keep the
-      // generated ID and creation idempotency key across a retry. Read back
+      // generated ID and both idempotency keys across a retry. Read back
       // before assigning: a lost association ACK must not create a new link.
       await createProfile(input.tenantId, input.profileId, input.displayName, idempotencyKey);
       const current = await getProfile(input.tenantId, input.profileId);
@@ -123,7 +149,7 @@ export function ClientProfilesPanel({
           clientId: input.clientId,
           reason: 'Created from the client card',
           expectedMetadataVersion: current.metadataVersion,
-        }, newIdempotencyKey());
+        }, input.assignmentKey);
       }
       const confirmed = await getProfile(input.tenantId, input.profileId);
       if (confirmed.linkedClientId !== input.clientId) {
@@ -143,7 +169,10 @@ export function ClientProfilesPanel({
       },
       onError: async (_error, input) => {
         // Creation may have committed even if association or its ACK failed.
-        await queryClient.invalidateQueries({ queryKey: ['operator-query', input.tenantId, 'profiles'] });
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: ['operator-query', input.tenantId, 'profiles'] }),
+          queryClient.invalidateQueries({ queryKey: ['client-registry', input.tenantId, input.clientId, 'profiles'] }),
+        ]);
       },
     },
   );
@@ -172,6 +201,9 @@ export function ClientProfilesPanel({
       <span className="eyebrow">Client workspace</span>
       <h2>Browser profiles</h2>
       <p>Open a ready profile or create a new one for this client.</p>
+      {inactiveClient && (
+        <p role="status">This client is {clientStatus.toLowerCase()}. Profile creation and attachment require an active client.</p>
+      )}
       <p className="muted">New computer? <a href={`/devices?tenant=${encodeURIComponent(tenantId)}`}>Install and connect Profile Bridge</a>. After closing a browser, refresh for the latest cloud status; Open alone does not confirm Saved.</p>
       <button
         type="button"
@@ -187,7 +219,10 @@ export function ClientProfilesPanel({
           ?? assign.error
           ?? detach.error
           ?? (profiles.isPending ? 'Loading attached profiles…' : null)
-          ?? (assign.data ? `${assign.data.resultCode}: ${assign.data.resourceId}` : null)
+          ?? (assign.data
+            ? assign.data.kind === 'already-linked' ? 'Profile attachment confirmed.'
+              : `${assign.data.receipt.resultCode}: ${assign.data.receipt.resourceId}`
+            : null)
           ?? (detach.data ? `${detach.data.resultCode}: ${detach.data.resourceId}` : null)
         }
       />
@@ -257,62 +292,69 @@ export function ClientProfilesPanel({
         onSubmit={(event: FormEvent<HTMLFormElement>) => {
           event.preventDefault();
           const name = field(new FormData(event.currentTarget), 'displayName');
-          if (!name || missingActor || createForClient.isPending || createForClient.isError) return;
+          if (!name || relationshipUnavailable || createForClient.isPending || createForClient.isError) return;
           createForClient.mutate({
             tenantId,
             clientId,
             profileId: `profile_${globalThis.crypto.randomUUID().replaceAll('-', '')}`,
             displayName: name,
+            assignmentKey: newIdempotencyKey(),
           });
         }}
       >
         <label htmlFor={`client-profile-create-name-${clientId}`}>New profile name</label>
-        <input id={`client-profile-create-name-${clientId}`} name="displayName" required minLength={1} maxLength={80} placeholder="For example, Sales mailbox" disabled={missingActor || createForClient.isPending || createForClient.isError} />
-        <button type="submit" disabled={missingActor || createForClient.isPending || createForClient.isError}>{createForClient.isPending ? 'Creating and linking…' : 'Create and attach profile'}</button>
+        <input id={`client-profile-create-name-${clientId}`} name="displayName" required minLength={1} maxLength={80} placeholder="For example, Sales mailbox" disabled={relationshipUnavailable || createForClient.isPending || createForClient.isError} />
+        <button type="submit" disabled={relationshipUnavailable || createForClient.isPending || createForClient.isError}>{createForClient.isPending ? 'Creating and linking…' : 'Create and attach profile'}</button>
       </form>
       {createForClient.data && !createForClient.error && (
         <p role="status">Profile created and linked. <a href={`/profiles/${encodeURIComponent(createForClient.data.profileId)}?tenant=${encodeURIComponent(tenantId)}`}>Open profile details</a></p>
       )}
       {createForClient.error && (
         <div role="alert">
-          <p>Profile creation or attachment is not confirmed. Creating another profile is paused to avoid duplicates. Check the profile and retry the same request.</p>
+          <p>Profile creation or attachment is not confirmed. Creating another profile is paused to avoid duplicates. Check the existing profile and retry the original request when this client is active.</p>
           {createForClient.variables?.input && (
             <p>Profile ID: <code>{createForClient.variables.input.profileId}</code> · <a href={`/profiles/${encodeURIComponent(createForClient.variables.input.profileId)}?tenant=${encodeURIComponent(tenantId)}`}>Inspect profile</a></p>
           )}
-          <button type="button" disabled={missingActor || createForClient.isPending} onClick={() => { void createForClient.retryLatestCommand().catch(() => undefined); }}>Retry creation / attachment</button>
+          <button type="button" disabled={relationshipUnavailable || createForClient.isPending} onClick={() => { void createForClient.retryLatestCommand().catch(() => undefined); }}>Retry creation / attachment</button>
         </div>
       )}
 
       <hr />
-      <h3>Attach or reassign an existing profile</h3>
+      <h3>Attach an existing profile</h3>
       <p>
         Select an accessible profile by name. The server separately checks profile visibility,
         current version and permission to change the client relationship.
       </p>
-      <StatusMessage state={available.error ?? (available.isPending ? 'Loading available profiles…' : null) ?? attachError} />
+      <StatusMessage state={available.error ?? (!relationshipUnavailable && available.isPending ? 'Loading available profiles…' : null) ?? attachError} />
       <form
         className="stack-form"
         onSubmit={(event: FormEvent<HTMLFormElement>) => {
           event.preventDefault();
+          if (assign.isPending || assign.isError) return;
           const data = new FormData(event.currentTarget);
-          const selectedId = field(data, 'manualProfileId') || field(data, 'profileId');
-          if (missingActor) {
-            setAttachError('Organization access is unavailable.');
+          const selectedId = field(data, 'profileId');
+          const advancedId = field(data, 'manualProfileId');
+          if (relationshipUnavailable) {
+            setAttachError(inactiveClient ? 'An archived client cannot receive profile assignments.' : 'Organization access is unavailable.');
             return;
           }
-          if (!selectedId) {
-            setAttachError('Choose a profile or enter an identifier in Advanced options.');
+          if (selectedId && advancedId && selectedId !== advancedId) {
+            setAttachError('Choose one profile. Clear the advanced identifier or select the same profile.');
+            return;
+          }
+          if (!selectedId && !advancedId) {
+            setAttachError('Choose an accessible profile by name.');
             return;
           }
           setAttachError(null);
           assign.mutate({
-            profileId: selectedId,
-            reason: field(data, 'reason'),
+            profileId: selectedId || advancedId,
+            reason: field(data, 'reason') || 'Attached from the client card',
           });
         }}
       >
         <label htmlFor={`client-profile-attach-choice-${clientId}`}>Available profiles</label>
-        <select id={`client-profile-attach-choice-${clientId}`} name="profileId" disabled={missingActor || assign.isPending} defaultValue="">
+        <select id={`client-profile-attach-choice-${clientId}`} name="profileId" disabled={relationshipUnavailable || assign.isPending || assign.isError} defaultValue="">
           <option value="">Choose a profile…</option>
           {selectableProfiles.map((profile) => (
             <option key={profile.profileId} value={profile.profileId}>
@@ -320,15 +362,22 @@ export function ClientProfilesPanel({
             </option>
           ))}
         </select>
-        <details>
-          <summary>Advanced: enter a profile ID</summary>
+        <details className="relationship-tools">
+          <summary>Advanced options</summary>
           <label htmlFor={`client-profile-attach-id-${clientId}`}>Profile ID</label>
-          <input id={`client-profile-attach-id-${clientId}`} name="manualProfileId" placeholder="profile_..." disabled={missingActor || assign.isPending} />
+          <input id={`client-profile-attach-id-${clientId}`} name="manualProfileId" placeholder="profile_..." disabled={relationshipUnavailable || assign.isPending || assign.isError} />
+          <label htmlFor={`client-profile-attach-reason-${clientId}`}>Reason for association</label>
+          <input id={`client-profile-attach-reason-${clientId}`} name="reason" maxLength={500} disabled={relationshipUnavailable || assign.isPending || assign.isError} placeholder="Optional" />
         </details>
-        <label htmlFor={`client-profile-attach-reason-${clientId}`}>Reason for association</label>
-        <input id={`client-profile-attach-reason-${clientId}`} name="reason" required maxLength={500} disabled={missingActor || assign.isPending} />
-        <button type="submit" disabled={missingActor || assign.isPending}>Attach / reassign</button>
+        <button type="submit" disabled={relationshipUnavailable || assign.isPending || assign.isError}>Attach selected profile</button>
       </form>
+      {assign.isError && (
+        <div role="alert">
+          <p>Profile attachment is not confirmed. Check the existing relationship and retry the original request, without creating another profile.</p>
+          <button type="button" disabled={relationshipUnavailable || assign.isPending}
+            onClick={() => { void assign.retryLatestCommand().catch(() => undefined); }}>Retry same attachment</button>
+        </div>
+      )}
       {available.hasNextPage && (
         <button type="button" disabled={available.isFetchingNextPage} onClick={() => { void available.fetchNextPage(); }}>
           {available.isFetchingNextPage ? 'Loading more available profiles…' : 'Load more available profiles'}

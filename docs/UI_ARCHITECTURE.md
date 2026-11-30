@@ -47,6 +47,14 @@ infrastructure/admin area rather than a primary business object.
 - client, assignee, lifecycle, cloud, certification, mailbox and runtime filters;
 - явные состояния `READY`, `IN_USE`, `DIRTY_LOCAL`, `SYNCING`, `QUARANTINED`;
 - primary action зависит от capability/state, но reason недоступности объясняется;
+- `Open requested` подтверждает только передачу `profilebridge://` обработчику ОС, не BrowserReady и
+  не факт принятия команды установленным Bridge; браузерная сессия и облачный Commit подтверждаются
+  только своими существующими владельцами;
+- каталог, строка профиля клиента и детали используют одинаковые сообщения о состоянии: последняя
+  доступная облачная копия, последнее успешное чтение и подтверждённое новое сохранение — разные факты;
+  изменение `READY`, metadataVersion или active generation само по себе не доказывает Save этого запуска;
+- только выбранные для наблюдения профили могут выполнять ограниченное чтение статуса; открытие
+  каталога не создаёт таймер на каждый профиль и не вызывает повторно локальный Open;
 - никакой email или secret не используется в route/key.
 
 ### Profile Detail
@@ -62,6 +70,13 @@ infrastructure/admin area rather than a primary business object.
 ### Client Detail
 
 - structured card and governed contact points;
+- клиент и назначенные профили доступны сразу, а технические идентификаторы, выдача доступа, merge
+  и архивирование не загромождают ежедневные действия;
+- Create client раскрывает форму и переводит фокус к имени одним действием, включая прямой URL;
+- Add contact принимает тип и значение, генерирует технический contact ID внутри команды; обновление
+  и архивирование выбирают существующую запись, не требуют ручного ввода ID;
+- Create-and-attach недоступен для `ARCHIVED`/`MERGED` клиента; после частичного создания Profile
+  повторно используют исходный Profile ID и идемпотентную команду, не создавая второй DRAFT;
 - first-class `Mail` tab for searching messages associated with the client;
 - search by subject, sender, recipient, body text and date/time filters;
 - bounded results with mailbox, subject, sender/recipient, time and snippet;
@@ -143,11 +158,15 @@ exclusive guard. Предыдущая неподтверждённая верс�
 
 ### Open Existing Profile
 
-1. UI показывает размер download/runtime requirements до запуска.
-2. Custom URI активирует Bridge.
-3. UI polling/subscription получает cloud control-plane progress.
-4. Отмена до browser start освобождает materialization lease безопасно.
-5. После открытия UI показывает actor/device и close policy.
+1. CRM проверяет доступность Open по подтверждённой серверной проекции, сохраняя user gesture.
+2. Custom URI передаёт локальный Open; UI отмечает только запрос, а не несуществующий BrowserReady ACK.
+3. После возвращения в видимую вкладку и во время короткого активного наблюдения UI перечитывает
+   существующую серверную проекцию выбранного профиля. Ручная проверка остаётся доступной.
+4. `Cloud copy available` подтверждает наличие прежней копии; `New cloud copy confirmed` возможно
+   только при серверном доказательстве именно нового сохранения, а не при смене имени, времени чтения
+   или активации прежнего поколения.
+5. Неизвестный результат, offline или истёкшее ожидание оставляют прежнее достоверное состояние,
+   показывают причину и предлагают Check status / Copy diagnostics; HTTP polling не повторяет Open.
 
 ### Search Client Mail
 

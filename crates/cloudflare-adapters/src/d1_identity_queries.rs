@@ -51,6 +51,21 @@ pub struct ProfileProjection {
     linked_client_id: Option<ClientId>,
 }
 
+/// A malformed D1 profile row is not a provider outage. Keep this distinction
+/// at the existing D1 query boundary so both Profile reads and Coordinator
+/// ingress fail closed with their own typed public error classes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProfileProjectionQueryError {
+    DependencyUnavailable,
+    IntegrityFailure,
+}
+
+impl From<Error> for ProfileProjectionQueryError {
+    fn from(_error: Error) -> Self {
+        Self::DependencyUnavailable
+    }
+}
+
 impl ProfileProjection {
     #[must_use]
     pub const fn profile_id(&self) -> &ProfileId {
@@ -138,7 +153,7 @@ impl D1IdentityQueryRepository {
         actor_id: &ActorId,
         role: ResolvedMembershipRole,
         profile_id: &ProfileId,
-    ) -> Result<Option<ProfileProjection>> {
+    ) -> std::result::Result<Option<ProfileProjection>, ProfileProjectionQueryError> {
         let owner = i32::from(role == ResolvedMembershipRole::TenantOwner);
         let row = query!(
             &self.database,
@@ -210,23 +225,28 @@ fn client_projection(row: ClientProjectionRow) -> Result<ClientProjection> {
     })
 }
 
-fn profile_projection(row: ProfileProjectionRow) -> Result<ProfileProjection> {
+fn profile_projection(
+    row: ProfileProjectionRow,
+) -> std::result::Result<ProfileProjection, ProfileProjectionQueryError> {
     Ok(ProfileProjection {
-        profile_id: ProfileId::parse(row.profile_id).map_err(identifier_error)?,
+        profile_id: ProfileId::parse(row.profile_id)
+            .map_err(|_| ProfileProjectionQueryError::IntegrityFailure)?,
         display_name: row.display_name,
         status: row.status,
         active_generation_id: row
             .active_generation_id
             .map(GenerationId::parse)
             .transpose()
-            .map_err(identifier_error)?,
-        version: positive_version(row.version)?,
-        metadata_version: positive_version(row.metadata_version)?,
+            .map_err(|_| ProfileProjectionQueryError::IntegrityFailure)?,
+        version: positive_version(row.version)
+            .map_err(|_| ProfileProjectionQueryError::IntegrityFailure)?,
+        metadata_version: positive_version(row.metadata_version)
+            .map_err(|_| ProfileProjectionQueryError::IntegrityFailure)?,
         linked_client_id: row
             .linked_client_id
             .map(ClientId::parse)
             .transpose()
-            .map_err(identifier_error)?,
+            .map_err(|_| ProfileProjectionQueryError::IntegrityFailure)?,
     })
 }
 
@@ -245,12 +265,53 @@ fn identifier_error(error: profile_platform_primitives::ParseOpaqueIdError) -> E
 
 #[cfg(test)]
 mod tests {
-    use super::positive_version;
+    use super::{
+        ProfileProjectionQueryError, ProfileProjectionRow, positive_version, profile_projection,
+    };
 
     #[test]
     fn projection_versions_are_strictly_positive() {
         assert_eq!(positive_version(1).expect("one is valid"), 1);
         assert!(positive_version(0).is_err());
         assert!(positive_version(-1).is_err());
+    }
+
+    #[test]
+    fn visible_profile_carries_only_the_authoritative_active_pointer() {
+        let row = || ProfileProjectionRow {
+            profile_id: "profile_01JPROFILEVIEW".to_owned(),
+            display_name: "Visible profile".to_owned(),
+            status: "READY".to_owned(),
+            active_generation_id: Some("generation_01JPROFILEVIEW".to_owned()),
+            version: 3,
+            metadata_version: 2,
+            linked_client_id: None,
+        };
+        let ready = profile_projection(row()).expect("typed active generation");
+        assert_eq!(
+            ready.active_generation_id().map(|value| value.as_str()),
+            Some("generation_01JPROFILEVIEW")
+        );
+
+        let draft = profile_projection(ProfileProjectionRow {
+            active_generation_id: None,
+            status: "DRAFT".to_owned(),
+            ..row()
+        })
+        .expect("nullable pointer is not invented");
+        assert!(draft.active_generation_id().is_none());
+
+        assert!(matches!(profile_projection(ProfileProjectionRow {
+            active_generation_id: Some("invalid generation id".to_owned()),
+            ..row()
+        }), Err(ProfileProjectionQueryError::IntegrityFailure)));
+        assert!(matches!(profile_projection(ProfileProjectionRow {
+            version: -1,
+            ..row()
+        }), Err(ProfileProjectionQueryError::IntegrityFailure)));
+        assert!(matches!(profile_projection(ProfileProjectionRow {
+            profile_id: "invalid profile id".to_owned(),
+            ..row()
+        }), Err(ProfileProjectionQueryError::IntegrityFailure)));
     }
 }

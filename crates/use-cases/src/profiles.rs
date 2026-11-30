@@ -11,7 +11,9 @@ use identity_access_domain::{
     authorize_profile,
 };
 use profile_domain::{BrowserProfile, ProfileName, ProfileStatus};
-use profile_platform_primitives::{ActorContext, AggregateVersion, ClientId, DeviceId, ProfileId};
+use profile_platform_primitives::{
+    ActorContext, AggregateVersion, ClientId, DeviceId, GenerationId, ProfileId,
+};
 
 const PROFILE_CREATE_COMMAND: &str = "profile.create";
 const PROFILE_RENAME_COMMAND: &str = "profile.rename";
@@ -76,6 +78,7 @@ pub struct ProfileDetails {
     status: ProfileStatus,
     version: AggregateVersion,
     metadata_version: AggregateVersion,
+    active_generation_id: Option<GenerationId>,
     linked_client_id: Option<ClientId>,
 }
 
@@ -105,6 +108,11 @@ impl ProfileDetails {
     }
 
     #[must_use]
+    pub const fn active_generation_id(&self) -> Option<&GenerationId> {
+        self.active_generation_id.as_ref()
+    }
+
+    #[must_use]
     pub const fn linked_client_id(&self) -> Option<&ClientId> {
         self.linked_client_id.as_ref()
     }
@@ -118,6 +126,7 @@ impl From<ProfileReadModel> for ProfileDetails {
             status: value.status(),
             version: value.version(),
             metadata_version: value.metadata_version(),
+            active_generation_id: value.active_generation_id().cloned(),
             linked_client_id: value.linked_client_id().cloned(),
         }
     }
@@ -627,6 +636,7 @@ mod tests {
             ProfileStatus::Ready,
             AggregateVersion::new(4)?,
             AggregateVersion::new(2)?,
+            Some(GenerationId::parse("generation_01JPROFILEAPP")?),
             Some(ClientId::parse("client_01JPROFILEAPP")?),
             "Test profile".to_owned(),
         )));
@@ -641,6 +651,10 @@ mod tests {
         assert_eq!(details.status(), ProfileStatus::Ready);
         assert_eq!(details.version().value(), 4);
         assert_eq!(details.metadata_version().value(), 2);
+        assert_eq!(
+            details.active_generation_id().map(GenerationId::as_str),
+            Some("generation_01JPROFILEAPP")
+        );
         assert_eq!(
             details.linked_client_id().map(ClientId::as_str),
             Some("client_01JPROFILEAPP")

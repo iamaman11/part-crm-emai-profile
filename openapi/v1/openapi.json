@@ -1387,7 +1387,9 @@
           "status",
           "version",
           "displayName",
-          "metadataVersion"
+          "metadataVersion",
+          "activeGenerationId",
+          "canOperate"
         ],
         "properties": {
           "profileId": {
@@ -1409,6 +1411,16 @@
           },
           "version": {
             "$ref": "#/components/schemas/AggregateVersion"
+          },
+          "activeGenerationId": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/OpaqueId"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "linkedClientId": {
             "oneOf": [

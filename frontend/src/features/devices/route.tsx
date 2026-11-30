@@ -1,7 +1,9 @@
 import { Link, createRoute, type AnyRoute } from '@tanstack/react-router';
+import { useCapabilities } from '../../app/CapabilityContext';
 import { DevicePairingPanel } from './DevicePairingPanel';
 
 function DevicesPage() {
+  const { ready, error, enabled, retry } = useCapabilities();
   return (
     <div className="page-stack">
       <section className="hero panel">
@@ -14,16 +16,26 @@ function DevicesPage() {
         </p>
       </section>
       <DevicePairingPanel />
+      {!ready && (
+        <section className="panel" role={error ? 'alert' : 'status'}>
+          <p>{error ? 'Availability could not be checked.' : 'Checking available features…'}</p>
+          {error && <button type="button" onClick={retry}>Check availability again</button>}
+        </section>
+      )}
       <section className="workspace-grid">
         <article className="panel">
           <h3>Profile execution state</h3>
           <p>Inspect canonical profile generations, coordinator ownership and recovery state.</p>
-          <Link to="/profiles">Open profiles</Link>
+          {ready && (enabled('browser_profiles')
+            ? <Link to="/profiles">Open profiles</Link>
+            : <p>Browser profiles are disabled for this workspace.</p>)}
         </article>
         <article className="panel">
           <h3>Browser mailbox lane</h3>
           <p>Inspect governed mailbox binding metadata without turning browser execution into a web command.</p>
-          <Link to="/mailboxes">Open mailboxes</Link>
+          {ready && (enabled('mailbox_admin')
+            ? <Link to="/mailboxes">Open mailboxes</Link>
+            : <p>Mailboxes are disabled for this workspace.</p>)}
         </article>
       </section>
     </div>
