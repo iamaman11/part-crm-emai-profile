@@ -142,13 +142,11 @@ mod tests {
     }
 
     #[test]
-    fn writer_admission_is_strictly_non_secret_and_fail_closed() {
+    fn writer_admission_is_strictly_non_secret_and_fail_closed()
+    -> Result<(), Box<dyn std::error::Error>> {
         let response = BridgeGenerationWriteAdmissionResponse::approved();
         assert!(response.admitted());
-        assert_eq!(
-            serde_json::to_string(&response).unwrap(),
-            r#"{"admitted":true}"#
-        );
+        assert_eq!(serde_json::to_string(&response)?, r#"{"admitted":true}"#);
         assert!(
             !serde_json::from_str::<BridgeGenerationWriteAdmissionResponse>(
                 r#"{"admitted":true,"dekHex":"abcd"}"#
@@ -156,7 +154,8 @@ mod tests {
             .is_ok()
         );
         let denied: BridgeGenerationWriteAdmissionResponse =
-            serde_json::from_str(r#"{"admitted":false}"#).unwrap();
+            serde_json::from_str(r#"{"admitted":false}"#)?;
         assert!(!denied.admitted());
+        Ok(())
     }
 }
