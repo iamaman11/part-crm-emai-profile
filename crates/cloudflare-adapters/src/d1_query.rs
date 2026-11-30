@@ -819,7 +819,7 @@ mod tests {
             "profile-directory:2:100:profile_01JQUERYNEW",
             "profile-directory:0:-1:profile_01JQUERYNEW",
             "profile-directory:0:abc:profile_01JQUERYNEW",
-            "profile-directory:0:100:invalid-id",
+            "profile-directory:0:100:invalid id",
         ] {
             let page = QueryPageRequest::new(page_size, Some(QueryCursor::parse(value)?));
             assert_eq!(
