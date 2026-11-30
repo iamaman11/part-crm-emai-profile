@@ -1850,7 +1850,9 @@ mod windows {
     #[cfg(test)]
     #[test]
     fn cold_current_retirement_is_not_applicable_to_initial_generation() {
-        use encrypted_generation_domain::{GenerationIdentity, GenerationMetadata, seal_generation};
+        use encrypted_generation_domain::{
+            GenerationIdentity, GenerationMetadata, seal_generation,
+        };
         use profile_platform_primitives::{ProfileId, TenantId};
 
         let tenant = TenantId::parse("tenant_01JSTEP9").expect("tenant");
@@ -1859,12 +1861,7 @@ mod windows {
         let predecessor = GenerationId::parse("generation_01JSTEP8").expect("predecessor");
         for (base, expected) in [(None, false), (Some(predecessor), true)] {
             let metadata = GenerationMetadata::for_plaintext(
-                GenerationIdentity::new(
-                    tenant.clone(),
-                    profile.clone(),
-                    generation.clone(),
-                    base,
-                ),
+                GenerationIdentity::new(tenant.clone(), profile.clone(), generation.clone(), base),
                 b"native snapshot",
             )
             .expect("metadata");
@@ -1872,7 +1869,10 @@ mod windows {
             let inspected = inspect_generation_metadata_prelude(sealed.container())
                 .expect("canonical metadata prelude");
             let prelude = &sealed.container()[..inspected.prelude_bytes()];
-            assert_eq!(cold_current_has_retirable_predecessor(prelude), Ok(expected));
+            assert_eq!(
+                cold_current_has_retirable_predecessor(prelude),
+                Ok(expected)
+            );
 
             let mut corrupted = prelude.to_vec();
             corrupted[0] ^= 1;
