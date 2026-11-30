@@ -25,7 +25,7 @@ import { ConfirmAction } from '../../shared/ui/ConfirmAction';
 import { StatusMessage } from '../../shared/ui/StatusMessage';
 import { StatusBadge } from '../../shared/ui/StatusBadge';
 import { invokeProfileBridgeDiagnostics } from '../../shared/bridgeDiagnostics';
-import { listClients } from '../clients/api';
+import { listClients } from '../../shared/api/generated/operations';
 import { PROFILE_OPEN_REQUESTED } from './ProfileOpenAction';
 
 function field(data: FormData, name: string): string {
@@ -111,7 +111,7 @@ export function ProfilesWorkspace({
   const [openFeedback, setOpenFeedback] = useState<string | Error | null>(null);
   const clientRegistry = useQuery({
     queryKey: ['client-registry', tenantId],
-    queryFn: ({ signal }) => listClients(tenantId, signal),
+    queryFn: ({ signal }) => listClients({ tenantId, signal }),
     enabled: Boolean(activeTenant && profile?.profileId === profileId
       && (profile.linkedClientId || (owner && showClientAssociation))),
   });

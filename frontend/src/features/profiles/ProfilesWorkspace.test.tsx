@@ -2,11 +2,14 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { TenantProvider } from '../../app/TenantContext';
-import { listClients } from '../clients/api';
+import { listClients } from '../../shared/api/generated/operations';
 import { assignProfile, changeGenerationActivation, deleteProfile, detachProfile, dispatchBrowserProfileDelete, dispatchBrowserProfileOpen, dispatchReadyLocalCopyEviction, getCoordinator, getGeneration, getProfile, renameProfile } from './api';
 import { ProfilesWorkspace } from './ProfilesWorkspace';
 
-vi.mock('../clients/api', () => ({ listClients: vi.fn() }));
+vi.mock('../../shared/api/generated/operations', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../shared/api/generated/operations')>(),
+  listClients: vi.fn(),
+}));
 beforeEach(() => {
   vi.mocked(listClients).mockResolvedValue({
     clients: [
