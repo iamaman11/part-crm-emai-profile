@@ -880,8 +880,14 @@ mod tests {
             (Stage::SyncPublish, "SYNC_PUBLISH"),
             (Stage::GenerationFetchVerify, "GENERATION_FETCH_VERIFY"),
             (Stage::GenerationAeadOpen, "GENERATION_AEAD_OPEN"),
-            (Stage::GenerationMetadataVerify, "GENERATION_METADATA_VERIFY"),
-            (Stage::GenerationOpeningMaterial, "GENERATION_OPENING_MATERIAL"),
+            (
+                Stage::GenerationMetadataVerify,
+                "GENERATION_METADATA_VERIFY",
+            ),
+            (
+                Stage::GenerationOpeningMaterial,
+                "GENERATION_OPENING_MATERIAL",
+            ),
             (Stage::GenerationAeadDecrypt, "GENERATION_AEAD_DECRYPT"),
             (
                 Stage::GenerationCiphertextRecheck,
@@ -935,10 +941,9 @@ mod tests {
             ),
         ];
         let summary = latest_operation_summary(&records);
-        assert!(
-            summary
-                .contains("LATEST_OPERATION_STATUS=CLOUD_NOT_CONFIRMED_LOCAL_DATA_RETAINED_OR_UNPROVEN")
-        );
+        assert!(summary.contains(
+            "LATEST_OPERATION_STATUS=CLOUD_NOT_CONFIRMED_LOCAL_DATA_RETAINED_OR_UNPROVEN"
+        ));
         assert!(summary.contains("NEXT_STEP=PRESERVE_LOCAL_CHECK_NETWORK_THEN_OWNED_SYNC"));
     }
 
