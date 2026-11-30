@@ -1,6 +1,6 @@
 import { dispatchBrowserProfileDelete, dispatchBrowserProfileOpen, dispatchReadyLocalCopyEviction } from './api';
 import { newIdempotencyKey } from '../../shared/api/idempotency';
-import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { useTenant } from '../../app/TenantContext';
 import {
@@ -24,6 +24,9 @@ import type { CoordinatorResponse, GenerationProjection, ProfileProjection } fro
 import { ConfirmAction } from '../../shared/ui/ConfirmAction';
 import { StatusMessage } from '../../shared/ui/StatusMessage';
 import { StatusBadge } from '../../shared/ui/StatusBadge';
+import { invokeProfileBridgeDiagnostics } from '../../shared/bridgeDiagnostics';
+import { listClients } from '../clients/api';
+import { PROFILE_OPEN_REQUESTED } from './ProfileOpenAction';
 
 function field(data: FormData, name: string): string {
   return String(data.get(name) ?? '').trim();
@@ -100,11 +103,23 @@ export function ProfilesWorkspace({
   const [profileNameDraft, setProfileNameDraft] = useState('');
   const [profileNameUnconfirmed, setProfileNameUnconfirmed] = useState(false);
   const profileNameReadback = useRef<ProfileNameReadback | null>(null);
+  const [showClientAssociation, setShowClientAssociation] = useState(false);
   const [clientIdDraft, setClientIdDraft] = useState('');
   const [relationshipReason, setRelationshipReason] = useState('');
   const [relationshipRefreshUnconfirmed, setRelationshipRefreshUnconfirmed] = useState(false);
   const relationshipReadback = useRef<ProfileClientAssociationReadback | null>(null);
-  const [openError, setOpenError] = useState<Error | null>(null);
+  const [openFeedback, setOpenFeedback] = useState<string | Error | null>(null);
+  const clientRegistry = useQuery({
+    queryKey: ['client-registry', tenantId],
+    queryFn: ({ signal }) => listClients(tenantId, signal),
+    enabled: Boolean(activeTenant && profile?.profileId === profileId
+      && (profile.linkedClientId || (owner && showClientAssociation))),
+  });
+  const visibleClients = clientRegistry.data?.clients ?? [];
+  const activeClients = visibleClients.filter((client) => client.status === 'ACTIVE');
+  const clientName = visibleClients.find((client) => client.clientId === profile?.linkedClientId)?.displayName;
+  const canSelectClient = !clientRegistry.isError && activeClients.some((client) =>
+    client.clientId === clientIdDraft && client.clientId !== profile?.linkedClientId);
   const [localDeleteError, setLocalDeleteError] = useState<Error | null>(null);
   const readyLocalEvictionTicket = useRef<ReadyLocalEvictionTicket | null>(null);
   const readyLocalEvictionArm = useRef(0);
@@ -186,16 +201,16 @@ export function ProfilesWorkspace({
       || profile.canOperate !== true
       || (profile.status !== 'DRAFT' && profile.status !== 'READY')
       || generationRefreshUnconfirmed) {
-      setOpenError(new Error('The selected local profile is not ready to open.'));
+      setOpenFeedback(new Error('The selected profile is not ready to open.'));
       return;
     }
     try {
-      setOpenError(null);
       dispatchBrowserProfileOpen(
         tenantId, activeTenant.actorId, profile.profileId, profile.version, profile.status,
       );
+      setOpenFeedback(PROFILE_OPEN_REQUESTED);
     } catch {
-      setOpenError(new Error('Native Profile Bridge did not accept this profile Open.'));
+      setOpenFeedback(new Error('Could not send the Open request. Check that ProfileBridge is installed and try again.'));
     }
   };
   const lookup = useMutation({
@@ -430,6 +445,8 @@ export function ProfilesWorkspace({
     setProfileNameDraft('');
     setProfileNameUnconfirmed(false);
     profileNameReadback.current = null;
+    setOpenFeedback(null);
+    setShowClientAssociation(false);
     setClientIdDraft('');
     setRelationshipReason('');
     setRelationshipRefreshUnconfirmed(false);
@@ -548,7 +565,7 @@ export function ProfilesWorkspace({
             }}>Refresh status</button>
           </div>
           {openUnavailableReason && <p id="profile-open-status" role="status">{openUnavailableReason}</p>}
-          <StatusMessage state={openError} />
+          <StatusMessage state={openFeedback} />
           <StatusMessage state={deletionStatus} />
           {owner && (
             <details className="danger-zone">
@@ -594,7 +611,10 @@ export function ProfilesWorkspace({
         {profile && <>
           <dl className="projection">
             <div><dt>Status</dt><dd><StatusBadge status={profile.status} /></dd></div>
-            <div><dt>Client</dt><dd>{profile.linkedClientId ?? 'Not assigned'}</dd></div>
+            <div><dt>Client</dt><dd>{clientName ?? (profile.linkedClientId ? 'Assigned' : 'Not assigned')}</dd></div>
+            {profile.status === 'READY' && (
+              <div><dt>Cloud backup</dt><dd>Verified copy recorded</dd></div>
+            )}
           </dl>
           {owner && ['DRAFT', 'READY', 'SUSPENDED', 'QUARANTINED'].includes(profile.status) && (
             <details>
@@ -627,23 +647,35 @@ export function ProfilesWorkspace({
             </details>
           )}
           {owner && ['DRAFT', 'READY', 'SUSPENDED', 'QUARANTINED'].includes(profile.status) && (
-            <details>
+            <details open={showClientAssociation} onToggle={(event) => setShowClientAssociation(event.currentTarget.open)}>
               <summary>Manage client association</summary>
               <p>Client linkage is a business relationship; it does not grant profile access.</p>
               <form className="stack-form" onSubmit={(event: FormEvent<HTMLFormElement>) => {
                 event.preventDefault();
                 if (relationship.isPending || rename.isPending || profileNameUnconfirmed || relationshipRefreshUnconfirmed
-                  || !clientIdDraft.trim() || !relationshipReason.trim()) return;
+                  || !canSelectClient || !relationshipReason.trim()) return;
                 relationship.mutate({
                   kind: 'attach', tenantId, profileId: profile.profileId,
-                  metadataVersion: profile.metadataVersion, clientId: clientIdDraft.trim(), reason: relationshipReason.trim(),
+                  metadataVersion: profile.metadataVersion, clientId: clientIdDraft, reason: relationshipReason.trim(),
                 });
               }}>
-                <label htmlFor="profile-client-association-id">Client ID</label>
-                <input id="profile-client-association-id" value={clientIdDraft} onChange={(event) => setClientIdDraft(event.currentTarget.value)} placeholder="client_..." required />
+                <label htmlFor="profile-client-association-id">Client</label>
+                <select id="profile-client-association-id" value={clientIdDraft}
+                  onChange={(event) => setClientIdDraft(event.currentTarget.value)}
+                  disabled={clientRegistry.isPending || clientRegistry.isError || activeClients.length === 0}
+                  required={!profile.linkedClientId}>
+                  <option value="">Choose a client</option>
+                  {activeClients.map((client) => (
+                    <option key={client.clientId} value={client.clientId} disabled={client.clientId === profile.linkedClientId}>
+                      {client.displayName}
+                    </option>
+                  ))}
+                </select>
+                <StatusMessage state={clientRegistry.error
+                  ?? (clientRegistry.isPending ? 'Loading clients…' : activeClients.length === 0 ? 'No active clients available.' : null)} />
                 <label htmlFor="profile-client-association-reason">Reason</label>
                 <input id="profile-client-association-reason" value={relationshipReason} onChange={(event) => setRelationshipReason(event.currentTarget.value)} maxLength={500} required />
-                <button type="submit" disabled={relationship.isPending || rename.isPending || profileNameUnconfirmed || relationshipRefreshUnconfirmed || !clientIdDraft.trim() || !relationshipReason.trim() || clientIdDraft.trim() === profile.linkedClientId}>
+                <button type="submit" disabled={relationship.isPending || rename.isPending || profileNameUnconfirmed || relationshipRefreshUnconfirmed || !canSelectClient || !relationshipReason.trim()}>
                   {profile.linkedClientId ? 'Change client' : 'Attach client'}
                 </button>
               </form>
@@ -699,6 +731,7 @@ export function ProfilesWorkspace({
       </section>}
 
       <details className="panel full-span"><summary>Administration and diagnostics</summary>
+      <button type="button" onClick={invokeProfileBridgeDiagnostics}>Copy diagnostics</button>
       <section className="panel">
         <span className="eyebrow">Explicit profile ACL</span>
         <h2>Profile grant</h2>

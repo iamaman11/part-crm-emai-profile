@@ -10,12 +10,25 @@ use bridge_domain::BridgePortError;
 use encrypted_generation_domain::{MAX_GENERATION_CONTAINER_BYTES, MAX_STREAM_CONTAINER_BYTES};
 use std::collections::BTreeSet;
 use std::io::Read;
+use std::time::Duration;
 
 const MAX_SIGNED_GENERATION_URL_BYTES: usize = 8_192;
 const MAX_SIGNED_UPLOAD_HEADERS: usize = 16;
 const MAX_SIGNED_UPLOAD_HEADER_NAME_BYTES: usize = 128;
 const MAX_SIGNED_UPLOAD_HEADER_VALUE_BYTES: usize = 1_024;
 const MAX_PUT_RESPONSE_BYTES: usize = 1_024;
+const MAX_PUT_SECONDS: u32 = 240;
+
+fn put_timeout(expires_seconds: u32) -> Result<Duration, BridgePortError> {
+    if expires_seconds == 0 {
+        return Err(BridgePortError::InvalidResponse);
+    }
+    // Large profile uploads can outlast 120 seconds. Respect shorter capabilities and
+    // keep a local upper bound below the server's five-minute signing window.
+    Ok(Duration::from_secs(u64::from(
+        expires_seconds.min(MAX_PUT_SECONDS),
+    )))
+}
 
 /// Effect-only Windows adapter for one server-issued immutable generation PUT capability.
 ///
@@ -57,7 +70,7 @@ impl WindowsSignedGenerationObjectPut {
         let mut request = crate::native_transport::shared()?
             .client
             .put(url)
-            .timeout(std::time::Duration::from_secs(120))
+            .timeout(put_timeout(capability.expires_seconds())?)
             .body(body);
         for (name, value) in headers {
             if !valid_header_name(name) || !valid_header_value(value) || !names.insert(name) {
@@ -292,7 +305,20 @@ fn valid_header_value(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{valid_header_name, valid_header_value, valid_signed_r2_url};
+    use super::{put_timeout, valid_header_name, valid_header_value, valid_signed_r2_url};
+
+    #[test]
+    fn put_budget_allows_large_uploads_without_outliving_short_capabilities() {
+        assert_eq!(
+            put_timeout(300).map(|duration| duration.as_secs()).ok(),
+            Some(240)
+        );
+        assert_eq!(
+            put_timeout(45).map(|duration| duration.as_secs()).ok(),
+            Some(45)
+        );
+        assert!(put_timeout(0).is_err());
+    }
 
     #[test]
     fn signed_put_url_requires_direct_canonical_r2_authority() {

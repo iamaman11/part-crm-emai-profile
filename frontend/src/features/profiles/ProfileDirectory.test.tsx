@@ -234,7 +234,7 @@ describe('ProfileDirectory tenant bootstrap boundary', () => {
     expect(mockedOpen).toHaveBeenNthCalledWith(1, 'tenant_01JAUTH', 'actor_01JAUTH', 'profile_draft_click', 4, 'DRAFT');
     fireEvent.click(screen.getByRole('button', { name: 'Open browser for Ready browser' }));
     expect(mockedOpen).toHaveBeenNthCalledWith(2, 'tenant_01JAUTH', 'actor_01JAUTH', 'profile_ready_click', 7, 'READY');
-    expect(screen.getAllByText(/This page cannot confirm BrowserReady or cloud Saved/)).toHaveLength(2);
+    expect(screen.getAllByText(/Open requested. The first launch can take more than a minute/)).toHaveLength(2);
     fireEvent.click(screen.getByLabelText('More actions for Draft browser'));
     fireEvent.click(screen.getAllByRole('button', { name: 'Copy diagnostics' })[0]!);
     expect(invokeProfileBridgeDiagnostics).toHaveBeenCalledTimes(1);
@@ -314,7 +314,7 @@ describe('ProfileDirectory tenant bootstrap boundary', () => {
 
     fireEvent.click(await screen.findByRole('button', { name: 'Open browser for Failed handoff' }));
     expect(mockedOpen).toHaveBeenCalledTimes(1);
-    expect(screen.queryByText(/This page cannot confirm BrowserReady or cloud Saved/)).toBeNull();
+    expect(screen.queryByText(/Open requested. The first launch can take more than a minute/)).toBeNull();
     expect((await screen.findByRole('alert')).textContent).toContain('Could not hand off Failed handoff');
     expect(screen.queryByText(/sensitive native details/)).toBeNull();
   });

@@ -248,7 +248,7 @@ describe('ClientProfilesPanel relationship and native Open navigation', () => {
     );
     fireEvent.click(screen.getByRole('button', { name: `Open browser for ${profileId}` }));
     expect(mockedOpen).toHaveBeenCalledExactlyOnceWith(tenantId, actorId, profileId, 4, 'READY');
-    expect(screen.getByText(/This page cannot confirm BrowserReady or cloud Saved/)).toBeTruthy();
+    expect(screen.getByText(/Open requested. The first launch can take more than a minute/)).toBeTruthy();
     fireEvent.click(screen.getByLabelText(`More actions for ${profileId}`));
     fireEvent.click(screen.getByRole('button', { name: 'Copy diagnostics' }));
     expect(invokeProfileBridgeDiagnostics).toHaveBeenCalledTimes(1);
