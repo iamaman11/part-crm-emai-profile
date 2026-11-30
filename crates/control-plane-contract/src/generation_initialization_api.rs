@@ -16,7 +16,7 @@ pub enum InitialGenerationRequest {
         generation_id: String,
         expected_profile_version: u64,
     },
-    SealingMaterial {
+    WriteAdmission {
         generation_id: String,
         expected_profile_version: u64,
         plaintext_digest: String,
@@ -42,7 +42,7 @@ impl InitialGenerationRequest {
     pub fn generation_id(&self) -> &str {
         match self {
             Self::Prepare { generation_id, .. }
-            | Self::SealingMaterial { generation_id, .. }
+            | Self::WriteAdmission { generation_id, .. }
             | Self::UploadCapability { generation_id, .. }
             | Self::Commit { generation_id, .. } => generation_id,
         }
@@ -54,7 +54,7 @@ impl InitialGenerationRequest {
                 expected_profile_version,
                 ..
             }
-            | Self::SealingMaterial {
+            | Self::WriteAdmission {
                 expected_profile_version,
                 ..
             }

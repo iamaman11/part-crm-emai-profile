@@ -74,32 +74,13 @@ pub(super) async fn dispatch(
                 expected_profile_version: expected.value(),
             })
         }
-        InitialGenerationRequest::SealingMaterial {
+        InitialGenerationRequest::WriteAdmission {
             plaintext_digest, ..
         } => {
-            let Some(plaintext) = decode_lower_sha256(plaintext_digest) else {
+            if decode_lower_sha256(plaintext_digest).is_none() {
                 return invalid_request(actor.correlation_id().as_str());
-            };
-            let keyring = match generation_root_keyring(env) {
-                Ok(value) => value,
-                Err(_) => return integrity_failure(actor.correlation_id().as_str()),
-            };
-            let material = match keyring.derive_active(
-                actor.tenant_scope().tenant_id(),
-                profile_id,
-                &generation_id,
-                plaintext,
-            ) {
-                Ok(value) => value,
-                Err(_) => return integrity_failure(actor.correlation_id().as_str()),
-            };
-            let secret = material.copy_dek_secret();
-            machine_json(&BridgeGenerationSealingMaterialResponse::new(
-                material.key_id().as_str(),
-                lower_hex(&secret[..]),
-                lower_hex(&material.nonce_prefix().bytes()),
-                GENERATION_SEALING_CHUNK_BYTES,
-            ))
+            }
+            machine_json(&BridgeGenerationWriteAdmissionResponse::new())
         }
         InitialGenerationRequest::UploadCapability {
             metadata_digest,

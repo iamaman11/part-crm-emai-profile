@@ -168,7 +168,7 @@ mod windows {
         reconcile_closed_draft_with_confirmed_current,
         reconcile_closed_ready_with_confirmed_current,
     };
-    use crate::dirty_generation::{GenerationSealingMaterialPort, closed_current_candidate_id};
+    use crate::dirty_generation::{GenerationWriteAdmissionPort, closed_current_candidate_id};
     use crate::generation_initialization::{
         InitialProfileStatus, finish_pending_sync_under_writer,
         reauthorize_current_ready_generation, sync_closed_local_draft,
@@ -1531,7 +1531,7 @@ mod windows {
             let material_started = Instant::now();
             let mut sealer = coordinator.clone();
             let material = sealer
-                .material_for(
+                .admit_write(
                     &intent.tenant_id,
                     &intent.profile_id,
                     &base,
@@ -1539,7 +1539,7 @@ mod windows {
                     digest,
                 )
                 .map_err(|_| ())?;
-            report::record_generation_phase(Stage::SyncSealMaterial, material_started);
+            report::record_generation_phase(Stage::SyncWriteAdmission, material_started);
             // Network/key service does not hold the local admission. Only the
             // ORIGINAL closed folder is read for the streaming BPGC seal.
             let seal_started = Instant::now();
@@ -1581,7 +1581,7 @@ mod windows {
             let unlock = lock.release().map_err(|_| ());
             let (encrypted, pending) = encrypted?;
             unlock?;
-            report::record_generation_phase(Stage::SyncSeal, seal_started);
+            report::record_generation_phase(Stage::SyncContainerWrite, seal_started);
             if !heartbeat.is_healthy() {
                 return Err(());
             }
@@ -1820,9 +1820,6 @@ mod windows {
             Error::ControlPlane(_) | Error::ControlPlaneBeforeLocalUse(_) => {
                 Cause::CloudRestoreUnavailable
             }
-            Error::ReadBeforeLocalUse(PreWrite::OpeningControl(_)) => {
-                Cause::CloudRestoreUnavailable
-            }
             Error::Download(error) | Error::ReadBeforeLocalUse(PreWrite::Download(error)) => {
                 match error {
                     GenerationObjectDownloadError::DigestMismatch
@@ -1833,8 +1830,7 @@ mod windows {
             Error::InvalidLocalEvidence
             | Error::DescriptorMismatch
             | Error::MetadataMismatch
-            | Error::OpeningMaterialMismatch
-            | Error::Decryption
+            | Error::ObjectIntegrity
             | Error::BrowserIdentity
             | Error::Snapshot
             | Error::ReadBeforeLocalUse(_) => Cause::IntegrityFailed,
@@ -1870,7 +1866,7 @@ mod windows {
             Cause::IntegrityFailed
         );
         assert_eq!(
-            cold_current_proof_failure_cause(Error::Decryption),
+            cold_current_proof_failure_cause(Error::ObjectIntegrity),
             Cause::IntegrityFailed
         );
     }

@@ -9,7 +9,7 @@
 - browser Profile generations: cookies, login databases, localStorage, IndexedDB and materialized state;
 - Profile entropy/fingerprint/network identity policy and observations;
 - mailbox, proxy and OAuth secret handles;
-- root wrapping keys, tenant KEK, generation DEK and device private keys;
+- device private keys, launch claim signing keys and R2 access credentials;
 - memberships, grants, Client/contact records and historical Profile assignments;
 - bounded one-time Profile launch authorities and their digest-bound metadata;
 - launch intents, durable jobs, leases, fencing tokens, sessions and realtime cursors;
@@ -32,7 +32,7 @@
    Camouhost/Camoufox process.
 9. Worker application orchestration -> D1/R2/Queue/Durable Objects through outer adapters.
 10. Mailbox application ports -> cloud provider adapters or browser/device execution lane.
-11. Immutable encrypted generation -> exact verification -> authoritative catalog activation.
+11. Immutable R2 generation -> exact SHA-256 verification -> authoritative catalog activation.
 12. Durable notification/realtime event -> current authorization -> metadata-only invalidation -> refetch.
 13. Operators -> Cloudflare account, signing material, recovery escrow and production rollout controls.
 14. Future CRM -> versioned contracts only; never direct Profile/mailbox authority.
@@ -116,7 +116,8 @@ Non-negotiable invariants:
 - Unverified/corrupt/quarantined generation cannot become authoritative.
 - Dirty or recovery-required local state is not silently evicted or overwritten.
 - Expired/stale fencing, claim, generation or session state cannot write newer authority.
-- Missing key/recovery evidence quarantines data rather than guessing.
+- Missing launch/R2 access credentials or profile-integrity evidence blocks
+  opening rather than guessing; BPGC0001 cannot be silently interpreted as BPGC0002.
 - Signature/update verification failure preserves the previous accepted runtime.
 - Confidential mail input stays in request bodies; sanitized mail HTML remains sandboxed and non-networked.
 - Technical telemetry/support/evidence never carries raw PII, secrets, mailbox content or unbounded IDs.

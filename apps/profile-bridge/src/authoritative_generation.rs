@@ -34,9 +34,7 @@ pub enum AuthoritativeGenerationPreWriteError {
     DescriptorMismatch,
     Download(GenerationObjectDownloadError),
     MetadataMismatch,
-    OpeningControl(GenerationReopenControlError),
-    OpeningMaterialMismatch,
-    Decryption,
+    ObjectIntegrity,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -55,8 +53,7 @@ pub enum AuthoritativeGenerationMaterializationError {
     Download(GenerationObjectDownloadError),
     DescriptorMismatch,
     MetadataMismatch,
-    OpeningMaterialMismatch,
-    Decryption,
+    ObjectIntegrity,
     BrowserIdentity,
     Snapshot,
 }
@@ -84,24 +81,15 @@ impl core::fmt::Display for AuthoritativeGenerationMaterializationError {
                 AuthoritativeGenerationPreWriteError::MetadataMismatch => {
                     "encrypted generation metadata does not match server authority"
                 }
-                AuthoritativeGenerationPreWriteError::OpeningControl(_) => {
-                    "authoritative generation opening request failed"
-                }
-                AuthoritativeGenerationPreWriteError::OpeningMaterialMismatch => {
-                    "opening material does not match the authenticated encrypted metadata"
-                }
-                AuthoritativeGenerationPreWriteError::Decryption => {
-                    "authoritative generation decryption failed"
+                AuthoritativeGenerationPreWriteError::ObjectIntegrity => {
+                    "authoritative generation content or digest validation failed"
                 }
             },
             Self::DescriptorMismatch => "download capability does not name the requested authority",
             Self::MetadataMismatch => {
                 "encrypted generation metadata does not match server authority"
             }
-            Self::OpeningMaterialMismatch => {
-                "opening material does not match the authenticated encrypted metadata"
-            }
-            Self::Decryption => "authoritative generation decryption failed",
+            Self::ObjectIntegrity => "authoritative generation content integrity failed",
             Self::BrowserIdentity => {
                 "authoritative generation browser identity materialization failed"
             }
@@ -127,9 +115,9 @@ impl AuthoritativeGenerationMaterializationError {
 /// Ensures that the exact generation already selected by the P2 server-side launch authority is
 /// locally materialized. Local absence is never authority to choose another generation: the only
 /// recovery path asks the live coordinator for the server-selected active VERIFIED descriptor,
-/// downloads that exact immutable object, proves its metadata before requesting the historical
-/// DEK, decrypts it with exact identity checks, and delegates BPGW materialization to the one local
-/// snapshot/filesystem owner. Generation-owned browser identity is parsed from the authenticated
+/// downloads that exact immutable object, proves its metadata and complete SHA-256 digest,
+/// and delegates BPGW materialization to the one local snapshot/filesystem owner.
+/// Generation-owned browser identity is parsed from the integrity-checked
 /// snapshot and its host-local materialization evidence is prepared before the canonical generation
 /// path is published, so a successful authoritative reopen never exposes a generation without the
 /// identity evidence required by shipping preflight.
@@ -168,7 +156,7 @@ where
 }
 
 /// Restore only a Worker-selected, exactly verified CURRENT into the existing
-/// stable local destination. This is the same decrypt/AEAD/BPGW/binding owner
+/// stable local destination. This is the same SHA-256/BPGW/binding owner
 /// as historical materialization; no alternate snapshot format or engine.
 #[allow(clippy::too_many_arguments)]
 pub fn ensure_authoritative_current<C, D>(
@@ -208,7 +196,7 @@ where
 
 /// Reconcile a lost first-DRAFT Commit reply without an extra cloud state
 /// or a second snapshot owner. The Worker still selects ONLY VERIFIED CURRENT,
-/// the existing R2/AEAD/BPGW reader proves full byte equality under the local
+/// the existing R2/SHA-256/BPGW reader proves full byte equality under the local
 /// OS writer lock, and the original working files are never replaced.
 #[allow(clippy::too_many_arguments)]
 pub fn reconcile_closed_draft_with_confirmed_current<C, D>(
@@ -269,21 +257,12 @@ impl<C: GenerationReopenControlPort> GenerationReopenControlPort
         self.delegate.download_capability(tenant_id, profile_id)
     }
 
-    fn opening_material(
-        &mut self,
-        tenant_id: &TenantId,
-        profile_id: &ProfileId,
-        metadata_prelude: &[u8],
-    ) -> Result<encrypted_generation_domain::GenerationDek, Self::Error> {
-        let key = self
-            .delegate
-            .opening_material(tenant_id, profile_id, metadata_prelude)?;
+    fn record_verified_prelude(&mut self, metadata_prelude: &[u8]) {
         self.authenticated_prelude = Some(metadata_prelude.to_vec());
-        Ok(key)
     }
 }
 
-/// Restore already performs the exact signed R2 GET, AEAD opening and BPGW
+/// Restore already performs the exact signed R2 GET, SHA-256 verification and BPGW
 /// materialization. Reuse THAT cold read to provide optional retention proof,
 /// rather than downloading the same large CURRENT again after every Save.
 /// Any missing/mismatched proof is a retention miss, not a failed Restore.
@@ -382,7 +361,7 @@ where
     use crate::generation_snapshot::digest_closed_workspace_streaming;
     use AuthoritativeGenerationMaterializationError as Error;
 
-    // Force a genuine GET, AEAD open and BPGW materialization into a missing
+    // Force a genuine GET, complete digest check and BPGW materialization into a missing
     // destination. Reusing the installed folder would silently skip the
     // cloud read and would not prove independent recoverability.
     let scratch = tempfile::Builder::new()
@@ -625,14 +604,8 @@ where
                 AuthoritativeGenerationPreWriteError::MetadataMismatch => {
                     AuthoritativeGenerationMaterializationError::MetadataMismatch
                 }
-                AuthoritativeGenerationPreWriteError::OpeningControl(reason) => {
-                    AuthoritativeGenerationMaterializationError::ControlPlane(reason)
-                }
-                AuthoritativeGenerationPreWriteError::OpeningMaterialMismatch => {
-                    AuthoritativeGenerationMaterializationError::OpeningMaterialMismatch
-                }
-                AuthoritativeGenerationPreWriteError::Decryption => {
-                    AuthoritativeGenerationMaterializationError::Decryption
+                AuthoritativeGenerationPreWriteError::ObjectIntegrity => {
+                    AuthoritativeGenerationMaterializationError::ObjectIntegrity
                 }
             }
         }
@@ -705,9 +678,7 @@ where
                 PreWrite::DescriptorMismatch => Error::DescriptorMismatch,
                 PreWrite::Download(error) => Error::Download(error),
                 PreWrite::MetadataMismatch => Error::MetadataMismatch,
-                PreWrite::OpeningControl(error) => Error::ControlPlane(error),
-                PreWrite::OpeningMaterialMismatch => Error::OpeningMaterialMismatch,
-                PreWrite::Decryption => Error::Decryption,
+                PreWrite::ObjectIntegrity => Error::ObjectIntegrity,
             }
         }
     };
@@ -732,33 +703,26 @@ where
         return Err(prewrite(PreWrite::MetadataMismatch));
     }
     report::record_generation_phase(Stage::GenerationMetadataVerify, metadata_started);
-    let material_started = Instant::now();
-    let key = control
-        .opening_material(tenant_id, profile_id, &prelude)
-        .map_err(|reason| prewrite(PreWrite::OpeningControl(reason.into())))?;
-    if key.key_id() != metadata.key_id() {
-        return Err(prewrite(PreWrite::OpeningMaterialMismatch));
-    }
-    report::record_generation_phase(Stage::GenerationOpeningMaterial, material_started);
     // Never give disposable plaintext a durable pathname. The OS retires the
     // underlying bytes on close/process death, independent of Rust Drop.
     let decrypt_started = Instant::now();
     let mut plaintext = tempfile::tempfile_in(root.path()).map_err(|_| Error::Local)?;
-    let report = open_generation_streaming(ciphertext.reader(), &key, &mut plaintext)
-        .map_err(|_| prewrite(PreWrite::Decryption))?;
+    let report = open_generation_streaming(ciphertext.reader(), &mut plaintext)
+        .map_err(|_| prewrite(PreWrite::ObjectIntegrity))?;
     if report.metadata() != metadata
         || report.metadata_digest().bytes() != capability.metadata_digest()
         || report.container_digest().bytes() != capability.container_digest()
         || report.container_bytes() != capability.container_bytes()
     {
-        return Err(prewrite(PreWrite::Decryption));
+        return Err(prewrite(PreWrite::ObjectIntegrity));
     }
-    report::record_generation_phase(Stage::GenerationAeadDecrypt, decrypt_started);
+    control.record_verified_prelude(&prelude);
+    report::record_generation_phase(Stage::GenerationSha256StreamCopy, decrypt_started);
     let recheck_started = Instant::now();
     ciphertext
         .recheck_and_rewind()
-        .map_err(|_| prewrite(PreWrite::Decryption))?;
-    report::record_generation_phase(Stage::GenerationCiphertextRecheck, recheck_started);
+        .map_err(|_| prewrite(PreWrite::ObjectIntegrity))?;
+    report::record_generation_phase(Stage::GenerationObjectRecheck, recheck_started);
     // The decrypted spool is an unnamed, process-owned scratch file. Making
     // its bytes durable cannot protect a recovery path: it has no pathname
     // and is discarded whether this operation succeeds or fails. Reading it
@@ -767,12 +731,12 @@ where
     // destination file before publishing a persistent CURRENT. Avoid an
     // otherwise redundant full plaintext disk flush on every cold Restore.
     if plaintext.metadata().map_err(|_| Error::Local)?.len() != metadata.plaintext_bytes() {
-        return Err(prewrite(PreWrite::Decryption));
+        return Err(prewrite(PreWrite::ObjectIntegrity));
     }
     plaintext
         .seek(SeekFrom::Start(0))
         .map_err(|_| Error::Local)?;
-    report::record_generation_phase(Stage::GenerationAeadOpen, opening_started);
+    report::record_generation_phase(Stage::GenerationSha256Open, opening_started);
     let materialization_started = Instant::now();
     let digest = encode_sha256(capability.container_digest());
     if let Some(workspace) = incomplete_local {
@@ -946,7 +910,7 @@ mod tests {
     use crate::test_support::browser_identity_fixture;
     use browser_execution_domain::MaterializationBinding;
     use encrypted_generation_domain::{
-        GenerationDek, GenerationIdentity, GenerationMetadata, KeyId, NoncePrefix,
+        GenerationIdentity, GenerationMetadata,
         canonical_generation_object_key, seal_generation,
     };
     use profile_platform_primitives::{DeviceId, GenerationId, ProfileId, TenantId};
@@ -966,8 +930,6 @@ mod tests {
         generation_id: GenerationId,
         #[cfg(windows)]
         source_id: GenerationId,
-        key_id: KeyId,
-        key_bytes: [u8; 32],
         container: Vec<u8>,
         metadata_digest: [u8; 32],
         container_digest: [u8; 32],
@@ -1029,9 +991,6 @@ mod tests {
 
             let inventory = source.inventory()?;
             let snapshot = encode_workspace_snapshot(&source, &inventory)?;
-            let key_id = KeyId::parse("profile-generation-root-v1-7")?;
-            let key_bytes = [0x37; 32];
-            let key = GenerationDek::new(key_id.clone(), key_bytes);
             let metadata = GenerationMetadata::for_plaintext(
                 GenerationIdentity::new(
                     tenant_id.clone(),
@@ -1039,12 +998,9 @@ mod tests {
                     generation_id.clone(),
                     Some(source_id.clone()),
                 ),
-                key_id.clone(),
-                NoncePrefix::new([0x71; 16]),
-                4096,
                 &snapshot,
             )?;
-            let sealed = seal_generation(&metadata, &key, &snapshot)?;
+            let sealed = seal_generation(&metadata, &snapshot)?;
             let metadata_digest = sealed.metadata_digest().bytes();
             let container_digest = sealed.container_digest().bytes();
             let container = sealed.into_container();
@@ -1056,8 +1012,6 @@ mod tests {
                 generation_id,
                 #[cfg(windows)]
                 source_id,
-                key_id,
-                key_bytes,
                 container,
                 metadata_digest,
                 container_digest,
@@ -1079,11 +1033,8 @@ mod tests {
                 metadata_digest: self.metadata_digest,
                 container_digest: self.container_digest,
                 container_bytes: u64::try_from(self.container.len()).unwrap_or(0),
-                key_id: self.key_id.clone(),
-                key_bytes: self.key_bytes,
                 opening_calls: 0,
                 capability_error: None,
-                opening_error: None,
             }
         }
 
@@ -1100,11 +1051,8 @@ mod tests {
         metadata_digest: [u8; 32],
         container_digest: [u8; 32],
         container_bytes: u64,
-        key_id: KeyId,
-        key_bytes: [u8; 32],
         opening_calls: u64,
         capability_error: Option<GenerationReopenControlError>,
-        opening_error: Option<GenerationReopenControlError>,
     }
 
     impl GenerationReopenControlPort for FakeControl {
@@ -1132,20 +1080,8 @@ mod tests {
             ))
         }
 
-        fn opening_material(
-            &mut self,
-            tenant_id: &TenantId,
-            profile_id: &ProfileId,
-            _metadata_prelude: &[u8],
-        ) -> Result<GenerationDek, Self::Error> {
-            if let Some(reason) = self.opening_error {
-                return Err(reason);
-            }
-            if tenant_id != &self.tenant_id || profile_id != &self.profile_id {
-                return Err(GenerationReopenControlError::InvalidResponse);
-            }
+        fn record_verified_prelude(&mut self, _metadata_prelude: &[u8]) {
             self.opening_calls += 1;
-            Ok(GenerationDek::new(self.key_id.clone(), self.key_bytes))
         }
     }
 
@@ -1377,7 +1313,7 @@ mod tests {
                 fixture.generation_id.as_str()
             ));
         fs::remove_file(&sidecar)?;
-        control.opening_error = Some(GenerationReopenControlError::Transport);
+        control.capability_error = Some(GenerationReopenControlError::Transport);
         let outcome = ensure_authoritative_generation(
             &fixture.root,
             &fixture.tenant_id,
@@ -2019,7 +1955,7 @@ mod tests {
     }
 
     #[test]
-    fn cold_streamed_reopen_rejects_tampered_aead_without_publishing_browser_files()
+    fn cold_streamed_reopen_rejects_tampered_payload_without_publishing_browser_files()
     -> Result<(), Box<dyn std::error::Error>> {
         let fixture = Fixture::new()?;
         let mut body = fixture.container.clone();
@@ -2045,11 +1981,11 @@ mod tests {
             outcome,
             Err(
                 AuthoritativeGenerationMaterializationError::ReadBeforeLocalUse(
-                    AuthoritativeGenerationPreWriteError::Decryption
+                    AuthoritativeGenerationPreWriteError::ObjectIntegrity
                 )
             )
         );
-        assert_eq!(control.opening_calls, 1);
+        assert_eq!(control.opening_calls, 0);
         assert_eq!(downloader.calls, 1);
         assert!(matches!(
             fixture.root.open_generation(
@@ -2076,7 +2012,7 @@ mod tests {
                 .join(format!(".pending-bpgw-{digest}"))
                 .exists()
         );
-        // Same immutable descriptor, same typed AEAD failure, no stale spool
+        // Same immutable descriptor, same typed digest failure, no stale spool
         // conflict or early local publication on an authorized repeat.
         let retry = ensure_authoritative_generation(
             &fixture.root,
@@ -2089,7 +2025,7 @@ mod tests {
             &mut downloader,
         );
         assert_eq!(retry, outcome);
-        assert_eq!(control.opening_calls, 2);
+        assert_eq!(control.opening_calls, 0);
         assert_eq!(downloader.calls, 2);
         assert!(
             !fixture
@@ -2261,76 +2197,6 @@ mod tests {
     }
 
     #[test]
-    fn all_read_only_verification_failures_keep_exact_no_use_evidence()
-    -> Result<(), Box<dyn std::error::Error>> {
-        // These are distinct failure paths before the first workspace or writer exists.
-        // A clean coordinator cancellation must never admit any of the invalid objects.
-        for (name, expected) in [
-            (
-                "wrong_key_id",
-                AuthoritativeGenerationPreWriteError::OpeningMaterialMismatch,
-            ),
-            (
-                "bad_decryption_key",
-                AuthoritativeGenerationPreWriteError::Decryption,
-            ),
-            (
-                "opening_http_refusal",
-                AuthoritativeGenerationPreWriteError::OpeningControl(
-                    GenerationReopenControlError::HttpStatus,
-                ),
-            ),
-        ] {
-            let fixture = Fixture::new()?;
-            let mut control = fixture.control();
-            match name {
-                "wrong_key_id" => {
-                    control.key_id = KeyId::parse("profile-generation-root-v1-8")?;
-                }
-                "bad_decryption_key" => control.key_bytes[0] ^= 0x01,
-                "opening_http_refusal" => {
-                    control.opening_error = Some(GenerationReopenControlError::HttpStatus);
-                }
-                _ => unreachable!("closed test fixture name"),
-            }
-            let mut downloader = FakeStreamDownloader {
-                container: fixture.container.clone(),
-                calls: 0,
-            };
-            let refusal = ensure_authoritative_generation(
-                &fixture.root,
-                &fixture.tenant_id,
-                &fixture.profile_id,
-                &fixture.generation_id,
-                &DeviceId::parse("device_prewrite_verify_failure")?,
-                1,
-                &mut control,
-                &mut downloader,
-            )
-            .err()
-            .ok_or_else(|| std::io::Error::other("invalid generation cannot publish"))?;
-            assert_eq!(
-                refusal,
-                AuthoritativeGenerationMaterializationError::ReadBeforeLocalUse(expected),
-            );
-            assert!(refusal.proves_no_local_write_and_absent_workspace());
-            assert!(matches!(
-                fixture.root.open_generation(
-                    &fixture.tenant_id,
-                    &fixture.profile_id,
-                    &fixture.generation_id,
-                ),
-                Err(crate::local_profile::LocalProfileError::Io(
-                    std::io::ErrorKind::NotFound
-                ))
-            ));
-            assert_eq!(downloader.calls, 1);
-            fixture.cleanup();
-        }
-        Ok(())
-    }
-
-    #[test]
     fn malformed_object_bytes_before_workspace_do_not_publish_or_request_key()
     -> Result<(), Box<dyn std::error::Error>> {
         // The bytes match the signed descriptor's size and digest, but are not
@@ -2473,41 +2339,6 @@ mod tests {
             ))
         );
         assert!(workspace.path().exists());
-        fixture.cleanup();
-        Ok(())
-    }
-
-    #[test]
-    fn opening_material_invalid_response_is_typed_and_preserves_no_use_without_workspace()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let fixture = Fixture::new()?;
-        let mut control = fixture.control();
-        control.opening_error = Some(GenerationReopenControlError::InvalidResponse);
-        let mut downloader = FakeStreamDownloader {
-            container: fixture.container.clone(),
-            calls: 0,
-        };
-        assert_eq!(
-            ensure_authoritative_generation(
-                &fixture.root,
-                &fixture.tenant_id,
-                &fixture.profile_id,
-                &fixture.generation_id,
-                &DeviceId::parse("device_opening_reject")?,
-                1,
-                &mut control,
-                &mut downloader,
-            ),
-            Err(
-                AuthoritativeGenerationMaterializationError::ReadBeforeLocalUse(
-                    AuthoritativeGenerationPreWriteError::OpeningControl(
-                        GenerationReopenControlError::InvalidResponse
-                    )
-                )
-            )
-        );
-        assert_eq!(downloader.calls, 1);
-        assert_eq!(control.opening_calls, 0);
         fixture.cleanup();
         Ok(())
     }
@@ -2776,7 +2607,7 @@ mod tests {
     }
 
     #[test]
-    fn metadata_mismatch_fails_before_opening_material_is_issued()
+    fn metadata_mismatch_fails_before_verified_prelude_is_recorded()
     -> Result<(), Box<dyn std::error::Error>> {
         let fixture = Fixture::new()?;
         let mut control = fixture.control();

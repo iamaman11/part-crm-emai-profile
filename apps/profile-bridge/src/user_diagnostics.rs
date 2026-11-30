@@ -353,8 +353,8 @@ impl UserDiagnostic {
                     crate::generation_initialization::InitialProfileError::Snapshot => {
                         "BRIDGE_FIRST_OPEN_SNAPSHOT_FAILED"
                     }
-                    crate::generation_initialization::InitialProfileError::Encryption => {
-                        "BRIDGE_FIRST_OPEN_ENCRYPTION_FAILED"
+                    crate::generation_initialization::InitialProfileError::ContainerWrite => {
+                        "BRIDGE_FIRST_OPEN_CONTAINER_WRITE_FAILED"
                     }
                     crate::generation_initialization::InitialProfileError::Upload => {
                         "BRIDGE_FIRST_SAVE_UPLOAD_FAILED"
@@ -584,7 +584,7 @@ impl UserDiagnostic {
                 "The native browser profile could not be read safely for its first Save. Keep the original Firefox files, close any remaining browser writer and review recovery in Profile Operations. No cloud Save is confirmed."
             }
             Self::Launch(Launch::Initialization(
-                crate::generation_initialization::InitialProfileError::Encryption,
+                crate::generation_initialization::InitialProfileError::ContainerWrite,
             )) => {
                 "The first browser generation could not be encrypted safely. Keep the original local profile and device keys; no cloud Save is confirmed. Review the connected computer and recovery status."
             }
@@ -668,11 +668,6 @@ impl UserDiagnostic {
                         | crate::authoritative_generation::AuthoritativeGenerationMaterializationError::ControlPlaneBeforeLocalUse(
                             crate::generation_reopen::GenerationReopenControlError::Transport,
                         )
-                        | crate::authoritative_generation::AuthoritativeGenerationMaterializationError::ReadBeforeLocalUse(
-                            crate::authoritative_generation::AuthoritativeGenerationPreWriteError::OpeningControl(
-                                crate::generation_reopen::GenerationReopenControlError::Transport,
-                            ),
-                        ),
                     ..
                 },
             )) => {
@@ -687,11 +682,6 @@ impl UserDiagnostic {
                         | crate::authoritative_generation::AuthoritativeGenerationMaterializationError::ControlPlaneBeforeLocalUse(
                             crate::generation_reopen::GenerationReopenControlError::ServiceTemporarilyUnavailable,
                         )
-                        | crate::authoritative_generation::AuthoritativeGenerationMaterializationError::ReadBeforeLocalUse(
-                            crate::authoritative_generation::AuthoritativeGenerationPreWriteError::OpeningControl(
-                                crate::generation_reopen::GenerationReopenControlError::ServiceTemporarilyUnavailable,
-                            ),
-                        ),
                     ..
                 },
             )) => {
@@ -706,11 +696,6 @@ impl UserDiagnostic {
                         | crate::authoritative_generation::AuthoritativeGenerationMaterializationError::ControlPlaneBeforeLocalUse(
                             crate::generation_reopen::GenerationReopenControlError::HttpStatus,
                         )
-                        | crate::authoritative_generation::AuthoritativeGenerationMaterializationError::ReadBeforeLocalUse(
-                            crate::authoritative_generation::AuthoritativeGenerationPreWriteError::OpeningControl(
-                                crate::generation_reopen::GenerationReopenControlError::HttpStatus,
-                            ),
-                        ),
                     ..
                 },
             )) => {
@@ -725,11 +710,6 @@ impl UserDiagnostic {
                         | crate::authoritative_generation::AuthoritativeGenerationMaterializationError::ControlPlaneBeforeLocalUse(
                             crate::generation_reopen::GenerationReopenControlError::InvalidResponse,
                         )
-                        | crate::authoritative_generation::AuthoritativeGenerationMaterializationError::ReadBeforeLocalUse(
-                            crate::authoritative_generation::AuthoritativeGenerationPreWriteError::OpeningControl(
-                                crate::generation_reopen::GenerationReopenControlError::InvalidResponse,
-                            ),
-                        ),
                     ..
                 },
             )) => {
@@ -744,11 +724,11 @@ impl UserDiagnostic {
                 | crate::operator_flow::GenerationSaveFailureReason::VerificationUnproven => {
                     "The cloud save outcome is not confirmed. Original local profile bytes and the exact save attempt must be retained. Restore connectivity and use the authorized recovery path; never start a new save or delete files to resolve an uncertain reply."
                 }
-                crate::operator_flow::GenerationSaveFailureReason::SealingTransport
-                | crate::operator_flow::GenerationSaveFailureReason::SealingResponseUncertain => {
+                crate::operator_flow::GenerationSaveFailureReason::WriteAdmissionTransport
+                | crate::operator_flow::GenerationSaveFailureReason::WriteAdmissionResponseUncertain => {
                     "The cloud sealing result is uncertain before a checkpoint could be created. The original LOCAL_UNSYNCED Firefox data must be preserved. Obtain fresh server authority before recovery; do not automatically repeat the sealing request or claim Saved."
                 }
-                crate::operator_flow::GenerationSaveFailureReason::SealingRejected => {
+                crate::operator_flow::GenerationSaveFailureReason::WriteAdmissionRejected => {
                     "The server rejected this profile sealing request. This is not a network outage or successful save. Preserve LOCAL_UNSYNCED browser bytes and check current Profile Operations authority."
                 }
                 crate::operator_flow::GenerationSaveFailureReason::ControlRejected => {
@@ -771,8 +751,8 @@ impl UserDiagnostic {
                 | crate::operator_flow::GenerationSaveFailureReason::DescriptorMismatch => {
                     "The save identity, original browser bytes or encrypted checkpoint did not match expected evidence. Save was blocked to avoid overwriting user data. Use the supported recovery path; do not delete, rename or repair profile files manually."
                 }
-                crate::operator_flow::GenerationSaveFailureReason::SealingMaterial
-                | crate::operator_flow::GenerationSaveFailureReason::Encryption => {
+                crate::operator_flow::GenerationSaveFailureReason::WriteAdmission
+                | crate::operator_flow::GenerationSaveFailureReason::ContainerWrite => {
                     "The profile could not be safely encrypted for cloud save. Original browser data is retained; the cloud save is not confirmed. Check the connected computer and recovery status without resetting device keys."
                 }
                 crate::operator_flow::GenerationSaveFailureReason::ControlInvalidResponse
@@ -1016,11 +996,6 @@ const fn operator_code(error: crate::operator_flow::OperatorFlowError) -> &'stat
                 | crate::authoritative_generation::AuthoritativeGenerationMaterializationError::ControlPlaneBeforeLocalUse(
                     crate::generation_reopen::GenerationReopenControlError::Transport,
                 )
-                | crate::authoritative_generation::AuthoritativeGenerationMaterializationError::ReadBeforeLocalUse(
-                    crate::authoritative_generation::AuthoritativeGenerationPreWriteError::OpeningControl(
-                        crate::generation_reopen::GenerationReopenControlError::Transport,
-                    ),
-                ),
             ..
         } => "BRIDGE_SERVICE_UNREACHABLE",
         Error::AuthoritativeGeneration {
@@ -1031,11 +1006,6 @@ const fn operator_code(error: crate::operator_flow::OperatorFlowError) -> &'stat
                 | crate::authoritative_generation::AuthoritativeGenerationMaterializationError::ControlPlaneBeforeLocalUse(
                     crate::generation_reopen::GenerationReopenControlError::ServiceTemporarilyUnavailable,
                 )
-                | crate::authoritative_generation::AuthoritativeGenerationMaterializationError::ReadBeforeLocalUse(
-                    crate::authoritative_generation::AuthoritativeGenerationPreWriteError::OpeningControl(
-                        crate::generation_reopen::GenerationReopenControlError::ServiceTemporarilyUnavailable,
-                    ),
-                ),
             ..
         } => "BRIDGE_SERVICE_TEMPORARILY_UNAVAILABLE",
         Error::AuthoritativeGeneration {
@@ -1046,11 +1016,6 @@ const fn operator_code(error: crate::operator_flow::OperatorFlowError) -> &'stat
                 | crate::authoritative_generation::AuthoritativeGenerationMaterializationError::ControlPlaneBeforeLocalUse(
                     crate::generation_reopen::GenerationReopenControlError::HttpStatus,
                 )
-                | crate::authoritative_generation::AuthoritativeGenerationMaterializationError::ReadBeforeLocalUse(
-                    crate::authoritative_generation::AuthoritativeGenerationPreWriteError::OpeningControl(
-                        crate::generation_reopen::GenerationReopenControlError::HttpStatus,
-                    ),
-                ),
             ..
         } => "BRIDGE_GENERATION_REQUEST_REJECTED",
         Error::AuthoritativeGeneration {
@@ -1061,11 +1026,6 @@ const fn operator_code(error: crate::operator_flow::OperatorFlowError) -> &'stat
                 | crate::authoritative_generation::AuthoritativeGenerationMaterializationError::ControlPlaneBeforeLocalUse(
                     crate::generation_reopen::GenerationReopenControlError::InvalidResponse,
                 )
-                | crate::authoritative_generation::AuthoritativeGenerationMaterializationError::ReadBeforeLocalUse(
-                    crate::authoritative_generation::AuthoritativeGenerationPreWriteError::OpeningControl(
-                        crate::generation_reopen::GenerationReopenControlError::InvalidResponse,
-                    ),
-                ),
             ..
         } => "BRIDGE_GENERATION_RESPONSE_INVALID",
         Error::AuthoritativeGeneration {
@@ -1076,23 +1036,16 @@ const fn operator_code(error: crate::operator_flow::OperatorFlowError) -> &'stat
                 | crate::authoritative_generation::AuthoritativeGenerationMaterializationError::ControlPlaneBeforeLocalUse(
                     crate::generation_reopen::GenerationReopenControlError::Clock,
                 )
-                | crate::authoritative_generation::AuthoritativeGenerationMaterializationError::ReadBeforeLocalUse(
-                    crate::authoritative_generation::AuthoritativeGenerationPreWriteError::OpeningControl(
-                        crate::generation_reopen::GenerationReopenControlError::Clock,
-                    ),
-                ),
             ..
         } => "BRIDGE_CLOCK_UNAVAILABLE",
         Error::AuthoritativeGeneration {
             reason: crate::authoritative_generation::AuthoritativeGenerationMaterializationError::DescriptorMismatch
                 | crate::authoritative_generation::AuthoritativeGenerationMaterializationError::MetadataMismatch
-                | crate::authoritative_generation::AuthoritativeGenerationMaterializationError::OpeningMaterialMismatch
-                | crate::authoritative_generation::AuthoritativeGenerationMaterializationError::Decryption
+                | crate::authoritative_generation::AuthoritativeGenerationMaterializationError::ObjectIntegrity
                 | crate::authoritative_generation::AuthoritativeGenerationMaterializationError::ReadBeforeLocalUse(
                     crate::authoritative_generation::AuthoritativeGenerationPreWriteError::DescriptorMismatch
                     | crate::authoritative_generation::AuthoritativeGenerationPreWriteError::MetadataMismatch
-                    | crate::authoritative_generation::AuthoritativeGenerationPreWriteError::OpeningMaterialMismatch
-                    | crate::authoritative_generation::AuthoritativeGenerationPreWriteError::Decryption,
+                    | crate::authoritative_generation::AuthoritativeGenerationPreWriteError::ObjectIntegrity,
                 ),
             ..
         } => "BRIDGE_GENERATION_INTEGRITY_FAILED",
@@ -1200,7 +1153,7 @@ mod tests {
                 "PRESERVE_LOCAL_BYTES;NATIVE_RESCUE_REQUIRED",
             ),
             (
-                GenerationSaveFailureReason::SealingTransport,
+                GenerationSaveFailureReason::WriteAdmissionTransport,
                 "PRESERVE_BYTES_CHECK_CAUSE",
             ),
             (
@@ -1425,7 +1378,7 @@ mod tests {
             (Initial::RuntimeBundle, "BRIDGE_RUNTIME_BUNDLE_INVALID"),
             (Initial::Runtime, "BRIDGE_FIRST_OPEN_RUNTIME_FAILED"),
             (Initial::Snapshot, "BRIDGE_FIRST_OPEN_SNAPSHOT_FAILED"),
-            (Initial::Encryption, "BRIDGE_FIRST_OPEN_ENCRYPTION_FAILED"),
+            (Initial::ContainerWrite, "BRIDGE_FIRST_OPEN_CONTAINER_WRITE_FAILED"),
             (Initial::Upload, "BRIDGE_FIRST_SAVE_UPLOAD_FAILED"),
             (Initial::Commit, "BRIDGE_FIRST_SAVE_COMMIT_UNCONFIRMED"),
             (
@@ -1593,8 +1546,8 @@ mod tests {
                 "BRIDGE_SAVE_NATIVE_SOURCE_CHANGED",
             ),
             (
-                Reason::SealingMaterial,
-                "BRIDGE_SAVE_SEALING_MATERIAL_UNAVAILABLE",
+                Reason::WriteAdmission,
+                "BRIDGE_SAVE_WRITE_ADMISSION_MATERIAL_UNAVAILABLE",
             ),
             (
                 Reason::VerificationUnproven,

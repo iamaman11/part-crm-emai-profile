@@ -13,7 +13,6 @@ use browser_execution_domain::{
     NetworkIdentityObservation, NetworkIdentityPolicy, OriginDeterminismMode,
     OriginDeterministicIdentity, ProfileStableIdentity,
 };
-use encrypted_generation_domain::{GenerationDek, KeyId, NoncePrefix};
 use profile_bridge::browser_execution::persist_materialization_binding;
 use profile_bridge::browser_mail_query::BrowserMailExecutionProof;
 use profile_bridge::browser_preflight::{
@@ -21,7 +20,7 @@ use profile_bridge::browser_preflight::{
 };
 use profile_bridge::dirty_close::DirtyCloseLocalOutcome;
 use profile_bridge::dirty_generation::{
-    GenerationSealingMaterial, GenerationSealingMaterialPort, prepare_dirty_generation_candidate,
+    GenerationWriteAdmission, GenerationWriteAdmissionPort, prepare_dirty_generation_candidate,
 };
 use profile_bridge::dirty_generation_finalize::{
     DirtyGenerationCommitClientPort, DirtyGenerationCommitOutcome,
@@ -139,7 +138,7 @@ where
         .map_err(|_| SyntheticOperatorError::DirtyGenerationPreparation)?;
     let candidate_generation_id = GenerationId::parse("generation_01JSYNTHETICOPERATOR_NEXT")
         .map_err(|_| SyntheticOperatorError::FixtureIdentity)?;
-    let mut sealing = SyntheticSealingMaterial;
+    let mut sealing = SyntheticWriteAdmission;
     let prepared = prepare_dirty_generation_candidate(
         &preparation_record,
         &workspace,
@@ -352,28 +351,20 @@ impl BrowserRuntimeObservationPort for SyntheticRuntimeObservation {
     }
 }
 
-struct SyntheticSealingMaterial;
+struct SyntheticWriteAdmission;
 
-impl GenerationSealingMaterialPort for SyntheticSealingMaterial {
+impl GenerationWriteAdmissionPort for SyntheticWriteAdmission {
     type Error = BridgePortError;
 
-    fn material_for(
+    fn admit_write(
         &mut self,
         _tenant_id: &TenantId,
         _profile_id: &ProfileId,
         _base_generation_id: &GenerationId,
         _generation_id: &GenerationId,
         _plaintext_digest: [u8; 32],
-    ) -> Result<GenerationSealingMaterial, Self::Error> {
-        Ok(GenerationSealingMaterial::new(
-            GenerationDek::new(
-                KeyId::parse("key_01JSYNTHETICOPERATOR")
-                    .map_err(|_| BridgePortError::InvalidResponse)?,
-                [23; 32],
-            ),
-            NoncePrefix::new([24; 16]),
-            4096,
-        ))
+    ) -> Result<GenerationWriteAdmission, Self::Error> {
+        Ok(GenerationWriteAdmission::new())
     }
 }
 

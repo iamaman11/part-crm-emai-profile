@@ -15,7 +15,7 @@ use crate::dirty_close::{DirtyCloseLocalOutcome, RetainedDirtyClose};
 #[cfg(any(test, feature = "synthetic-test-bin"))]
 use crate::dirty_generation::PreparedDirtyGeneration;
 #[cfg(any(test, feature = "synthetic-test-bin"))]
-use crate::dirty_generation::{DirtyGenerationError, GenerationSealingMaterialPort};
+use crate::dirty_generation::{DirtyGenerationError, GenerationWriteAdmissionPort};
 #[cfg(any(test, feature = "synthetic-test-bin"))]
 use crate::dirty_generation_finalize::DirtyGenerationCommitClientPort;
 #[cfg(any(test, feature = "synthetic-test-bin"))]
@@ -299,11 +299,11 @@ pub enum GenerationSaveFailureReason {
     CandidateIdentity,
     NativeSourceChanged,
     SnapshotTooLarge,
-    SealingMaterial,
-    SealingTransport,
-    SealingResponseUncertain,
-    SealingRejected,
-    Encryption,
+    WriteAdmission,
+    WriteAdmissionTransport,
+    WriteAdmissionResponseUncertain,
+    WriteAdmissionRejected,
+    ContainerWrite,
     LocalPreparation,
     CheckpointWrite,
     CheckpointRead,
@@ -334,7 +334,7 @@ impl GenerationSaveFailureReason {
         )
     }
 
-    /// The first BPAT may not exist when the sealing-material request lost
+    /// The first BPAT may not exist when the write-admission request lost
     /// its response. This is a separate, local-only retry: the original
     /// LOCAL_UNSYNCED inventory and the current heartbeat must be re-proved.
     /// The actual PUT still requires the normal D1-positive exact decision.
@@ -342,7 +342,7 @@ impl GenerationSaveFailureReason {
     pub const fn allows_bounded_preseal_reconnect(self) -> bool {
         matches!(
             self,
-            Self::SealingTransport | Self::SealingResponseUncertain
+            Self::WriteAdmissionTransport | Self::WriteAdmissionResponseUncertain
         )
     }
 
@@ -356,11 +356,11 @@ impl GenerationSaveFailureReason {
             Self::CandidateIdentity => "BRIDGE_SAVE_CANDIDATE_IDENTITY_INVALID",
             Self::NativeSourceChanged => "BRIDGE_SAVE_NATIVE_SOURCE_CHANGED",
             Self::SnapshotTooLarge => "BRIDGE_SAVE_SNAPSHOT_TOO_LARGE",
-            Self::SealingMaterial => "BRIDGE_SAVE_SEALING_MATERIAL_UNAVAILABLE",
-            Self::SealingTransport => "BRIDGE_SAVE_SEALING_TRANSPORT_UNKNOWN",
-            Self::SealingResponseUncertain => "BRIDGE_SAVE_SEALING_RESPONSE_UNCERTAIN",
-            Self::SealingRejected => "BRIDGE_SAVE_SEALING_REJECTED",
-            Self::Encryption => "BRIDGE_SAVE_ENCRYPTION_FAILED",
+            Self::WriteAdmission => "BRIDGE_SAVE_WRITE_ADMISSION_MATERIAL_UNAVAILABLE",
+            Self::WriteAdmissionTransport => "BRIDGE_SAVE_WRITE_ADMISSION_TRANSPORT_UNKNOWN",
+            Self::WriteAdmissionResponseUncertain => "BRIDGE_SAVE_WRITE_ADMISSION_RESPONSE_UNCERTAIN",
+            Self::WriteAdmissionRejected => "BRIDGE_SAVE_WRITE_ADMISSION_REJECTED",
+            Self::ContainerWrite => "BRIDGE_SAVE_CONTAINER_WRITE_FAILED",
             Self::LocalPreparation => "BRIDGE_SAVE_LOCAL_PREPARATION_FAILED",
             Self::CheckpointWrite => "BRIDGE_SAVE_CHECKPOINT_WRITE_FAILED",
             Self::CheckpointRead => "BRIDGE_SAVE_CHECKPOINT_READ_FAILED",
@@ -384,7 +384,7 @@ fn save_control_reason<S>(
 ) -> GenerationSaveFailureReason {
     use GenerationSaveFailureReason as Reason;
     match source {
-        GenerationSuccessorControlError::Sealing(_) => Reason::SealingMaterial,
+        GenerationSuccessorControlError::WriteAdmission(_) => Reason::WriteAdmission,
         GenerationSuccessorControlError::ControlPlane(error) => match error {
             ShippingControlPlaneError::Transport => Reason::ControlTransport,
             ShippingControlPlaneError::HttpServerUncertain => Reason::ControlEffectUncertain,
@@ -411,8 +411,8 @@ fn save_generation_reason<S, U>(
             }
             DirtyGenerationError::SnapshotTooLarge => Reason::SnapshotTooLarge,
             DirtyGenerationError::SourceChanged => Reason::NativeSourceChanged,
-            DirtyGenerationError::KeyUnavailable => Reason::SealingMaterial,
-            DirtyGenerationError::EncryptionFailed => Reason::Encryption,
+            DirtyGenerationError::WriteAdmissionUnavailable => Reason::WriteAdmission,
+            DirtyGenerationError::ContainerWriteFailed => Reason::ContainerWrite,
             DirtyGenerationError::Local(_) => Reason::LocalPreparation,
         },
         ShippingGenerationSaveError::Control(source) => save_control_reason(source),
@@ -430,16 +430,16 @@ fn save_checkpoint_reason(source: SaveAttemptEvidenceError) -> GenerationSaveFai
             GenerationSaveFailureReason::CheckpointWrite
         }
         SaveAttemptEvidenceError::SnapshotTooLarge => GenerationSaveFailureReason::SnapshotTooLarge,
-        SaveAttemptEvidenceError::SealingMaterialUnavailable => {
-            GenerationSaveFailureReason::SealingMaterial
+        SaveAttemptEvidenceError::WriteAdmissionUnavailable => {
+            GenerationSaveFailureReason::WriteAdmission
         }
         // No sealed BPAT exists yet: DO NOT enter the exact-checkpoint live
         // reconnect loop, even for a transport/unknown HTTP result.
-        SaveAttemptEvidenceError::SealingTransport => GenerationSaveFailureReason::SealingTransport,
-        SaveAttemptEvidenceError::SealingResponseUncertain => {
-            GenerationSaveFailureReason::SealingResponseUncertain
+        SaveAttemptEvidenceError::WriteAdmissionTransport => GenerationSaveFailureReason::WriteAdmissionTransport,
+        SaveAttemptEvidenceError::WriteAdmissionResponseUncertain => {
+            GenerationSaveFailureReason::WriteAdmissionResponseUncertain
         }
-        SaveAttemptEvidenceError::SealingRejected => GenerationSaveFailureReason::SealingRejected,
+        SaveAttemptEvidenceError::WriteAdmissionRejected => GenerationSaveFailureReason::WriteAdmissionRejected,
         SaveAttemptEvidenceError::Invalid | SaveAttemptEvidenceError::Changed => {
             GenerationSaveFailureReason::CheckpointIntegrity
         }
@@ -453,16 +453,16 @@ fn save_checkpoint_read_reason(source: SaveAttemptEvidenceError) -> GenerationSa
             GenerationSaveFailureReason::CheckpointRead
         }
         SaveAttemptEvidenceError::SnapshotTooLarge => GenerationSaveFailureReason::SnapshotTooLarge,
-        SaveAttemptEvidenceError::SealingMaterialUnavailable => {
-            GenerationSaveFailureReason::SealingMaterial
+        SaveAttemptEvidenceError::WriteAdmissionUnavailable => {
+            GenerationSaveFailureReason::WriteAdmission
         }
         // No sealed BPAT exists yet: DO NOT enter the exact-checkpoint live
         // reconnect loop, even for a transport/unknown HTTP result.
-        SaveAttemptEvidenceError::SealingTransport => GenerationSaveFailureReason::SealingTransport,
-        SaveAttemptEvidenceError::SealingResponseUncertain => {
-            GenerationSaveFailureReason::SealingResponseUncertain
+        SaveAttemptEvidenceError::WriteAdmissionTransport => GenerationSaveFailureReason::WriteAdmissionTransport,
+        SaveAttemptEvidenceError::WriteAdmissionResponseUncertain => {
+            GenerationSaveFailureReason::WriteAdmissionResponseUncertain
         }
-        SaveAttemptEvidenceError::SealingRejected => GenerationSaveFailureReason::SealingRejected,
+        SaveAttemptEvidenceError::WriteAdmissionRejected => GenerationSaveFailureReason::WriteAdmissionRejected,
         SaveAttemptEvidenceError::Invalid | SaveAttemptEvidenceError::Changed => {
             GenerationSaveFailureReason::CheckpointIntegrity
         }
@@ -1485,7 +1485,7 @@ where
         now: UnixMillis,
     ) -> Result<OperatorGenerationSaveCompletion, OperatorFlowError>
     where
-        C: GenerationSealingMaterialPort,
+        C: GenerationWriteAdmissionPort,
         T: MachineHttpPort,
         U: SignedGenerationObjectPutPort,
     {
@@ -1710,7 +1710,7 @@ where
         now: UnixMillis,
     ) -> Result<OperatorGenerationSaveCompletion, OperatorFlowError>
     where
-        C: GenerationSealingMaterialPort,
+        C: GenerationWriteAdmissionPort,
         T: MachineHttpPort,
         U: SignedGenerationObjectStreamPutPort,
     {
@@ -1892,16 +1892,16 @@ where
                     GenerationSaveFailureReason::SnapshotTooLarge
                 }
                 RestartExactLocalCompletionError::PreSealTransport => {
-                    GenerationSaveFailureReason::SealingTransport
+                    GenerationSaveFailureReason::WriteAdmissionTransport
                 }
                 RestartExactLocalCompletionError::PreSealResponseUncertain => {
-                    GenerationSaveFailureReason::SealingResponseUncertain
+                    GenerationSaveFailureReason::WriteAdmissionResponseUncertain
                 }
                 RestartExactLocalCompletionError::PreSealRejected => {
-                    GenerationSaveFailureReason::SealingRejected
+                    GenerationSaveFailureReason::WriteAdmissionRejected
                 }
                 RestartExactLocalCompletionError::PreSealUnavailable => {
-                    GenerationSaveFailureReason::SealingMaterial
+                    GenerationSaveFailureReason::WriteAdmission
                 }
                 RestartExactLocalCompletionError::WriterOrLockUnresolved
                 | RestartExactLocalCompletionError::BindingOrRetirementFailed => {
@@ -2545,16 +2545,16 @@ mod tests {
             Reason::SnapshotTooLarge
         );
         assert_eq!(
-            save_checkpoint_reason(Evidence::SealingMaterialUnavailable),
-            Reason::SealingMaterial
+            save_checkpoint_reason(Evidence::WriteAdmissionUnavailable),
+            Reason::WriteAdmission
         );
         for (error, expected) in [
-            (Evidence::SealingTransport, Reason::SealingTransport),
+            (Evidence::WriteAdmissionTransport, Reason::WriteAdmissionTransport),
             (
-                Evidence::SealingResponseUncertain,
-                Reason::SealingResponseUncertain,
+                Evidence::WriteAdmissionResponseUncertain,
+                Reason::WriteAdmissionResponseUncertain,
             ),
-            (Evidence::SealingRejected, Reason::SealingRejected),
+            (Evidence::WriteAdmissionRejected, Reason::WriteAdmissionRejected),
         ] {
             assert_eq!(save_checkpoint_reason(error), expected);
             assert!(
@@ -2563,8 +2563,8 @@ mod tests {
             );
         }
         assert_eq!(
-            save_checkpoint_read_reason(Evidence::SealingMaterialUnavailable),
-            Reason::SealingMaterial
+            save_checkpoint_read_reason(Evidence::WriteAdmissionUnavailable),
+            Reason::WriteAdmission
         );
         assert_eq!(
             save_checkpoint_read_reason(Evidence::SnapshotTooLarge),
@@ -2582,7 +2582,7 @@ mod tests {
             Reason::ControlRejected,
             Reason::NativeSourceChanged,
             Reason::CheckpointIntegrity,
-            Reason::SealingMaterial,
+            Reason::WriteAdmission,
             Reason::SnapshotTooLarge,
             Reason::ControlInvalidResponse,
         ] {
@@ -2592,13 +2592,13 @@ mod tests {
         // Only transport/ambiguous material lookup may repeat locally after
         // a successful current-session heartbeat. Explicit denial, invalid
         // local evidence and oversize must never enter that loop.
-        for reason in [Reason::SealingTransport, Reason::SealingResponseUncertain] {
+        for reason in [Reason::WriteAdmissionTransport, Reason::WriteAdmissionResponseUncertain] {
             assert!(reason.allows_bounded_preseal_reconnect());
             assert!(!reason.allows_bounded_cloud_reconcile());
         }
         for reason in [
-            Reason::SealingRejected,
-            Reason::SealingMaterial,
+            Reason::WriteAdmissionRejected,
+            Reason::WriteAdmission,
             Reason::SnapshotTooLarge,
             Reason::NativeSourceChanged,
             Reason::CheckpointIntegrity,

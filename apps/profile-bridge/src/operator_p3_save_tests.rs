@@ -1,6 +1,6 @@
 use crate::browser_execution::persist_browser_identity;
 use crate::dirty_close::DirtyCloseLocalOutcome;
-use crate::dirty_generation::{GenerationSealingMaterial, GenerationSealingMaterialPort};
+use crate::dirty_generation::{GenerationWriteAdmission, GenerationWriteAdmissionPort};
 use crate::local_profile::{
     BridgeWorkspaceLock, GenerationWorkspace, LocalGenerationState, LocalProfileError,
     MaterializationRoot,
@@ -29,7 +29,6 @@ use control_plane_contract::profile_generation_api::{
     BridgeGenerationSuccessorCommitOutcomeDto, BridgeGenerationSuccessorCommitResponse,
     BridgeGenerationUploadCapabilityResponse, BridgeProfileGenerationSuccessorRequest,
 };
-use encrypted_generation_domain::{GenerationDek, KeyId, NoncePrefix};
 use profile_platform_primitives::{
     ActorContext, ActorId, CorrelationId, DeviceId, FencingToken, GenerationId, LaunchIntentId,
     ProfileId, SessionId, TenantId, TenantScope, UnixMillis,
@@ -128,17 +127,17 @@ impl ProfileCoordinatorPort for FakeCoordinator {
     }
 }
 
-impl GenerationSealingMaterialPort for FakeCoordinator {
+impl GenerationWriteAdmissionPort for FakeCoordinator {
     type Error = BridgePortError;
 
-    fn material_for(
+    fn admit_write(
         &mut self,
         tenant_id: &TenantId,
         profile_id: &ProfileId,
         base_generation_id: &GenerationId,
         _generation_id: &GenerationId,
         _plaintext_digest: [u8; 32],
-    ) -> Result<GenerationSealingMaterial, Self::Error> {
+    ) -> Result<GenerationWriteAdmission, Self::Error> {
         self.sealing_requests += 1;
         if tenant_id != self.lease.tenant_id()
             || profile_id != self.lease.profile_id()
@@ -146,15 +145,7 @@ impl GenerationSealingMaterialPort for FakeCoordinator {
         {
             return Err(BridgePortError::InvalidResponse);
         }
-        Ok(GenerationSealingMaterial::new(
-            GenerationDek::new(
-                KeyId::parse("profile-generation-root-v1-7")
-                    .map_err(|_| BridgePortError::InvalidResponse)?,
-                [7; 32],
-            ),
-            NoncePrefix::new([8; 16]),
-            4096,
-        ))
+        Ok(GenerationWriteAdmission::new())
     }
 }
 

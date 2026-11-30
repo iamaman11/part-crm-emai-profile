@@ -44,7 +44,6 @@ use cloudflare_adapters::d1_profile_deletion::D1ProfileDeletion;
 use cloudflare_adapters::d1_profile_generation_application::D1ProfileGenerationApplicationRepository;
 use cloudflare_adapters::d1_profile_generation_successor::D1ProfileGenerationSuccessorCommitJournal;
 use cloudflare_adapters::d1_query::D1QueryRepository;
-use cloudflare_adapters::generation_keyring::CloudflareGenerationRootKeyring;
 use cloudflare_adapters::microsoft_graph_authorization::D1MicrosoftGraphAuthorization;
 use cloudflare_adapters::r2_generation_download_capability::R2GenerationDownloadCapabilitySigner;
 use cloudflare_adapters::r2_generation_objects::R2GenerationObjects;
@@ -60,7 +59,6 @@ use worker::{Env, Error, Result};
 
 #[cfg(target_arch = "wasm32")]
 const CLIENT_CONTACT_PROTECTION_KEYRING_BINDING: &str = "CLIENT_CONTACT_PROTECTION_KEYRING";
-const GENERATION_ROOT_KEYRING_BINDING: &str = "PROFILE_GENERATION_ROOT_KEYRING";
 const R2_GENERATION_ACCOUNT_ID_BINDING: &str = "R2_GENERATION_ACCOUNT_ID";
 const R2_GENERATION_BUCKET_NAME_BINDING: &str = "R2_GENERATION_BUCKET_NAME";
 const R2_GENERATION_ACCESS_KEY_ID_BINDING: &str = "R2_GENERATION_ACCESS_KEY_ID";
@@ -287,11 +285,6 @@ pub fn profile_deletion(env: &Env) -> Result<D1ProfileDeletion> {
 
 pub fn generation_object_retention(env: &Env) -> Result<R2GenerationRetention> {
     Ok(R2GenerationRetention::new(env.bucket(R2_PROFILES_BINDING)?))
-}
-
-pub fn generation_root_keyring(env: &Env) -> Result<CloudflareGenerationRootKeyring> {
-    CloudflareGenerationRootKeyring::from_env(env, GENERATION_ROOT_KEYRING_BINDING)
-        .map_err(|_| Error::RustError("generation root-key keyring unavailable".to_owned()))
 }
 
 pub fn generation_upload_capability_signer(

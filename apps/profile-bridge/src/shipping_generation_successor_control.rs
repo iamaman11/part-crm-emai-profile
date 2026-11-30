@@ -1,9 +1,9 @@
 #[cfg(any(windows, test))]
 use crate::browser_execution::{browser_writer_locks_absent, persist_committed_successor_binding};
 #[cfg(any(test, feature = "synthetic-test-bin"))]
-use crate::dirty_generation::GenerationSealingMaterial;
+use crate::dirty_generation::GenerationWriteAdmission;
 #[cfg(any(windows, test, feature = "synthetic-test-bin"))]
-use crate::dirty_generation::GenerationSealingMaterialPort;
+use crate::dirty_generation::GenerationWriteAdmissionPort;
 #[cfg(any(test, feature = "synthetic-test-bin"))]
 use crate::dirty_generation::PreparedDirtyGeneration;
 #[cfg(any(windows, test))]
@@ -155,16 +155,16 @@ fn first_seal_recovery_failure(
         SaveAttemptEvidenceError::SnapshotTooLarge => {
             RestartExactLocalCompletionError::NativeSnapshotTooLarge
         }
-        SaveAttemptEvidenceError::SealingTransport => {
+        SaveAttemptEvidenceError::WriteAdmissionTransport => {
             RestartExactLocalCompletionError::PreSealTransport
         }
-        SaveAttemptEvidenceError::SealingResponseUncertain => {
+        SaveAttemptEvidenceError::WriteAdmissionResponseUncertain => {
             RestartExactLocalCompletionError::PreSealResponseUncertain
         }
-        SaveAttemptEvidenceError::SealingRejected => {
+        SaveAttemptEvidenceError::WriteAdmissionRejected => {
             RestartExactLocalCompletionError::PreSealRejected
         }
-        SaveAttemptEvidenceError::SealingMaterialUnavailable => {
+        SaveAttemptEvidenceError::WriteAdmissionUnavailable => {
             RestartExactLocalCompletionError::PreSealUnavailable
         }
         _ => RestartExactLocalCompletionError::LocalEvidenceChanged,
@@ -190,15 +190,15 @@ pub enum RestartExactCommitObservation {
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum GenerationSuccessorControlError<S> {
-    Sealing(S),
+    WriteAdmission(S),
     ControlPlane(ShippingControlPlaneError),
 }
 
 impl<S: fmt::Display> fmt::Display for GenerationSuccessorControlError<S> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Sealing(error) => {
-                write!(formatter, "generation sealing material failed: {error}")
+            Self::WriteAdmission(error) => {
+                write!(formatter, "generation write admission failed: {error}")
             }
             Self::ControlPlane(error) => {
                 write!(formatter, "generation successor control failed: {error}")
@@ -212,7 +212,7 @@ impl<S: std::error::Error> std::error::Error for GenerationSuccessorControlError
 /// Typed machine client for the P3 successor endpoints.
 ///
 /// It is intentionally not a coordinator. The live coordinator remains the sole lease/fence and
-/// sealing-material owner; this adapter only serializes the canonical successor request and
+/// write-admission owner; this adapter only serializes the canonical successor request and
 /// delegates sealing material back to that existing owner.
 #[cfg(any(test, feature = "synthetic-test-bin"))]
 pub struct ControlPlaneGenerationSuccessor<'a, T, S> {
@@ -229,29 +229,29 @@ impl<'a, T, S> ControlPlaneGenerationSuccessor<'a, T, S> {
 }
 
 #[cfg(any(test, feature = "synthetic-test-bin"))]
-impl<T, S> GenerationSealingMaterialPort for ControlPlaneGenerationSuccessor<'_, T, S>
+impl<T, S> GenerationWriteAdmissionPort for ControlPlaneGenerationSuccessor<'_, T, S>
 where
-    S: GenerationSealingMaterialPort,
+    S: GenerationWriteAdmissionPort,
 {
     type Error = GenerationSuccessorControlError<S::Error>;
 
-    fn material_for(
+    fn admit_write(
         &mut self,
         tenant_id: &TenantId,
         profile_id: &ProfileId,
         base_generation_id: &GenerationId,
         generation_id: &GenerationId,
         plaintext_digest: [u8; 32],
-    ) -> Result<GenerationSealingMaterial, Self::Error> {
+    ) -> Result<GenerationWriteAdmission, Self::Error> {
         self.sealer
-            .material_for(
+            .admit_write(
                 tenant_id,
                 profile_id,
                 base_generation_id,
                 generation_id,
                 plaintext_digest,
             )
-            .map_err(GenerationSuccessorControlError::Sealing)
+            .map_err(GenerationSuccessorControlError::WriteAdmission)
     }
 }
 
@@ -259,7 +259,7 @@ where
 impl<T, S> GenerationSuccessorControlPort for ControlPlaneGenerationSuccessor<'_, T, S>
 where
     T: MachineHttpPort,
-    S: GenerationSealingMaterialPort,
+    S: GenerationWriteAdmissionPort,
 {
     fn upload_authorization(
         &mut self,
@@ -370,7 +370,7 @@ where
         post_json::<T, core::convert::Infallible, _>(transport, path, body).map_err(|reason| {
             match reason {
                 GenerationSuccessorControlError::ControlPlane(error) => error,
-                GenerationSuccessorControlError::Sealing(never) => match never {},
+                GenerationSuccessorControlError::WriteAdmission(never) => match never {},
             }
         })
     };
@@ -391,7 +391,7 @@ where
             decode_upload_authorization::<core::convert::Infallible>(parsed).map_err(|reason| {
                 match reason {
                     GenerationSuccessorControlError::ControlPlane(error) => error,
-                    GenerationSuccessorControlError::Sealing(never) => match never {},
+                    GenerationSuccessorControlError::WriteAdmission(never) => match never {},
                 }
             })
         };
@@ -449,7 +449,7 @@ where
     )
     .map_err(|reason| match reason {
         GenerationSuccessorControlError::ControlPlane(error) => error,
-        GenerationSuccessorControlError::Sealing(never) => match never {},
+        GenerationSuccessorControlError::WriteAdmission(never) => match never {},
     })?;
     if bytes.len() > MAX_OBSERVE_RESPONSE_BYTES {
         return Err(ShippingControlPlaneError::InvalidResponse);
@@ -504,7 +504,7 @@ pub(crate) fn observe_closed_current_exact<T: MachineHttpPort>(
     )
     .map_err(|error| match error {
         GenerationSuccessorControlError::ControlPlane(reason) => reason,
-        GenerationSuccessorControlError::Sealing(never) => match never {},
+        GenerationSuccessorControlError::WriteAdmission(never) => match never {},
     })?;
     if bytes.len() > MAX_OBSERVE_RESPONSE_BYTES {
         return Err(ShippingControlPlaneError::InvalidResponse);
@@ -894,7 +894,7 @@ pub(crate) fn resume_lone_local_unsynced_under_fresh_lease<T, U, K>(
 where
     T: MachineHttpPort,
     U: SignedGenerationObjectStreamPutPort,
-    K: GenerationSealingMaterialPort,
+    K: GenerationWriteAdmissionPort,
 {
     let selected = classify_scoped_pending_save_evidence(root, tenant_id, profile_id)
         .map_err(|_| RestartExactLocalCompletionError::LocalEvidenceChanged)?;
@@ -1215,7 +1215,7 @@ where
             GenerationSuccessorControlError::ControlPlane(reason) => {
                 RestartExactLocalCompletionError::ControlPlane(reason)
             }
-            GenerationSuccessorControlError::Sealing(never) => match never {},
+            GenerationSuccessorControlError::WriteAdmission(never) => match never {},
         })?;
         if bytes.len() > MAX_UPLOAD_CAPABILITY_RESPONSE_BYTES {
             return Err(RestartExactLocalCompletionError::ControlPlane(
@@ -1233,7 +1233,7 @@ where
                 GenerationSuccessorControlError::ControlPlane(reason) => {
                     RestartExactLocalCompletionError::ControlPlane(reason)
                 }
-                GenerationSuccessorControlError::Sealing(never) => match never {},
+                GenerationSuccessorControlError::WriteAdmission(never) => match never {},
             }
         })
     };
@@ -1266,7 +1266,7 @@ where
         GenerationSuccessorControlError::ControlPlane(reason) => {
             RestartExactLocalCompletionError::ControlPlane(reason)
         }
-        GenerationSuccessorControlError::Sealing(never) => match never {},
+        GenerationSuccessorControlError::WriteAdmission(never) => match never {},
     })?;
     if response.len() > MAX_COMMIT_RESPONSE_BYTES {
         return Err(RestartExactLocalCompletionError::ControlPlane(
@@ -1356,7 +1356,7 @@ fn request_local_unsynced_retry_decision<T: MachineHttpPort>(
     )
     .map_err(|error| match error {
         GenerationSuccessorControlError::ControlPlane(reason) => reason,
-        GenerationSuccessorControlError::Sealing(never) => match never {},
+        GenerationSuccessorControlError::WriteAdmission(never) => match never {},
     })?;
     if response.len() > MAX_OBSERVE_RESPONSE_BYTES {
         return Err(ShippingControlPlaneError::InvalidResponse);
@@ -1483,7 +1483,7 @@ fn request_fresh_retry_decision_for_descriptor<T: MachineHttpPort>(
     )
     .map_err(|error| match error {
         GenerationSuccessorControlError::ControlPlane(reason) => reason,
-        GenerationSuccessorControlError::Sealing(never) => match never {},
+        GenerationSuccessorControlError::WriteAdmission(never) => match never {},
     })?;
     if response.len() > MAX_OBSERVE_RESPONSE_BYTES {
         return Err(ShippingControlPlaneError::InvalidResponse);
@@ -1607,7 +1607,7 @@ fn observe_exact_descriptor_response<T: MachineHttpPort>(
     )
     .map_err(|error| match error {
         GenerationSuccessorControlError::ControlPlane(reason) => reason,
-        GenerationSuccessorControlError::Sealing(never) => match never {},
+        GenerationSuccessorControlError::WriteAdmission(never) => match never {},
     })?;
     if response.len() > MAX_OBSERVE_RESPONSE_BYTES {
         return Err(ShippingControlPlaneError::InvalidResponse);
@@ -1825,7 +1825,7 @@ mod tests {
     };
     use crate::browser_execution::load_materialization_binding;
     use crate::dirty_generation::{
-        GenerationSealingMaterial, GenerationSealingMaterialPort,
+        GenerationWriteAdmission, GenerationWriteAdmissionPort,
         prepare_dirty_generation_candidate,
     };
     use crate::local_profile::{BridgeWorkspaceLock, LocalGenerationRecord, MaterializationRoot};
@@ -1843,7 +1843,6 @@ mod tests {
         retire_local_unsynced_after_exact_checkpoint,
     };
     use bridge_domain::BridgePortError;
-    use encrypted_generation_domain::{GenerationDek, KeyId, NoncePrefix};
     use profile_platform_primitives::{
         CorrelationId, DeviceId, FencingToken, GenerationId, ProfileId, SessionId, TenantId,
         UnixMillis,
@@ -1863,14 +1862,14 @@ mod tests {
         use RestartExactLocalCompletionError as Failure;
         for (source, expected) in [
             (Evidence::SnapshotTooLarge, Failure::NativeSnapshotTooLarge),
-            (Evidence::SealingTransport, Failure::PreSealTransport),
+            (Evidence::WriteAdmissionTransport, Failure::PreSealTransport),
             (
-                Evidence::SealingResponseUncertain,
+                Evidence::WriteAdmissionResponseUncertain,
                 Failure::PreSealResponseUncertain,
             ),
-            (Evidence::SealingRejected, Failure::PreSealRejected),
+            (Evidence::WriteAdmissionRejected, Failure::PreSealRejected),
             (
-                Evidence::SealingMaterialUnavailable,
+                Evidence::WriteAdmissionUnavailable,
                 Failure::PreSealUnavailable,
             ),
             (Evidence::Changed, Failure::LocalEvidenceChanged),
@@ -2084,7 +2083,7 @@ mod tests {
                 assert!(plain_bytes > 65 * 1024 * 1024);
             }
             let mut sealer = Sealer;
-            let material = sealer.material_for(
+            let material = sealer.admit_write(
                 &fixture.tenant,
                 &fixture.profile,
                 &fixture.base,
@@ -2304,26 +2303,18 @@ mod tests {
     #[derive(Default)]
     struct Sealer;
 
-    impl GenerationSealingMaterialPort for Sealer {
+    impl GenerationWriteAdmissionPort for Sealer {
         type Error = BridgePortError;
 
-        fn material_for(
+        fn admit_write(
             &mut self,
             _tenant_id: &TenantId,
             _profile_id: &ProfileId,
             _base_generation_id: &GenerationId,
             _generation_id: &GenerationId,
             _plaintext_digest: [u8; 32],
-        ) -> Result<GenerationSealingMaterial, Self::Error> {
-            Ok(GenerationSealingMaterial::new(
-                GenerationDek::new(
-                    KeyId::parse("profile-generation-root-v1-7")
-                        .map_err(|_| BridgePortError::InvalidResponse)?,
-                    [7; 32],
-                ),
-                NoncePrefix::new([8; 16]),
-                4096,
-            ))
+        ) -> Result<GenerationWriteAdmission, Self::Error> {
+            Ok(GenerationWriteAdmission::new())
         }
     }
 

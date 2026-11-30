@@ -375,8 +375,8 @@ mod tests {
                 BridgeGenerationMachineOperation::Initialize,
             ),
             (
-                "generation-successor/sealing-material",
-                BridgeGenerationMachineOperation::SealingMaterial,
+                "generation-successor/write-admission",
+                BridgeGenerationMachineOperation::WriteAdmission,
             ),
             (
                 "generation-successor/upload-capability",
@@ -401,10 +401,6 @@ mod tests {
             (
                 "generation-reopen/download-capability",
                 BridgeGenerationMachineOperation::DownloadCapability,
-            ),
-            (
-                "generation-reopen/opening-material",
-                BridgeGenerationMachineOperation::OpeningMaterial,
             ),
             (
                 "generation-successor/cold-current-retirement",
@@ -450,6 +446,8 @@ mod tests {
             "generation-working-candidate/download-capability",
             "generation-working-candidate/opening-material",
             "generation-working-candidate/certify",
+            "generation-reopen/opening-material",
+            "generation-successor/sealing-material",
         ] {
             let path = format!("/bridge/v1/tenants/tenant_01/profiles/profile_01/{suffix}");
             assert_eq!(

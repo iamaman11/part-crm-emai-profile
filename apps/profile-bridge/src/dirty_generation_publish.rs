@@ -122,7 +122,7 @@ where
 mod tests {
     use super::{DirtyGenerationPublishError, publish_prepared_dirty_generation};
     use crate::dirty_generation::{
-        GenerationSealingMaterial, GenerationSealingMaterialPort,
+        GenerationWriteAdmission, GenerationWriteAdmissionPort,
         prepare_dirty_generation_candidate,
     };
     use crate::local_profile::{LocalGenerationRecord, MaterializationRoot};
@@ -131,7 +131,6 @@ mod tests {
         ImmutableGenerationObject,
     };
     use application_ports::generations::{GenerationPortError, GenerationPortErrorClass};
-    use encrypted_generation_domain::{GenerationDek, KeyId, NoncePrefix};
     use profile_platform_primitives::{GenerationId, ProfileId, TenantId, TenantScope, UnixMillis};
     use std::cell::{Cell, RefCell};
     use std::future::Future;
@@ -155,25 +154,18 @@ mod tests {
 
     struct Keys;
 
-    impl GenerationSealingMaterialPort for Keys {
+    impl GenerationWriteAdmissionPort for Keys {
         type Error = ();
 
-        fn material_for(
+        fn admit_write(
             &mut self,
             _tenant_id: &TenantId,
             _profile_id: &ProfileId,
             _base_generation_id: &GenerationId,
             _generation_id: &GenerationId,
             _plaintext_digest: [u8; 32],
-        ) -> Result<GenerationSealingMaterial, Self::Error> {
-            Ok(GenerationSealingMaterial::new(
-                GenerationDek::new(
-                    KeyId::parse("key_publish_dirty_01").map_err(|_| ())?,
-                    [3; 32],
-                ),
-                NoncePrefix::new([4; 16]),
-                4096,
-            ))
+        ) -> Result<GenerationWriteAdmission, Self::Error> {
+            Ok(GenerationWriteAdmission::new())
         }
     }
 

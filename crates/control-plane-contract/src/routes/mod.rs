@@ -126,7 +126,7 @@ fn bridge_profile_generation_machine_route(method: &str, path: &str) -> bool {
             _,
             "generation-successor",
             "upload-capability"
-                | "sealing-material"
+                | "write-admission"
                 | "commit"
                 | "observe"
                 | "retry-decision"
@@ -150,7 +150,7 @@ fn bridge_profile_generation_machine_route(method: &str, path: &str) -> bool {
             "profiles",
             _,
             "generation-reopen",
-            "download-capability" | "opening-material"
+            "download-capability"
         ]
     )
 }
@@ -225,13 +225,12 @@ mod tests {
     fn only_exact_bridge_profile_generation_machine_posts_escape_deny_default() {
         for path in [
             "/bridge/v1/tenants/tenant_01/profiles/profile_01/generation-successor/upload-capability",
-            "/bridge/v1/tenants/tenant_01/profiles/profile_01/generation-successor/sealing-material",
+            "/bridge/v1/tenants/tenant_01/profiles/profile_01/generation-successor/write-admission",
             "/bridge/v1/tenants/tenant_01/profiles/profile_01/generation-successor/commit",
             "/bridge/v1/tenants/tenant_01/profiles/profile_01/generation-successor/observe",
             "/bridge/v1/tenants/tenant_01/profiles/profile_01/generation-successor/retry-decision",
             "/bridge/v1/tenants/tenant_01/profiles/profile_01/generation-successor/local-unsynced/retry-decision",
             "/bridge/v1/tenants/tenant_01/profiles/profile_01/generation-reopen/download-capability",
-            "/bridge/v1/tenants/tenant_01/profiles/profile_01/generation-reopen/opening-material",
             "/bridge/v1/tenants/tenant_01/profiles/profile_01/generation-successor/cold-current-retirement",
             "/bridge/v1/tenants/tenant_01/profiles/profile_01/generation-successor/staging-legacy-retirement",
         ] {
@@ -251,7 +250,9 @@ mod tests {
             "/bridge/v1/tenants/tenant_01/profiles/generation-successor/commit",
             "/bridge/v2/tenants/tenant_01/profiles/profile_01/generation-reopen/download-capability",
             "/bridge/v1/tenants/tenant_01/profiles/profile_01/generation-reopen/download-capability/extra",
+            "/bridge/v1/tenants/tenant_01/profiles/profile_01/generation-reopen/opening-material",
             "/bridge/v1/tenants/tenant_01/profiles/profile_01/generation-reopen/opening-material/extra",
+            "/bridge/v1/tenants/tenant_01/profiles/profile_01/generation-successor/sealing-material",
             "/bridge/v1/tenants/tenant_01/profiles/profile_01/generation-working-candidate/download-capability",
             "/bridge/v1/tenants/tenant_01/profiles/profile_01/generation-working-candidate/opening-material",
             "/bridge/v1/tenants/tenant_01/profiles/profile_01/generation-working-candidate/certify",

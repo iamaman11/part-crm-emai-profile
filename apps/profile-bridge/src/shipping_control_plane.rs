@@ -1,5 +1,5 @@
 use crate::dirty_generation::{
-    GenerationSealingMaterial, GenerationSealingMaterialPort, SealingMaterialFailure,
+    GenerationWriteAdmission, GenerationWriteAdmissionPort, WriteAdmissionFailure,
 };
 use crate::generation_reopen::{GenerationDownloadCapability, GenerationReopenControlPort};
 use application_ports::{ProfileCoordinatorPort, ProfileCoordinatorRuntimePort};
@@ -8,18 +8,15 @@ use control_plane_contract::coordinator_api::{
     CoordinatorCommandDto, CoordinatorCommandRequestDto, CoordinatorOutcomeDto,
     CoordinatorReleaseDispositionDto, CoordinatorResponseDto, CoordinatorStatusDto,
 };
-use control_plane_contract::generation_key_api::{
-    BRIDGE_GENERATION_SEALING_MATERIAL_PATH_TEMPLATE, BridgeGenerationSealingMaterialRequest,
-    BridgeGenerationSealingMaterialResponse, GENERATION_SEALING_CHUNK_BYTES,
+use control_plane_contract::generation_admission_api::{
+    BRIDGE_GENERATION_WRITE_ADMISSION_PATH_TEMPLATE, BridgeGenerationWriteAdmissionRequest,
+    BridgeGenerationWriteAdmissionResponse,
 };
 use control_plane_contract::generation_reopen_api::{
     BRIDGE_PROFILE_GENERATION_DOWNLOAD_CAPABILITY_PATH_TEMPLATE,
-    BRIDGE_PROFILE_GENERATION_OPENING_MATERIAL_PATH_TEMPLATE,
     BRIDGE_PROFILE_GENERATION_PREDECESSOR_DOWNLOAD_PATH_TEMPLATE,
-    BRIDGE_PROFILE_GENERATION_PREDECESSOR_OPENING_PATH_TEMPLATE,
     BRIDGE_PROFILE_GENERATION_WORKING_PROOF_PATH_TEMPLATE,
     BridgeGenerationDownloadCapabilityRequest, BridgeGenerationDownloadCapabilityResponse,
-    BridgeGenerationOpeningMaterialRequest, BridgeGenerationOpeningMaterialResponse,
     BridgeGenerationWorkingProofRequest, GENERATION_DOWNLOAD_CAPABILITY_MAX_EXPIRES_SECONDS,
 };
 use control_plane_contract::profile_generation_api::{
@@ -32,8 +29,8 @@ use control_plane_contract::profile_launch_api::{
 };
 use control_plane_contract::public_api::{ProblemPayload, problem_type_for_code};
 use encrypted_generation_domain::{
-    GenerationDek, GenerationRootKeyVersion, KeyId, MAX_GENERATION_METADATA_PRELUDE_BYTES,
-    MAX_STREAM_CONTAINER_BYTES, NoncePrefix, canonical_generation_object_key,
+    MAX_GENERATION_METADATA_PRELUDE_BYTES, MAX_STREAM_CONTAINER_BYTES,
+    canonical_generation_object_key,
     inspect_generation_metadata_prelude,
 };
 use profile_platform_primitives::{
@@ -47,7 +44,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 static REQUEST_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 const MAX_SEALING_MATERIAL_RESPONSE_BYTES: usize = 1_024;
 const MAX_REOPEN_DOWNLOAD_CAPABILITY_RESPONSE_BYTES: usize = 8_192;
-const MAX_REOPEN_OPENING_MATERIAL_RESPONSE_BYTES: usize = 1_024;
 const MAX_SIGNED_GENERATION_DOWNLOAD_URL_BYTES: usize = 4_096;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -699,34 +695,34 @@ where
     }
 }
 
-impl<T> GenerationSealingMaterialPort for ControlPlaneCoordinator<T>
+impl<T> GenerationWriteAdmissionPort for ControlPlaneCoordinator<T>
 where
     T: MachineHttpPort,
 {
     type Error = ShippingControlPlaneError;
 
-    fn classify_error(error: &Self::Error) -> SealingMaterialFailure {
+    fn classify_error(error: &Self::Error) -> WriteAdmissionFailure {
         match error {
-            ShippingControlPlaneError::Transport => SealingMaterialFailure::Transport,
+            ShippingControlPlaneError::Transport => WriteAdmissionFailure::Transport,
             ShippingControlPlaneError::HttpServerUncertain => {
-                SealingMaterialFailure::ServerUncertain
+                WriteAdmissionFailure::ServerUncertain
             }
             ShippingControlPlaneError::HttpStatus
-            | ShippingControlPlaneError::LaunchLeaseConflict => SealingMaterialFailure::Rejected,
+            | ShippingControlPlaneError::LaunchLeaseConflict => WriteAdmissionFailure::Rejected,
             ShippingControlPlaneError::InvalidResponse | ShippingControlPlaneError::Clock => {
-                SealingMaterialFailure::Unavailable
+                WriteAdmissionFailure::Unavailable
             }
         }
     }
 
-    fn material_for(
+    fn admit_write(
         &mut self,
         tenant_id: &TenantId,
         profile_id: &ProfileId,
         base_generation_id: &GenerationId,
         generation_id: &GenerationId,
         plaintext_digest: [u8; 32],
-    ) -> Result<GenerationSealingMaterial, Self::Error> {
+    ) -> Result<GenerationWriteAdmission, Self::Error> {
         if base_generation_id == generation_id {
             return Err(Self::Error::InvalidResponse);
         }
@@ -736,7 +732,7 @@ where
             .filter(|cursor| cursor.tenant_id == *tenant_id && cursor.profile_id == *profile_id)
             .cloned()
             .ok_or(Self::Error::InvalidResponse)?;
-        let request = BridgeGenerationSealingMaterialRequest::new(
+        let request = BridgeGenerationWriteAdmissionRequest::new(
             base_generation_id.as_str(),
             generation_id.as_str(),
             encode_lower_hex(&plaintext_digest),
@@ -750,13 +746,13 @@ where
             .transport
             .request(
                 MachineHttpMethod::PostJson,
-                &generation_sealing_material_path(tenant_id, profile_id),
+                &generation_write_admission_path(tenant_id, profile_id),
                 &correlation_id,
                 Some(&body),
             )
             .map_err(|_| Self::Error::Transport);
         body.fill(0);
-        sealing_material_from_response(response?)
+        write_admission_from_response(response?)
     }
 }
 
@@ -902,86 +898,6 @@ where
         ))
     }
 
-    fn opening_reopen_for_purpose(
-        &mut self,
-        tenant_id: &TenantId,
-        profile_id: &ProfileId,
-        metadata_prelude: &[u8],
-        historical: bool,
-    ) -> Result<GenerationDek, ShippingControlPlaneError> {
-        if self.local_current_restore && historical {
-            return Err(ShippingControlPlaneError::InvalidResponse);
-        }
-        if !self.local_current_restore {
-            self.exact_reopen_cursor(tenant_id, profile_id)?;
-        }
-        if metadata_prelude.is_empty()
-            || metadata_prelude.len() > MAX_GENERATION_METADATA_PRELUDE_BYTES
-        {
-            return Err(ShippingControlPlaneError::InvalidResponse);
-        }
-        let inspected = inspect_generation_metadata_prelude(metadata_prelude)
-            .map_err(|_| ShippingControlPlaneError::InvalidResponse)?;
-        if inspected.prelude_bytes() != metadata_prelude.len()
-            || inspected.metadata().tenant_id() != tenant_id
-            || inspected.metadata().profile_id() != profile_id
-            || inspected.metadata().object_key()
-                != canonical_generation_object_key(
-                    tenant_id,
-                    profile_id,
-                    inspected.metadata().generation_id(),
-                )
-        {
-            return Err(ShippingControlPlaneError::InvalidResponse);
-        }
-
-        let request = if self.local_current_restore {
-            BridgeGenerationOpeningMaterialRequest::local_restore(encode_lower_hex(
-                metadata_prelude,
-            ))
-        } else {
-            let cursor = self.exact_reopen_cursor(tenant_id, profile_id)?;
-            BridgeGenerationOpeningMaterialRequest::new(
-                encode_lower_hex(metadata_prelude),
-                cursor.session_id.as_str(),
-                cursor.fencing_token.as_str(),
-                cursor.epoch,
-            )
-        };
-        let mut body =
-            serde_json::to_vec(&request).map_err(|_| ShippingControlPlaneError::InvalidResponse)?;
-        let correlation_id = next_correlation_id()?;
-        let response = self
-            .transport
-            .request(
-                MachineHttpMethod::PostJson,
-                &generation_reopen_path(
-                    tenant_id,
-                    profile_id,
-                    if historical {
-                        BRIDGE_PROFILE_GENERATION_PREDECESSOR_OPENING_PATH_TEMPLATE
-                    } else {
-                        BRIDGE_PROFILE_GENERATION_OPENING_MATERIAL_PATH_TEMPLATE
-                    },
-                ),
-                &correlation_id,
-                Some(&body),
-            )
-            .map_err(|_| ShippingControlPlaneError::Transport);
-        body.fill(0);
-        let response = decode_reopen_opening_material_response(response?)?;
-        let (key_id, dek_hex) = response.into_parts();
-        let key_id =
-            KeyId::parse(key_id).map_err(|_| ShippingControlPlaneError::InvalidResponse)?;
-        GenerationRootKeyVersion::from_key_id(&key_id)
-            .map_err(|_| ShippingControlPlaneError::InvalidResponse)?;
-        if &key_id != inspected.metadata().key_id() {
-            return Err(ShippingControlPlaneError::InvalidResponse);
-        }
-        let dek = decode_secret_dek(dek_hex.as_str())
-            .ok_or(ShippingControlPlaneError::InvalidResponse)?;
-        Ok(GenerationDek::new(key_id, dek.0))
-    }
 }
 
 impl<T> GenerationReopenControlPort for ControlPlaneCoordinator<T>
@@ -998,31 +914,12 @@ where
         self.download_reopen_for_purpose(tenant_id, profile_id, false)
     }
 
-    fn opening_material(
-        &mut self,
-        tenant_id: &TenantId,
-        profile_id: &ProfileId,
-        metadata_prelude: &[u8],
-    ) -> Result<GenerationDek, Self::Error> {
-        self.opening_reopen_for_purpose(tenant_id, profile_id, metadata_prelude, false)
-    }
-
     fn verified_predecessor_capability(
         &mut self,
         tenant_id: &TenantId,
         profile_id: &ProfileId,
     ) -> Result<Option<GenerationDownloadCapability>, Self::Error> {
         self.download_reopen_for_purpose(tenant_id, profile_id, true)
-            .map(Some)
-    }
-
-    fn verified_predecessor_opening_material(
-        &mut self,
-        tenant_id: &TenantId,
-        profile_id: &ProfileId,
-        metadata_prelude: &[u8],
-    ) -> Result<Option<GenerationDek>, Self::Error> {
-        self.opening_reopen_for_purpose(tenant_id, profile_id, metadata_prelude, true)
             .map(Some)
     }
 
@@ -1192,25 +1089,25 @@ impl<T: MachineHttpPort> ProfileCoordinatorRuntimePort for SharedControlPlaneCoo
 }
 
 #[cfg(any(windows, test))]
-impl<T: MachineHttpPort> GenerationSealingMaterialPort for SharedControlPlaneCoordinator<T> {
+impl<T: MachineHttpPort> GenerationWriteAdmissionPort for SharedControlPlaneCoordinator<T> {
     type Error = ShippingControlPlaneError;
 
-    fn classify_error(error: &Self::Error) -> SealingMaterialFailure {
-        <ControlPlaneCoordinator<T> as GenerationSealingMaterialPort>::classify_error(error)
+    fn classify_error(error: &Self::Error) -> WriteAdmissionFailure {
+        <ControlPlaneCoordinator<T> as GenerationWriteAdmissionPort>::classify_error(error)
     }
 
-    fn material_for(
+    fn admit_write(
         &mut self,
         tenant_id: &TenantId,
         profile_id: &ProfileId,
         base_generation_id: &GenerationId,
         generation_id: &GenerationId,
         plaintext_digest: [u8; 32],
-    ) -> Result<GenerationSealingMaterial, Self::Error> {
+    ) -> Result<GenerationWriteAdmission, Self::Error> {
         self.inner
             .lock()
             .map_err(|_| Self::Error::InvalidResponse)?
-            .material_for(
+            .admit_write(
                 tenant_id,
                 profile_id,
                 base_generation_id,
@@ -1235,18 +1132,6 @@ impl<T: MachineHttpPort> GenerationReopenControlPort for SharedControlPlaneCoord
             .download_capability(tenant_id, profile_id)
     }
 
-    fn opening_material(
-        &mut self,
-        tenant_id: &TenantId,
-        profile_id: &ProfileId,
-        metadata_prelude: &[u8],
-    ) -> Result<GenerationDek, Self::Error> {
-        self.inner
-            .lock()
-            .map_err(|_| Self::Error::InvalidResponse)?
-            .opening_material(tenant_id, profile_id, metadata_prelude)
-    }
-
     fn verified_predecessor_capability(
         &mut self,
         tenant_id: &TenantId,
@@ -1256,18 +1141,6 @@ impl<T: MachineHttpPort> GenerationReopenControlPort for SharedControlPlaneCoord
             .lock()
             .map_err(|_| Self::Error::InvalidResponse)?
             .verified_predecessor_capability(tenant_id, profile_id)
-    }
-
-    fn verified_predecessor_opening_material(
-        &mut self,
-        tenant_id: &TenantId,
-        profile_id: &ProfileId,
-        metadata_prelude: &[u8],
-    ) -> Result<Option<GenerationDek>, Self::Error> {
-        self.inner
-            .lock()
-            .map_err(|_| Self::Error::InvalidResponse)?
-            .verified_predecessor_opening_material(tenant_id, profile_id, metadata_prelude)
     }
 
     fn certify_verified_predecessor_working(
@@ -1297,17 +1170,9 @@ impl<T: MachineHttpPort> GenerationReopenControlPort for SharedControlPlaneCoord
     }
 }
 
-struct SecretDek([u8; 32]);
-
-impl Drop for SecretDek {
-    fn drop(&mut self) {
-        self.0.fill(0);
-    }
-}
-
-fn decode_sealing_material_response(
+fn decode_write_admission_response(
     mut response: MachineHttpResponse,
-) -> Result<BridgeGenerationSealingMaterialResponse, ShippingControlPlaneError> {
+) -> Result<BridgeGenerationWriteAdmissionResponse, ShippingControlPlaneError> {
     if !(200..=299).contains(&response.status()) {
         // A 408, throttle or 5xx from this state-changing sealing endpoint
         // cannot prove the material request had no effect. Do not pretend it
@@ -1324,7 +1189,7 @@ fn decode_sealing_material_response(
         response.body.fill(0);
         return Err(ShippingControlPlaneError::InvalidResponse);
     }
-    let decoded = serde_json::from_slice::<BridgeGenerationSealingMaterialResponse>(&response.body);
+    let decoded = serde_json::from_slice::<BridgeGenerationWriteAdmissionResponse>(&response.body);
     response.body.fill(0);
     decoded.map_err(|_| ShippingControlPlaneError::InvalidResponse)
 }
@@ -1409,28 +1274,6 @@ fn decode_reopen_download_capability_response(
         serde_json::from_slice::<BridgeGenerationDownloadCapabilityResponse>(&response.body);
     response.body.fill(0);
     decoded.map_err(|_| ShippingControlPlaneError::InvalidResponse)
-}
-
-fn decode_reopen_opening_material_response(
-    mut response: MachineHttpResponse,
-) -> Result<BridgeGenerationOpeningMaterialResponse, ShippingControlPlaneError> {
-    if !(200..=299).contains(&response.status()) {
-        let reason = classify_read_only_reopen_http_status(response.status());
-        response.body.fill(0);
-        return Err(reason);
-    }
-    if response.body.is_empty() || response.body.len() > MAX_REOPEN_OPENING_MATERIAL_RESPONSE_BYTES
-    {
-        response.body.fill(0);
-        return Err(ShippingControlPlaneError::InvalidResponse);
-    }
-    let decoded = serde_json::from_slice::<BridgeGenerationOpeningMaterialResponse>(&response.body);
-    response.body.fill(0);
-    decoded.map_err(|_| ShippingControlPlaneError::InvalidResponse)
-}
-
-fn decode_secret_dek(value: &str) -> Option<SecretDek> {
-    decode_lower_hex::<32>(value).map(SecretDek)
 }
 
 fn decode_lower_hex<const N: usize>(value: &str) -> Option<[u8; N]> {
@@ -1669,8 +1512,8 @@ fn coordinator_path(tenant_id: &TenantId, profile_id: &ProfileId) -> String {
         .replace("{profileId}", profile_id.as_str())
 }
 
-fn generation_sealing_material_path(tenant_id: &TenantId, profile_id: &ProfileId) -> String {
-    BRIDGE_GENERATION_SEALING_MATERIAL_PATH_TEMPLATE
+fn generation_write_admission_path(tenant_id: &TenantId, profile_id: &ProfileId) -> String {
+    BRIDGE_GENERATION_WRITE_ADMISSION_PATH_TEMPLATE
         .replace("{tenantId}", tenant_id.as_str())
         .replace("{profileId}", profile_id.as_str())
 }
@@ -1706,26 +1549,14 @@ fn next_idempotency_key() -> Result<IdempotencyKey, ShippingControlPlaneError> {
     IdempotencyKey::parse(unique_value("idem")?).map_err(|_| ShippingControlPlaneError::Clock)
 }
 
-pub(crate) fn sealing_material_from_response(
+pub(crate) fn write_admission_from_response(
     response: MachineHttpResponse,
-) -> Result<GenerationSealingMaterial, ShippingControlPlaneError> {
-    let response = decode_sealing_material_response(response)?;
-    let (key_id, dek_hex, nonce_prefix_hex, chunk_size) = response.into_parts();
-    if chunk_size != GENERATION_SEALING_CHUNK_BYTES {
+) -> Result<GenerationWriteAdmission, ShippingControlPlaneError> {
+    let response = decode_write_admission_response(response)?;
+    if !response.admitted() {
         return Err(ShippingControlPlaneError::InvalidResponse);
     }
-    let key_id = KeyId::parse(key_id).map_err(|_| ShippingControlPlaneError::InvalidResponse)?;
-    GenerationRootKeyVersion::from_key_id(&key_id)
-        .map_err(|_| ShippingControlPlaneError::InvalidResponse)?;
-    let dek =
-        decode_secret_dek(dek_hex.as_str()).ok_or(ShippingControlPlaneError::InvalidResponse)?;
-    let nonce_prefix = decode_lower_hex::<16>(&nonce_prefix_hex)
-        .ok_or(ShippingControlPlaneError::InvalidResponse)?;
-    Ok(GenerationSealingMaterial::new(
-        GenerationDek::new(key_id, dek.0),
-        NoncePrefix::new(nonce_prefix),
-        chunk_size,
-    ))
+    Ok(GenerationWriteAdmission::new())
 }
 
 #[cfg(test)]
@@ -1737,7 +1568,7 @@ mod tests {
         lease_timing, safe_machine_problem_code, valid_signed_r2_get_url,
         validate_active_projection, validate_snapshot,
     };
-    use crate::dirty_generation::GenerationSealingMaterialPort;
+    use crate::dirty_generation::GenerationWriteAdmissionPort;
     use crate::generation_reopen::GenerationReopenControlPort;
     use crate::operator_flow::EnrollmentPort;
     use application_ports::{ProfileCoordinatorPort, ProfileCoordinatorRuntimePort};
@@ -1747,9 +1578,9 @@ mod tests {
         CoordinatorProjectionDto, CoordinatorReleaseDispositionDto, CoordinatorResponseDto,
         CoordinatorStatusDto,
     };
-    use control_plane_contract::generation_key_api::{
-        BRIDGE_GENERATION_SEALING_MATERIAL_PATH_TEMPLATE, BridgeGenerationSealingMaterialRequest,
-        BridgeGenerationSealingMaterialResponse, GENERATION_SEALING_CHUNK_BYTES,
+    use control_plane_contract::generation_admission_api::{
+        BRIDGE_GENERATION_WRITE_ADMISSION_PATH_TEMPLATE, BridgeGenerationWriteAdmissionRequest,
+        BridgeGenerationWriteAdmissionResponse,
     };
     use control_plane_contract::generation_reopen_api::{
         BRIDGE_PROFILE_GENERATION_DOWNLOAD_CAPABILITY_PATH_TEMPLATE,
@@ -1788,10 +1619,10 @@ mod tests {
 
     #[test]
     fn sealing_http_status_distinguishes_uncertain_server_effect_from_acl_denial() {
-        use super::decode_sealing_material_response;
+        use super::decode_write_admission_response;
         for status in [408, 429, 500, 502, 503] {
             assert!(matches!(
-                decode_sealing_material_response(MachineHttpResponse::new(
+                decode_write_admission_response(MachineHttpResponse::new(
                     status,
                     b"secret-payload-to-zeroize".to_vec()
                 )),
@@ -1800,7 +1631,7 @@ mod tests {
         }
         for status in [400, 401, 403, 404, 409, 422] {
             assert!(matches!(
-                decode_sealing_material_response(MachineHttpResponse::new(status, Vec::new())),
+                decode_write_admission_response(MachineHttpResponse::new(status, Vec::new())),
                 Err(ShippingControlPlaneError::HttpStatus)
             ));
         }
@@ -1808,7 +1639,7 @@ mod tests {
 
     #[test]
     fn shared_sealing_owner_preserves_transport_and_rejection_provenance() {
-        use crate::dirty_generation::SealingMaterialFailure as Cause;
+        use crate::dirty_generation::WriteAdmissionFailure as Cause;
         use ShippingControlPlaneError as Error;
         for (error, expected) in [
             (Error::Transport, Cause::Transport),
@@ -1819,12 +1650,12 @@ mod tests {
             (Error::Clock, Cause::Unavailable),
         ] {
             assert_eq!(
-                <ControlPlaneCoordinator<SealingMachineHttp> as GenerationSealingMaterialPort>::
+                <ControlPlaneCoordinator<SealingMachineHttp> as GenerationWriteAdmissionPort>::
                     classify_error(&error),
                 expected
             );
             assert_eq!(
-                <SharedControlPlaneCoordinator<SealingMachineHttp> as GenerationSealingMaterialPort>::
+                <SharedControlPlaneCoordinator<SealingMachineHttp> as GenerationWriteAdmissionPort>::
                     classify_error(&error),
                 expected,
                 "the production shared Coordinator must not erase transport evidence"
@@ -2489,7 +2320,7 @@ mod tests {
 
         fn request_material(&mut self) -> Result<(), ShippingControlPlaneError> {
             self.coordinator
-                .material_for(
+                .admit_write(
                     &self.tenant_id,
                     &self.profile_id,
                     &self.base_generation_id,
@@ -2842,12 +2673,7 @@ mod tests {
     #[test]
     fn sealing_material_uses_live_cursor_authority_and_canonical_route()
     -> Result<(), Box<dyn std::error::Error>> {
-        let response = BridgeGenerationSealingMaterialResponse::new(
-            "profile-generation-root-v1-2",
-            "ab".repeat(32),
-            "cd".repeat(16),
-            GENERATION_SEALING_CHUNK_BYTES,
-        );
+        let response = BridgeGenerationWriteAdmissionResponse::new();
         let mut fixture = SealingFixture::new(MachineHttpResponse::new(
             200,
             serde_json::to_vec(&response)?,
@@ -2857,11 +2683,11 @@ mod tests {
         assert_eq!(fixture.coordinator.transport.requests.len(), 1);
         let (method, path, body) = &fixture.coordinator.transport.requests[0];
         assert_eq!(*method, MachineHttpMethod::PostJson);
-        let expected_path = BRIDGE_GENERATION_SEALING_MATERIAL_PATH_TEMPLATE
+        let expected_path = BRIDGE_GENERATION_WRITE_ADMISSION_PATH_TEMPLATE
             .replace("{tenantId}", fixture.tenant_id.as_str())
             .replace("{profileId}", fixture.profile_id.as_str());
         assert_eq!(path, &expected_path);
-        let request = serde_json::from_slice::<BridgeGenerationSealingMaterialRequest>(body)?;
+        let request = serde_json::from_slice::<BridgeGenerationWriteAdmissionRequest>(body)?;
         assert_eq!(
             request.base_generation_id(),
             fixture.base_generation_id.as_str()
@@ -2898,7 +2724,7 @@ mod tests {
         let mut coordinator = ControlPlaneCoordinator::new(SealingMachineHttp::default());
         assert_eq!(
             coordinator
-                .material_for(
+                .admit_write(
                     &tenant_id,
                     &profile_id,
                     &base_generation_id,
@@ -2913,34 +2739,14 @@ mod tests {
     }
 
     #[test]
-    fn sealing_material_rejects_noncanonical_or_oversized_secret_response()
+    fn write_admission_rejects_denials_secrets_and_oversized_responses()
     -> Result<(), Box<dyn std::error::Error>> {
         let malformed = [
-            serde_json::to_vec(&BridgeGenerationSealingMaterialResponse::new(
-                "profile-generation-root-v1-02",
-                "ab".repeat(32),
-                "cd".repeat(16),
-                GENERATION_SEALING_CHUNK_BYTES,
-            ))?,
-            serde_json::to_vec(&BridgeGenerationSealingMaterialResponse::new(
-                "profile-generation-root-v1-2",
-                "AB".repeat(32),
-                "cd".repeat(16),
-                GENERATION_SEALING_CHUNK_BYTES,
-            ))?,
-            serde_json::to_vec(&BridgeGenerationSealingMaterialResponse::new(
-                "profile-generation-root-v1-2",
-                "ab".repeat(32),
-                "CD".repeat(16),
-                GENERATION_SEALING_CHUNK_BYTES,
-            ))?,
-            serde_json::to_vec(&BridgeGenerationSealingMaterialResponse::new(
-                "profile-generation-root-v1-2",
-                "ab".repeat(32),
-                "cd".repeat(16),
-                1,
-            ))?,
-            br#"{"keyId":"profile-generation-root-v1-2","dekHex":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","noncePrefixHex":"cccccccccccccccccccccccccccccccc","chunkSize":65536,"unexpected":true}"#.to_vec(),
+            br#"{"admitted":false}"#.to_vec(),
+            br#"{"admitted":true,"dekHex":"secret"}"#.to_vec(),
+            br#"{"admitted":true,"noncePrefixHex":"secret"}"#.to_vec(),
+            br#"{"admitted":"yes"}"#.to_vec(),
+            br#"{}"#.to_vec(),
             vec![b'x'; MAX_SEALING_MATERIAL_RESPONSE_BYTES + 1],
         ];
         for body in malformed {
@@ -2985,14 +2791,6 @@ mod tests {
                     .coordinator
                     .download_capability(&fixture.tenant_id, &fixture.profile_id)
                     .err(),
-                Some(expected)
-            );
-            assert_eq!(
-                super::decode_reopen_opening_material_response(MachineHttpResponse::new(
-                    status,
-                    b"opaque-untrusted-body".to_vec()
-                ))
-                .err(),
                 Some(expected)
             );
             // This classification cannot retry the read or mint another claim.

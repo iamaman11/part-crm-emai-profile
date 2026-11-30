@@ -56,7 +56,7 @@ mod tests {
     use super::*;
     use crate::browser_mail_query::BrowserMailExecutionProof;
     use crate::dirty_generation::{
-        GenerationSealingMaterial, GenerationSealingMaterialPort,
+        GenerationWriteAdmission, GenerationWriteAdmissionPort,
         prepare_dirty_generation_candidate,
     };
     use crate::dirty_generation_finalize::{
@@ -71,7 +71,6 @@ mod tests {
         ImmutableGenerationObject,
     };
     use application_ports::generations::GenerationPortError;
-    use encrypted_generation_domain::{GenerationDek, KeyId, NoncePrefix};
     use profile_platform_primitives::{
         DeviceId, FencingToken, GenerationId, MailboxBindingId, ProfileId, SessionId, TenantId,
         TenantScope,
@@ -97,25 +96,18 @@ mod tests {
 
     struct Keys;
 
-    impl GenerationSealingMaterialPort for Keys {
+    impl GenerationWriteAdmissionPort for Keys {
         type Error = ();
 
-        fn material_for(
+        fn admit_write(
             &mut self,
             _tenant_id: &TenantId,
             _profile_id: &ProfileId,
             _base_generation_id: &GenerationId,
             _generation_id: &GenerationId,
             _plaintext_digest: [u8; 32],
-        ) -> Result<GenerationSealingMaterial, Self::Error> {
-            Ok(GenerationSealingMaterial::new(
-                GenerationDek::new(
-                    KeyId::parse("key_dirty_local_commit_01").map_err(|_| ())?,
-                    [9; 32],
-                ),
-                NoncePrefix::new([10; 16]),
-                4096,
-            ))
+        ) -> Result<GenerationWriteAdmission, Self::Error> {
+            Ok(GenerationWriteAdmission::new())
         }
     }
 

@@ -12,7 +12,7 @@ use crate::local_profile::{
 #[cfg(test)]
 use crate::runtime_bundle::{ApprovedRuntimeBundle, RuntimeBundleSelectionPort};
 use crate::shipping_control_plane::{
-    MachineHttpMethod, MachineHttpPort, MachineHttpResponse, sealing_material_from_response,
+    MachineHttpMethod, MachineHttpPort, MachineHttpResponse, write_admission_from_response,
 };
 #[cfg(test)]
 use crate::shipping_generation_save::SignedGenerationObjectPutPort;
@@ -96,7 +96,7 @@ pub enum InitialProfileError {
     RuntimeBundle,
     Runtime,
     Snapshot,
-    Encryption,
+    ContainerWrite,
     Upload,
     Commit,
     SavedRecovery,
@@ -114,7 +114,7 @@ impl core::fmt::Display for InitialProfileError {
             }
             Self::RuntimeBundle | Self::Runtime => "installed runtime is unavailable",
             Self::Snapshot => "closed local snapshot could not be verified",
-            Self::Encryption => "generation encryption could not be verified",
+            Self::ContainerWrite => "generation encryption could not be verified",
             Self::Upload => "cloud object upload was not confirmed",
             Self::Commit => "cloud CURRENT Commit was not confirmed",
             Self::SavedRecovery => "cloud Commit may have succeeded; preserve local dirty evidence",
@@ -485,16 +485,16 @@ pub fn sync_closed_local_draft<T: MachineHttpPort, U: SignedGenerationObjectStre
             && expected_profile_version == intent.expected_version => {}
         _ => return Err(InitialProfileError::Authorization),
     }
-    let material = sealing_material_from_response(post(
+    let material = write_admission_from_response(post(
         transport,
         &path,
-        &Request::SealingMaterial {
+        &Request::WriteAdmission {
             generation_id: generation.as_str().to_owned(),
             expected_profile_version: intent.expected_version,
             plaintext_digest: hex(&digest),
         },
     )?)
-    .map_err(|_| InitialProfileError::Encryption)?;
+    .map_err(|_| InitialProfileError::ContainerWrite)?;
 
     // Re-acquire only while sealing the exact ORIGINAL closed folder;
     // network/Worker waits never hold the Firefox writer admission.
@@ -655,7 +655,7 @@ pub(crate) fn finish_pending_sync_under_writer(
     Ok(unchanged)
 }
 
-/// One existing Initial Generation encryption, signed R2 PUT and verified
+/// One existing Initial Generation SHA-256 container, signed R2 PUT and verified
 /// Worker Commit owner. Both the legacy initial adapter and the new closed
 /// local DRAFT use it; no second backup format, protocol or cloud writer.
 #[cfg(test)]
@@ -678,28 +678,25 @@ fn seal_upload_commit_initial<T: MachineHttpPort, U: SignedGenerationObjectPutPo
     #[cfg(windows)]
     let sealing_started = std::time::Instant::now();
     let digest = PlaintextDigest::calculate(plaintext).bytes();
-    let material = sealing_material_from_response(post(
+    let material = write_admission_from_response(post(
         transport,
         &path,
-        &Request::SealingMaterial {
+        &Request::WriteAdmission {
             generation_id: generation_id.clone(),
             expected_profile_version,
             plaintext_digest: hex(&digest),
         },
     )?)
-    .map_err(|_| InitialProfileError::Encryption)?;
-    let (dek, nonce_prefix, chunk_size) = material.into_parts();
+    .map_err(|_| InitialProfileError::ContainerWrite)?;
+    let _admitted = material;
     // First generation has no base. Never fabricate a source generation or container digest.
     let metadata = GenerationMetadata::for_plaintext(
         GenerationIdentity::new(tenant.clone(), profile.clone(), generation.clone(), None),
-        dek.key_id().clone(),
-        nonce_prefix,
-        chunk_size,
         plaintext,
     )
-    .map_err(|_| InitialProfileError::Encryption)?;
-    let sealed =
-        seal_generation(&metadata, &dek, plaintext).map_err(|_| InitialProfileError::Encryption)?;
+    .map_err(|_| InitialProfileError::ContainerWrite)?;
+    let sealed = seal_generation(&metadata, plaintext)
+        .map_err(|_| InitialProfileError::ContainerWrite)?;
     if PlaintextDigest::calculate(plaintext).bytes() != digest {
         return Err(InitialProfileError::Snapshot);
     }
@@ -716,7 +713,7 @@ fn seal_upload_commit_initial<T: MachineHttpPort, U: SignedGenerationObjectPutPo
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
     let container_bytes =
-        u64::try_from(sealed.container().len()).map_err(|_| InitialProfileError::Encryption)?;
+        u64::try_from(sealed.container().len()).map_err(|_| InitialProfileError::ContainerWrite)?;
     #[cfg(windows)]
     eprintln!(
         "bridge_initial_phase name=snapshot_and_seal elapsed_ms={}",
@@ -922,9 +919,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         use crate::shipping_control_plane::MachineHttpResponse;
         use crate::shipping_generation_save::SignedGenerationUploadCapability;
-        use control_plane_contract::generation_key_api::{
-            BridgeGenerationSealingMaterialResponse, GENERATION_SEALING_CHUNK_BYTES,
-        };
+        use control_plane_contract::generation_admission_api::BridgeGenerationWriteAdmissionResponse;
         use control_plane_contract::profile_generation_api::BridgeGenerationUploadCapabilityResponse;
         use profile_platform_primitives::TenantScope;
         struct VerifiedTransport {
@@ -952,14 +947,9 @@ mod tests {
                             "expectedProfileVersion": expected_profile_version,
                         })
                     }
-                    Request::SealingMaterial { .. } => {
+                    Request::WriteAdmission { .. } => {
                         self.operations.push("seal");
-                        serde_json::to_value(BridgeGenerationSealingMaterialResponse::new(
-                            "profile-generation-root-v1-7",
-                            "37".repeat(32),
-                            "71".repeat(16),
-                            GENERATION_SEALING_CHUNK_BYTES,
-                        ))
+                        serde_json::to_value(BridgeGenerationWriteAdmissionResponse::new())
                         .map_err(|_| ())?
                     }
                     Request::UploadCapability { .. } => {
@@ -1281,9 +1271,7 @@ mod tests {
         use crate::shipping_control_plane::MachineHttpResponse;
         use crate::shipping_generation_save::SignedGenerationUploadCapability;
         use crate::test_support::browser_identity_fixture;
-        use control_plane_contract::generation_key_api::{
-            BridgeGenerationSealingMaterialResponse, GENERATION_SEALING_CHUNK_BYTES,
-        };
+        use control_plane_contract::generation_admission_api::BridgeGenerationWriteAdmissionResponse;
         use control_plane_contract::profile_generation_api::BridgeGenerationUploadCapabilityResponse;
         use profile_platform_primitives::{ActorId, TenantScope};
         use runtime_bundle_domain::{
@@ -1367,13 +1355,8 @@ mod tests {
                             "expectedProfileVersion": expected_profile_version,
                         })
                     }
-                    Request::SealingMaterial { .. } => {
-                        serde_json::to_value(BridgeGenerationSealingMaterialResponse::new(
-                            "profile-generation-root-v1-7",
-                            "37".repeat(32),
-                            "71".repeat(16),
-                            GENERATION_SEALING_CHUNK_BYTES,
-                        ))
+                    Request::WriteAdmission { .. } => {
+                        serde_json::to_value(BridgeGenerationWriteAdmissionResponse::new())
                         .map_err(|_| ())?
                     }
                     Request::UploadCapability { .. } => {

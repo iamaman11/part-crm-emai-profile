@@ -1,6 +1,89 @@
 # Encrypted Cloud Generations Boundary
 
-**Status:** Repository Step 9 implementation candidate  
+> Historical BPGC0001 contract. Profile generations are transitioning to
+> BPGC0002 (R2 server-side encryption + TLS + SHA-256). The old binary format
+> cannot be opened by a BPGC0002-only client. This is a **breaking change**;
+> existing STAGING generations are test data and are not silently converted or
+> deleted. The deployed Worker and installed Windows Release remain unchanged
+> until a separately authorized coordinated rollout.
+
+## BPGC0002 change envelope (Issue #870, owner decision 2026-11-30)
+
+- **Concern:** remove application AEAD from immutable profile generations in a
+  single Rust/Worker format cutover.
+- **Failed scenario / required capability:** measured test-runner cold Restore
+  has a 77.65 s combined AEAD/read/write phase; native release latency remains
+  unproven. Owner accepts R2/TLS confidentiality semantics instead of client
+  envelope encryption.
+- **Natural semantic owner:** existing generation container domain, Rust
+  Bridge Save/Restore, Worker profile-generation ingress, D1/R2 adapters.
+- **Current duplicate/predecessor:** XChaCha20-Poly1305 BPGC0001,
+  generation root keyring and DEK/nonce issuance routes.
+- **Target dependency direction:** application use cases -> typed domain/ports
+  -> Windows/Worker/D1/R2 adapters; no second Sync, cleaner or server.
+- **Changed public contracts:** distinct BPGC0002 bytes and metadata,
+  SHA-256 whole-object/decoded-snapshot checks, strict size and EOF checks.
+- **Breaking change:** YES. BPGC0001 CURRENT is not readable in v2-only
+  code. Fail as unsupported, never silently interpret old encrypted bytes.
+- **Capability lifecycle/profile impact:** NONE to role or capability
+  selection; effective release/artifact and data-security contract do change.
+- **Selected profile/effective set disposition:** no capability/effective-set
+  promotion; test STAGING remains NO-GO, Production untouched.
+- **Data migration:** none implicit. Preserve old objects/local Firefox files
+  intact; any selected one-time migration/retirement requires a separately
+  authorized, exact source/target transaction.
+- **Provider mutation:** NONE in this source transaction; new exact manifest,
+  approval and pre-state read required before STAGING deploy/Save/DELETE.
+- **Files/mechanisms to delete:** crypto generation container, DEK/nonce
+  issuance/derivation/keyring binding and obsolete dependent gates/fixtures.
+- **Explicit non-goals:** change native Camoufox fingerprint, delete cookies,
+  IndexedDB or extensions; weaken ACL/CAS; introduce fallback or daemon.
+- **Positive acceptance:** exact-HEAD required CI, immutable exact-object
+  SHA-256, typed metadata/identity bounds, correct native snapshot proof.
+- **Negative acceptance:** wrong identity, stale CURRENT/fence, changed
+  bytes/digest/size, truncation, trailing bytes or an unsupported legacy
+  container all fail closed before local publication.
+- **Rollback/recovery impact:** no automatic rollback path; preserve existing
+  installed Release/Worker and old R2 objects until authorized cutover.
+
+**Security tradeoff:** SHA-256 detects changes relative to a trusted D1/R2
+descriptor; it is not encryption or an authentication code. Anyone possessing
+an unexpired R2 signed GET can read profile contents. R2 at-rest encryption
+protects its storage media, TLS protects transmission, and Worker ACL+D1 CAS
+govern identity and pointer mutation; none supplies end-to-end secrecy.
+
+## BPGC0002 normative profile-generation object
+
+For new generations, the exact binary framing is:
+
+```text
+magic                 8 bytes = "BPGC0002"
+metadata_length       u32 big-endian, 1..4096
+metadata              canonical metadata
+payload               exact raw BPGW snapshot bytes (unencrypted by the app)
+EOF                   no appended bytes permitted
+```
+
+Canonical metadata: `container_version=2` (u16), `algorithm_id=2`
+(u16), length-prefixed tenant, profile and generation IDs, optional
+base-generation ID, `plaintext_size` (u64) and `plaintext_sha256` (32 bytes).
+No DEK, nonce, key ID, XChaCha cipher or per-chunk tag is present.
+
+Save checks the snapshot digest and exact length, obtains existing-Worker
+write admission under the live writer/fence, stores an immutable R2 object,
+and confirms exact descriptor/digest and CURRENT via existing D1 CAS.
+Restore independently downloads the exact CURRENT object into unpublished
+local staging, checks complete object SHA-256, canonical metadata, byte count,
+inner BPGW integrity, browser identity and strict EOF, then atomically
+publishes the native workspace. Unknown/legacy container versions fail closed.
+
+### Historical BPGC0001 design (inactive for this build)
+
+Everything below this heading describes the superseded Step 9 prototype and
+its encrypted binary format; its requirements must **not** be interpreted as
+runtime requirements for BPGC0002.
+
+**Status:** Repository Step 9 implementation candidate (historical)
 **Tracking issue:** #29  
 **Baseline:** `e596fbe5692aa5b020700e7462c608dd23bacc15`  
 **ADR-0006:** proposed; production cloud generations remain blocked

@@ -300,7 +300,6 @@ fn converged_staging_plan_is_no_change_and_preflight_ready()
     })?;
     assert!(result.ready, "staging blockers: {:?}", result.blockers);
     for credential in [
-        "PROFILE_GENERATION_ROOT_KEYRING",
         "PROFILE_LAUNCH_CLAIM_KEY",
     ] {
         let mut missing_credential = snapshot.clone();

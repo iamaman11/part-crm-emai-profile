@@ -5,7 +5,7 @@ use crate::capability_gate::RuntimeCapabilityContext;
 use crate::composition::{
     device_execution_preconditions, device_job_authorization,
     generation_download_capability_signer, generation_object_retention, generation_object_verifier,
-    generation_root_keyring, generation_upload_capability_signer,
+    generation_upload_capability_signer,
     profile_generation_successor_commit, profile_generation_successor_observer,
 };
 use application_ports::device_jobs::{DeviceJobAuthorizationPort, DeviceJobCapability};
@@ -32,13 +32,11 @@ use cloudflare_adapters::r2_generation_download_capability::{
 use cloudflare_adapters::r2_generation_upload_capability::{
     R2GenerationUploadCapabilityError, R2GenerationUploadSigningTime,
 };
-use control_plane_contract::generation_key_api::{
-    BridgeGenerationSealingMaterialRequest, BridgeGenerationSealingMaterialResponse,
-    GENERATION_SEALING_CHUNK_BYTES,
+use control_plane_contract::generation_admission_api::{
+    BridgeGenerationWriteAdmissionRequest, BridgeGenerationWriteAdmissionResponse,
 };
 use control_plane_contract::generation_reopen_api::{
     BridgeGenerationDownloadCapabilityRequest, BridgeGenerationDownloadCapabilityResponse,
-    BridgeGenerationOpeningMaterialRequest, BridgeGenerationOpeningMaterialResponse,
     GENERATION_DOWNLOAD_CAPABILITY_MAX_EXPIRES_SECONDS,
 };
 use control_plane_contract::profile_generation_api::{
@@ -70,14 +68,13 @@ type DownloadSigningTimeResult =
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum BridgeGenerationMachineOperation {
     Initialize,
-    SealingMaterial,
+    WriteAdmission,
     UploadCapability,
     Commit,
     Observe,
     RetryDecision,
     LocalUnsyncedRetryDecision,
     DownloadCapability,
-    OpeningMaterial,
     ColdCurrentRetirement,
     StagingLegacyRetirement,
 }
@@ -110,8 +107,8 @@ pub(crate) fn operation(path: &str, method: Method) -> Option<BridgeGenerationMa
             "profiles",
             _,
             "generation-successor",
-            "sealing-material",
-        ] => Some(BridgeGenerationMachineOperation::SealingMaterial),
+            "write-admission",
+        ] => Some(BridgeGenerationMachineOperation::WriteAdmission),
         [
             "bridge",
             "v1",
@@ -180,16 +177,6 @@ pub(crate) fn operation(path: &str, method: Method) -> Option<BridgeGenerationMa
             _,
             "profiles",
             _,
-            "generation-reopen",
-            "opening-material",
-        ] => Some(BridgeGenerationMachineOperation::OpeningMaterial),
-        [
-            "bridge",
-            "v1",
-            "tenants",
-            _,
-            "profiles",
-            _,
             "generation-successor",
             "cold-current-retirement",
         ] => Some(BridgeGenerationMachineOperation::ColdCurrentRetirement),
@@ -219,8 +206,8 @@ pub(crate) async fn dispatch_authorized(
     if operation == BridgeGenerationMachineOperation::Initialize {
         return initialization::dispatch(request, env, profile_id, actor, device_id, role).await;
     }
-    if operation == BridgeGenerationMachineOperation::SealingMaterial {
-        return dispatch_sealing_material(request, env, profile_id, actor, device_id).await;
+    if operation == BridgeGenerationMachineOperation::WriteAdmission {
+        return dispatch_write_admission(request, env, profile_id, actor, device_id).await;
     }
     if operation == BridgeGenerationMachineOperation::ColdCurrentRetirement {
         return dispatch_cold_current_retirement(request, env, profile_id, actor, device_id).await;
@@ -234,9 +221,6 @@ pub(crate) async fn dispatch_authorized(
     if operation == BridgeGenerationMachineOperation::DownloadCapability {
         return dispatch_download_capability(request, env, profile_id, actor, device_id, role)
             .await;
-    }
-    if operation == BridgeGenerationMachineOperation::OpeningMaterial {
-        return dispatch_opening_material(request, env, profile_id, actor, device_id, role).await;
     }
     if operation == BridgeGenerationMachineOperation::Observe {
         return dispatch_successor_observation(request, env, profile_id, actor, device_id).await;
@@ -345,9 +329,8 @@ pub(crate) async fn dispatch_authorized(
     let verifier = generation_object_verifier(env)?;
     match operation {
         BridgeGenerationMachineOperation::Initialize
-        | BridgeGenerationMachineOperation::SealingMaterial
+        | BridgeGenerationMachineOperation::WriteAdmission
         | BridgeGenerationMachineOperation::DownloadCapability
-        | BridgeGenerationMachineOperation::OpeningMaterial
         | BridgeGenerationMachineOperation::ColdCurrentRetirement
         | BridgeGenerationMachineOperation::StagingLegacyRetirement
         | BridgeGenerationMachineOperation::Observe
@@ -875,28 +858,6 @@ async fn dispatch_cold_current_retirement(
     {
         return verification_conflict(correlation);
     }
-    // The original BPGC key identity is governed by the same deployed
-    // generation root keyring used by CURRENT Restore; never trust a supplied
-    // key ID or nonce without deriving and comparing the authentic version.
-    let keyring = match generation_root_keyring(env) {
-        Ok(value) => value,
-        Err(_) => return integrity_failure(correlation),
-    };
-    let metadata = inspected.metadata();
-    let key = match keyring.derive_for_key_id(
-        metadata.key_id(),
-        actor.tenant_scope().tenant_id(),
-        profile_id,
-        &current_id,
-        metadata.plaintext_digest().bytes(),
-    ) {
-        Ok(value) => value,
-        Err(_) => return verification_conflict(correlation),
-    };
-    if key.key_id() != metadata.key_id() || key.nonce_prefix() != metadata.nonce_prefix() {
-        return integrity_failure(correlation);
-    }
-
     let journal = profile_generation_successor_observer(env)?;
     let actual_version = match journal
         .load_retention_profile_version(actor.tenant_scope(), profile_id, &current_id)
@@ -1190,87 +1151,6 @@ async fn dispatch_download_capability(
     ))
 }
 
-async fn dispatch_opening_material(
-    request: &mut Request,
-    env: &Env,
-    profile_id: &ProfileId,
-    actor: &ActorContext,
-    device_id: &DeviceId,
-    role: identity_access_domain::MembershipRole,
-) -> Result<Response> {
-    let body = match request
-        .json::<BridgeGenerationOpeningMaterialRequest>()
-        .await
-    {
-        Ok(value) => value,
-        Err(_) => return invalid_request(actor.correlation_id().as_str()),
-    };
-    let witness = match reopen_selection_witness(
-        body.coordinator_session_id(),
-        body.coordinator_fencing_token(),
-        body.coordinator_epoch(),
-        body.is_local_restore(),
-    ) {
-        Some(value) => value,
-        None => return invalid_request(actor.correlation_id().as_str()),
-    };
-    if witness.is_none() {
-        if let Some(denied) =
-            admit_explicit_local_current_restore(env, actor, role, profile_id, device_id).await?
-        {
-            return Ok(denied);
-        }
-    }
-    let prelude = match decode_bounded_lower_hex(
-        body.metadata_prelude_hex(),
-        MAX_GENERATION_METADATA_PRELUDE_BYTES,
-    ) {
-        Some(value) => value,
-        None => return invalid_request(actor.correlation_id().as_str()),
-    };
-    let inspected = match inspect_generation_metadata_prelude(&prelude) {
-        Ok(value) if value.prelude_bytes() == prelude.len() => value,
-        Ok(_) | Err(_) => return invalid_request(actor.correlation_id().as_str()),
-    };
-
-    let selected =
-        authoritative_reopen_descriptor(env, profile_id, actor, device_id, witness).await;
-    let (reference, descriptor) = match selected {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
-    if !opening_metadata_matches_descriptor(actor, profile_id, &descriptor, &inspected)
-        || descriptor.generation_id() != reference.generation_id()
-    {
-        return integrity_failure(actor.correlation_id().as_str());
-    }
-
-    let metadata = inspected.metadata();
-    let keyring = match generation_root_keyring(env) {
-        Ok(value) => value,
-        Err(_) => return integrity_failure(actor.correlation_id().as_str()),
-    };
-    let material = match keyring.derive_for_key_id(
-        metadata.key_id(),
-        actor.tenant_scope().tenant_id(),
-        profile_id,
-        descriptor.generation_id(),
-        metadata.plaintext_digest().bytes(),
-    ) {
-        Ok(value) => value,
-        Err(_) => return integrity_failure(actor.correlation_id().as_str()),
-    };
-    if material.key_id() != metadata.key_id() || material.nonce_prefix() != metadata.nonce_prefix()
-    {
-        return integrity_failure(actor.correlation_id().as_str());
-    }
-    let dek_secret = material.copy_dek_secret();
-    machine_json(&BridgeGenerationOpeningMaterialResponse::new(
-        material.key_id().as_str(),
-        lower_hex(&dek_secret[..]),
-    ))
-}
-
 async fn authoritative_reopen_descriptor(
     env: &Env,
     profile_id: &ProfileId,
@@ -1404,7 +1284,7 @@ fn opening_metadata_matches_descriptor(
         && lower_hex(&inspected.metadata_digest().bytes()) == descriptor.metadata_digest()
 }
 
-async fn dispatch_sealing_material(
+async fn dispatch_write_admission(
     request: &mut Request,
     env: &Env,
     profile_id: &ProfileId,
@@ -1412,7 +1292,7 @@ async fn dispatch_sealing_material(
     device_id: &DeviceId,
 ) -> Result<Response> {
     let body = match request
-        .json::<BridgeGenerationSealingMaterialRequest>()
+        .json::<BridgeGenerationWriteAdmissionRequest>()
         .await
     {
         Ok(value) => value,
@@ -1429,10 +1309,9 @@ async fn dispatch_sealing_material(
     if generation_id == base_generation_id || body.coordinator_epoch() == 0 {
         return invalid_request(actor.correlation_id().as_str());
     }
-    let plaintext_digest = match decode_lower_sha256(body.plaintext_digest()) {
-        Some(value) => value,
-        None => return invalid_request(actor.correlation_id().as_str()),
-    };
+    if decode_lower_sha256(body.plaintext_digest()).is_none() {
+        return invalid_request(actor.correlation_id().as_str());
+    }
     let session_id = match SessionId::parse(body.coordinator_session_id().to_owned()) {
         Ok(value) => value,
         Err(_) => return invalid_request(actor.correlation_id().as_str()),
@@ -1493,27 +1372,7 @@ async fn dispatch_sealing_material(
         return successor_failure(actor.correlation_id().as_str(), error.class());
     }
 
-    let keyring = match generation_root_keyring(env) {
-        Ok(value) => value,
-        Err(_) => return integrity_failure(actor.correlation_id().as_str()),
-    };
-    let material = match keyring.derive_active(
-        actor.tenant_scope().tenant_id(),
-        profile_id,
-        &generation_id,
-        plaintext_digest,
-    ) {
-        Ok(value) => value,
-        Err(_) => return integrity_failure(actor.correlation_id().as_str()),
-    };
-    let dek_secret = material.copy_dek_secret();
-    let nonce_prefix = material.nonce_prefix().bytes();
-    machine_json(&BridgeGenerationSealingMaterialResponse::new(
-        material.key_id().as_str(),
-        lower_hex(&dek_secret[..]),
-        lower_hex(&nonce_prefix),
-        GENERATION_SEALING_CHUNK_BYTES,
-    ))
+    machine_json(&BridgeGenerationWriteAdmissionResponse::new())
 }
 
 async fn device_authorized(
@@ -1778,10 +1637,10 @@ mod tests {
     fn only_exact_generation_machine_posts_are_recognized() {
         assert_eq!(
             operation(
-                "/bridge/v1/tenants/tenant_01/profiles/profile_01/generation-successor/sealing-material",
+                "/bridge/v1/tenants/tenant_01/profiles/profile_01/generation-successor/write-admission",
                 Method::Post,
             ),
-            Some(BridgeGenerationMachineOperation::SealingMaterial)
+            Some(BridgeGenerationMachineOperation::WriteAdmission)
         );
         assert_eq!(
             operation(
@@ -1825,18 +1684,13 @@ mod tests {
             ),
             Some(BridgeGenerationMachineOperation::DownloadCapability)
         );
-        assert_eq!(
-            operation(
-                "/bridge/v1/tenants/tenant_01/profiles/profile_01/generation-reopen/opening-material",
-                Method::Post,
-            ),
-            Some(BridgeGenerationMachineOperation::OpeningMaterial)
-        );
         // The retired WORKING/LKG read and certification endpoints are gone.
         for path in [
             "/bridge/v1/tenants/tenant_01/profiles/profile_01/generation-working-candidate/download-capability",
             "/bridge/v1/tenants/tenant_01/profiles/profile_01/generation-working-candidate/opening-material",
             "/bridge/v1/tenants/tenant_01/profiles/profile_01/generation-working-candidate/certify",
+            "/bridge/v1/tenants/tenant_01/profiles/profile_01/generation-reopen/opening-material",
+            "/bridge/v1/tenants/tenant_01/profiles/profile_01/generation-successor/sealing-material",
         ] {
             assert_eq!(operation(path, Method::Post), None);
         }

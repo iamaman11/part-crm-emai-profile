@@ -4,8 +4,7 @@ use crate::local_profile::{
     LocalProfileError, MaterializationRoot, RecoveryClone,
 };
 use encrypted_generation_domain::{
-    GenerationDek, GenerationIdentity, GenerationMetadata, NoncePrefix, PlaintextDigest,
-    SealedGeneration, seal_generation,
+    GenerationIdentity, GenerationMetadata, PlaintextDigest, SealedGeneration, seal_generation,
 };
 use profile_platform_primitives::{GenerationId, ProfileId, TenantId};
 use std::fmt;
@@ -17,8 +16,8 @@ pub enum DirtyGenerationError {
     CandidateMatchesBase,
     SnapshotTooLarge,
     SourceChanged,
-    KeyUnavailable,
-    EncryptionFailed,
+    WriteAdmissionUnavailable,
+    ContainerWriteFailed,
     Local(LocalProfileError),
 }
 
@@ -34,8 +33,8 @@ impl fmt::Display for DirtyGenerationError {
                 "dirty generation snapshot exceeds encrypted-container policy"
             }
             Self::SourceChanged => "dirty generation changed while candidate snapshot was prepared",
-            Self::KeyUnavailable => "generation sealing material is unavailable",
-            Self::EncryptionFailed => "dirty generation encryption failed",
+            Self::WriteAdmissionUnavailable => "generation write admission is unavailable",
+            Self::ContainerWriteFailed => "dirty generation encryption failed",
             Self::Local(error) => {
                 return write!(formatter, "dirty generation local failure: {error}");
             }
@@ -51,51 +50,42 @@ impl From<LocalProfileError> for DirtyGenerationError {
     }
 }
 
-pub struct GenerationSealingMaterial {
-    dek: GenerationDek,
-    nonce_prefix: NoncePrefix,
-    chunk_size: u32,
-}
+/// Proof that the existing Worker admitted this exact writer/fenced successor.
+/// No application key/nonce or encryption material crosses this boundary.
+pub struct GenerationWriteAdmission;
 
-impl GenerationSealingMaterial {
-    pub(crate) fn into_parts(self) -> (GenerationDek, NoncePrefix, u32) {
-        (self.dek, self.nonce_prefix, self.chunk_size)
-    }
+impl GenerationWriteAdmission {
     #[must_use]
-    pub const fn new(dek: GenerationDek, nonce_prefix: NoncePrefix, chunk_size: u32) -> Self {
-        Self {
-            dek,
-            nonce_prefix,
-            chunk_size,
-        }
+    pub const fn new() -> Self {
+        Self
     }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SealingMaterialFailure {
+pub enum WriteAdmissionFailure {
     Unavailable,
     Transport,
     ServerUncertain,
     Rejected,
 }
 
-pub trait GenerationSealingMaterialPort {
+pub trait GenerationWriteAdmissionPort {
     type Error;
 
     /// Default for local/test sealers; the remote adapter refines transport
     /// failures without ever granting permission to replay a sealing request.
-    fn classify_error(_error: &Self::Error) -> SealingMaterialFailure {
-        SealingMaterialFailure::Unavailable
+    fn classify_error(_error: &Self::Error) -> WriteAdmissionFailure {
+        WriteAdmissionFailure::Unavailable
     }
 
-    fn material_for(
+    fn admit_write(
         &mut self,
         tenant_id: &TenantId,
         profile_id: &ProfileId,
         base_generation_id: &GenerationId,
         generation_id: &GenerationId,
         plaintext_digest: [u8; 32],
-    ) -> Result<GenerationSealingMaterial, Self::Error>;
+    ) -> Result<GenerationWriteAdmission, Self::Error>;
 }
 
 pub struct PreparedDirtyGeneration {
@@ -169,7 +159,7 @@ pub(crate) fn closed_current_candidate_id(
 /// generation directory to create. Caller snapshots under the same writer lock.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-pub fn prepare_closed_current_successor<K: GenerationSealingMaterialPort>(
+pub fn prepare_closed_current_successor<K: GenerationWriteAdmissionPort>(
     source: &GenerationWorkspace,
     original_inventory: &GenerationInventory,
     snapshot: &[u8],
@@ -190,9 +180,9 @@ pub fn prepare_closed_current_successor<K: GenerationSealingMaterialPort>(
     if &candidate_id == base {
         return Err(DirtyGenerationError::CandidateMatchesBase);
     }
-    let material = keys
-        .material_for(tenant, profile, base, &candidate_id, digest)
-        .map_err(|_| DirtyGenerationError::KeyUnavailable)?;
+    let _admitted = keys
+        .admit_write(tenant, profile, base, &candidate_id, digest)
+        .map_err(|_| DirtyGenerationError::WriteAdmissionUnavailable)?;
     let metadata = GenerationMetadata::for_plaintext(
         GenerationIdentity::new(
             tenant.clone(),
@@ -200,14 +190,11 @@ pub fn prepare_closed_current_successor<K: GenerationSealingMaterialPort>(
             candidate_id,
             Some(base.clone()),
         ),
-        material.dek.key_id().clone(),
-        material.nonce_prefix,
-        material.chunk_size,
         snapshot,
     )
-    .map_err(|_| DirtyGenerationError::EncryptionFailed)?;
-    let sealed = seal_generation(&metadata, &material.dek, snapshot)
-        .map_err(|_| DirtyGenerationError::EncryptionFailed)?;
+    .map_err(|_| DirtyGenerationError::ContainerWriteFailed)?;
+    let sealed = seal_generation(&metadata, snapshot)
+        .map_err(|_| DirtyGenerationError::ContainerWriteFailed)?;
     if source.inventory()? != *original_inventory {
         return Err(DirtyGenerationError::SourceChanged);
     }
@@ -221,7 +208,7 @@ pub fn prepare_closed_current_successor<K: GenerationSealingMaterialPort>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn prepare_dirty_generation_candidate<K: GenerationSealingMaterialPort>(
+pub fn prepare_dirty_generation_candidate<K: GenerationWriteAdmissionPort>(
     local_record: &LocalGenerationRecord,
     source_workspace: &GenerationWorkspace,
     root: &MaterializationRoot,
@@ -321,7 +308,7 @@ fn create_verified_native_candidate(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn prepare_dirty_generation_candidate_inner<K: GenerationSealingMaterialPort>(
+fn prepare_dirty_generation_candidate_inner<K: GenerationWriteAdmissionPort>(
     local_record: &LocalGenerationRecord,
     source_workspace: &GenerationWorkspace,
     root: &MaterializationRoot,
@@ -359,18 +346,18 @@ fn prepare_dirty_generation_candidate_inner<K: GenerationSealingMaterialPort>(
 
     #[cfg(windows)]
     let key_material_started = std::time::Instant::now();
-    let material = keys
-        .material_for(
+    let _admitted = keys
+        .admit_write(
             tenant_id,
             profile_id,
             base_generation_id,
             candidate_generation_id,
             plaintext_digest,
         )
-        .map_err(|_| DirtyGenerationError::KeyUnavailable)?;
+        .map_err(|_| DirtyGenerationError::WriteAdmissionUnavailable)?;
     #[cfg(windows)]
     eprintln!(
-        "bridge_save_subphase name=sealing_material_request elapsed_ms={}",
+        "bridge_save_subphase name=write_admission_request elapsed_ms={}",
         key_material_started.elapsed().as_millis()
     );
     #[cfg(windows)]
@@ -382,14 +369,11 @@ fn prepare_dirty_generation_candidate_inner<K: GenerationSealingMaterialPort>(
             candidate_generation_id.clone(),
             Some(base_generation_id.clone()),
         ),
-        material.dek.key_id().clone(),
-        material.nonce_prefix,
-        material.chunk_size,
         &snapshot,
     )
-    .map_err(|_| DirtyGenerationError::EncryptionFailed)?;
-    let sealed = seal_generation(&metadata, &material.dek, &snapshot)
-        .map_err(|_| DirtyGenerationError::EncryptionFailed)?;
+    .map_err(|_| DirtyGenerationError::ContainerWriteFailed)?;
+    let sealed = seal_generation(&metadata, &snapshot)
+        .map_err(|_| DirtyGenerationError::ContainerWriteFailed)?;
     let metadata_digest = digest_hex(sealed.metadata_digest().bytes());
     let container_digest = digest_hex(sealed.container_digest().bytes());
     #[cfg(windows)]
@@ -431,13 +415,13 @@ fn digest_hex(bytes: [u8; 32]) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        DirtyGenerationError, GenerationSealingMaterial, GenerationSealingMaterialPort, digest_hex,
+        DirtyGenerationError, GenerationWriteAdmission, GenerationWriteAdmissionPort, digest_hex,
         prepare_closed_current_successor, prepare_dirty_generation_candidate,
     };
     use crate::generation_snapshot::encode_workspace_snapshot;
     use crate::local_profile::{LocalGenerationRecord, MaterializationRoot};
     use encrypted_generation_domain::{
-        GenerationDek, KeyId, NoncePrefix, open_generation_expected,
+        open_generation_expected,
     };
     use profile_platform_primitives::{GenerationId, ProfileId, TenantId, UnixMillis};
     use std::fs;
@@ -452,27 +436,20 @@ mod tests {
         observed_plaintext_digest: Option<[u8; 32]>,
     }
 
-    impl GenerationSealingMaterialPort for FakeKeys {
+    impl GenerationWriteAdmissionPort for FakeKeys {
         type Error = ();
 
-        fn material_for(
+        fn admit_write(
             &mut self,
             _tenant_id: &TenantId,
             _profile_id: &ProfileId,
             base_generation_id: &GenerationId,
             _generation_id: &GenerationId,
             plaintext_digest: [u8; 32],
-        ) -> Result<GenerationSealingMaterial, Self::Error> {
+        ) -> Result<GenerationWriteAdmission, Self::Error> {
             self.observed_base_generation_id = Some(base_generation_id.clone());
             self.observed_plaintext_digest = Some(plaintext_digest);
-            Ok(GenerationSealingMaterial::new(
-                GenerationDek::new(
-                    KeyId::parse("key_dirty_generation_01").map_err(|_| ())?,
-                    [9_u8; 32],
-                ),
-                NoncePrefix::new([7_u8; 16]),
-                4096,
-            ))
+            Ok(GenerationWriteAdmission::new())
         }
     }
 
@@ -641,10 +618,8 @@ mod tests {
                 .object_key()
                 .contains(fixture.candidate_generation_id.as_str())
         );
-        let key = GenerationDek::new(KeyId::parse("key_dirty_generation_01")?, [9_u8; 32]);
         let opened = open_generation_expected(
             prepared.sealed().container(),
-            &key,
             &fixture.tenant_id,
             &fixture.profile_id,
             &fixture.candidate_generation_id,

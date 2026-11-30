@@ -26,13 +26,11 @@ use control_plane_contract::coordinator_api::{
     CoordinatorProjectionDto, CoordinatorReleaseDispositionDto, CoordinatorResponseDto,
     CoordinatorStatusDto,
 };
-use control_plane_contract::generation_key_api::{
-    BridgeGenerationSealingMaterialRequest, BridgeGenerationSealingMaterialResponse,
-    GENERATION_SEALING_CHUNK_BYTES,
+use control_plane_contract::generation_admission_api::{
+    BridgeGenerationWriteAdmissionRequest, BridgeGenerationWriteAdmissionResponse,
 };
 use control_plane_contract::generation_reopen_api::{
     BridgeGenerationDownloadCapabilityRequest, BridgeGenerationDownloadCapabilityResponse,
-    BridgeGenerationOpeningMaterialRequest, BridgeGenerationOpeningMaterialResponse,
     BridgeGenerationWorkingProofRequest, GENERATION_DOWNLOAD_CAPABILITY_MAX_EXPIRES_SECONDS,
 };
 use control_plane_contract::profile_generation_api::{
@@ -74,8 +72,6 @@ const PROFILE: &str = "profile_p3_reopen_e2e";
 const ACTOR: &str = "actor_p3_reopen_e2e";
 const DEVICE: &str = "device_p3_reopen_e2e";
 const BASE_GENERATION: &str = "generation_p3_reopen_base";
-const ROOT_KEY_ID: &str = "profile-generation-root-v1-7";
-const ROTATED_ROOT_KEY_ID: &str = "profile-generation-root-v1-8";
 const SIGNED_UPLOAD_URL: &str = "https://example.invalid/p3-e2e-upload?signature=redacted";
 // Synthetic signer keeps the read-only historical object distinct from CURRENT.
 const HISTORICAL_SIGNED_DOWNLOAD_URL: &str = "https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com/profile-generations/p3-e2e-old.bpgc?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=access%2F20260830%2Fauto%2Fs3%2Faws4_request&X-Amz-Date=20260830T120000Z&X-Amz-Expires=300&X-Amz-SignedHeaders=host&X-Amz-Signature=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -145,8 +141,8 @@ impl MachineHttpPort for BackendMachineHttp {
         if path.ends_with("/generation-successor/retry-decision") {
             return state.retry_decision(body);
         }
-        if path.ends_with("/generation-successor/sealing-material") {
-            return state.sealing_material(body);
+        if path.ends_with("/generation-successor/write-admission") {
+            return state.write_admission(body);
         }
         if path.ends_with("/generation-successor/upload-capability") {
             return state.upload_capability(body);
@@ -157,17 +153,11 @@ impl MachineHttpPort for BackendMachineHttp {
         if path.ends_with("/generation-working-candidate/download-capability") {
             return state.historical_download_capability(body);
         }
-        if path.ends_with("/generation-working-candidate/opening-material") {
-            return state.historical_opening_material(body);
-        }
         if path.ends_with("/generation-working-candidate/certify") {
             return state.historical_working_proof(body);
         }
         if path.ends_with("/generation-reopen/download-capability") {
             return state.download_capability(body);
-        }
-        if path.ends_with("/generation-reopen/opening-material") {
-            return state.opening_material(body);
         }
         Err(BridgePortError::InvalidResponse)
     }
@@ -190,10 +180,7 @@ struct BackendState {
     pending_object: Option<Vec<u8>>,
     object: Option<Vec<u8>>,
     retained_object: Option<(BridgeProfileGenerationSuccessorRequest, Vec<u8>)>,
-    // Fixture-only retained old-root outage. Production uses the existing
-    // authenticated keyring; a missing historical key must never silently
-    // fall back to the newest root or trigger a new browser writer.
-    historical_root_available: bool,
+    // Fixture-only historical candidate proof. No generation root key is used.
     historical_working_proof: Option<String>,
     /// Inject a stale D1/CURRENT read during the second (post-browser) check.
     /// The first read and real cold launch must have already succeeded.
@@ -219,7 +206,6 @@ impl BackendState {
             pending_object: None,
             object: None,
             retained_object: None,
-            historical_root_available: true,
             historical_working_proof: None,
             historical_recheck_rejected: false,
             historical_capability_reads: 0,
@@ -363,8 +349,8 @@ impl BackendState {
         }
     }
 
-    fn sealing_material(&mut self, body: &[u8]) -> Result<MachineHttpResponse, BridgePortError> {
-        let request = serde_json::from_slice::<BridgeGenerationSealingMaterialRequest>(body)
+    fn write_admission(&mut self, body: &[u8]) -> Result<MachineHttpResponse, BridgePortError> {
+        let request = serde_json::from_slice::<BridgeGenerationWriteAdmissionRequest>(body)
             .map_err(|_| BridgePortError::InvalidResponse)?;
         self.check_witness(
             request.coordinator_session_id(),
@@ -378,19 +364,7 @@ impl BackendState {
         }
         self.events
             .push(format!("seal:{}", request.generation_id()));
-        // The second real-browser Save exercises key rotation while the
-        // previous encrypted generation retains its historical opening key.
-        let (key_id, key_bytes, nonce_bytes) = if self.committed_successor.is_some() {
-            (ROTATED_ROOT_KEY_ID, [9_u8; 32], [10_u8; 16])
-        } else {
-            (ROOT_KEY_ID, [7_u8; 32], [8_u8; 16])
-        };
-        json_response(&BridgeGenerationSealingMaterialResponse::new(
-            key_id,
-            lower_hex(&key_bytes),
-            lower_hex(&nonce_bytes),
-            GENERATION_SEALING_CHUNK_BYTES,
-        ))
+        json_response(&BridgeGenerationWriteAdmissionResponse::new())
     }
 
     fn retry_decision(&mut self, body: &[u8]) -> Result<MachineHttpResponse, BridgePortError> {
@@ -535,46 +509,6 @@ impl BackendState {
         ))
     }
 
-    fn historical_opening_material(
-        &mut self,
-        body: &[u8],
-    ) -> Result<MachineHttpResponse, BridgePortError> {
-        let request = serde_json::from_slice::<BridgeGenerationOpeningMaterialRequest>(body)
-            .map_err(|_| BridgePortError::InvalidResponse)?;
-        self.check_witness(
-            request.coordinator_session_id(),
-            request.coordinator_fencing_token(),
-            request.coordinator_epoch(),
-        )?;
-        let (previous, bytes) = self.retained_object
-            .as_ref()
-            .ok_or(BridgePortError::InvalidResponse)?;
-        if previous.generation_id() == self.active_generation.as_str() || self.object.is_none() {
-            return Err(BridgePortError::InvalidResponse);
-        }
-        let inspected = inspect_generation_metadata_prelude(bytes)
-            .map_err(|_| BridgePortError::InvalidResponse)?;
-        let prelude = bytes.get(..inspected.prelude_bytes())
-            .ok_or(BridgePortError::InvalidResponse)?;
-        if request.metadata_prelude_hex() != lower_hex(prelude)
-            || inspected.metadata().generation_id().as_str() != previous.generation_id()
-            || inspected.metadata().object_key() != previous.object_key()
-        {
-            return Err(BridgePortError::InvalidResponse);
-        }
-        let key_bytes = match inspected.metadata().key_id().as_str() {
-            ROOT_KEY_ID if self.historical_root_available => [7_u8; 32],
-            ROOT_KEY_ID => return Err(BridgePortError::InvalidResponse),
-            ROTATED_ROOT_KEY_ID => [9_u8; 32],
-            _ => return Err(BridgePortError::InvalidResponse),
-        };
-        self.events.push(format!("historical-opening-material:{}", previous.generation_id()));
-        json_response(&BridgeGenerationOpeningMaterialResponse::new(
-            inspected.metadata().key_id().as_str(),
-            lower_hex(&key_bytes),
-        ))
-    }
-
     fn historical_working_proof(
         &mut self,
         body: &[u8],
@@ -586,8 +520,7 @@ impl BackendState {
             request.coordinator_fencing_token(),
             request.coordinator_epoch(),
         )?;
-        if !self.historical_root_available
-            || request.current_generation_id() != self.active_generation.as_str()
+        if request.current_generation_id() != self.active_generation.as_str()
             || request.current_generation_id() == request.predecessor_generation_id()
             || request.runtime_inventory_sha256().len() != 64
         {
@@ -602,7 +535,6 @@ impl BackendState {
             .ok_or(BridgePortError::InvalidResponse)?;
         if previous.generation_id() != request.predecessor_generation_id()
             || request.metadata_prelude_hex() != lower_hex(prelude)
-            || inspected.metadata().key_id().as_str() != ROOT_KEY_ID
             || self.object.is_none()
         {
             return Err(BridgePortError::InvalidResponse);
@@ -640,67 +572,6 @@ impl BackendState {
             committed.container_bytes(),
             SIGNED_DOWNLOAD_URL,
             GENERATION_DOWNLOAD_CAPABILITY_MAX_EXPIRES_SECONDS,
-        ))
-    }
-
-    fn opening_material(&mut self, body: &[u8]) -> Result<MachineHttpResponse, BridgePortError> {
-        let request = serde_json::from_slice::<BridgeGenerationOpeningMaterialRequest>(body)
-            .map_err(|_| BridgePortError::InvalidResponse)?;
-        self.check_witness(
-            request.coordinator_session_id(),
-            request.coordinator_fencing_token(),
-            request.coordinator_epoch(),
-        )
-        .inspect_err(|_| eprintln!("P3_REOPEN_FIXTURE_REJECT=stale_coordinator_witness"))?;
-        let object = self
-            .object
-            .as_ref()
-            .ok_or(BridgePortError::InvalidResponse)?;
-        let inspected = inspect_generation_metadata_prelude(object)
-            .map_err(|_| BridgePortError::InvalidResponse)?;
-        let prelude = object
-            .get(..inspected.prelude_bytes())
-            .ok_or(BridgePortError::InvalidResponse)?;
-        let prelude_matches = request.metadata_prelude_hex() == lower_hex(prelude);
-        let generation_matches = inspected.metadata().generation_id() == &self.active_generation;
-        let object_key_matches = inspected.metadata().object_key()
-            == canonical_generation_object_key(
-                &TenantId::parse(TENANT.to_owned())
-                    .map_err(|_| BridgePortError::InvalidResponse)?,
-                &ProfileId::parse(PROFILE.to_owned())
-                    .map_err(|_| BridgePortError::InvalidResponse)?,
-                &self.active_generation,
-            );
-        if !prelude_matches || !generation_matches || !object_key_matches {
-            // Fixture-only, fixed-vocabulary evidence: never print the
-            // metadata prelude, profile data, DEK or encrypted object.
-            eprintln!(
-                "P3_REOPEN_FIXTURE_REJECT prelude={} generation={} object_key={}",
-                prelude_matches, generation_matches, object_key_matches
-            );
-            return Err(BridgePortError::InvalidResponse);
-        }
-        self.events.push(format!(
-            "opening-material:{}",
-            self.active_generation.as_str()
-        ));
-        // Use only the key version authenticated in the old immutable
-        // object's metadata. Never substitute the currently active root.
-        let opening_key = match inspected.metadata().key_id().as_str() {
-            ROOT_KEY_ID if self.historical_root_available => [7_u8; 32],
-            ROOT_KEY_ID => {
-                eprintln!("P3_REOPEN_FIXTURE_REJECT=historical_root_unavailable");
-                return Err(BridgePortError::InvalidResponse);
-            }
-            ROTATED_ROOT_KEY_ID => [9_u8; 32],
-            _ => {
-                eprintln!("P3_REOPEN_FIXTURE_REJECT=unknown_root_key_version");
-                return Err(BridgePortError::InvalidResponse);
-            }
-        };
-        json_response(&BridgeGenerationOpeningMaterialResponse::new(
-            inspected.metadata().key_id().as_str(),
-            lower_hex(&opening_key),
         ))
     }
 
@@ -1283,7 +1154,6 @@ fn one_hundred_sequential_streamed_saves_keep_current_local_profile_reopenable()
     assert!(!events.iter().any(|e| {
         e.starts_with("download-capability:")
             || e.starts_with("get:")
-            || e.starts_with("opening-material:")
     }));
     let observations = preflights.borrow();
     assert_eq!(observations.len(), 100);
@@ -1449,17 +1319,14 @@ fn run_canonical_saved_successor_reopen(
     if remove_local_successor {
         let capability = event_index(&events, "download-capability:")?;
         let get = event_index(&events, "get:")?;
-        let opening = event_index(&events, "opening-material:")?;
         assert!(second_redeem < capability);
         assert!(capability < get);
-        assert!(get < opening);
     } else {
         // Normal same-device reopen must use the exact committed local candidate and
-        // never consult the signed-download capability, immutable object GET, or DEK.
+        // never consult the signed-download capability or immutable object GET.
         assert!(!events.iter().any(|event| {
             event.starts_with("download-capability:")
                 || event.starts_with("get:")
-                || event.starts_with("opening-material:")
         }));
     }
     assert!(events.iter().all(|event| !event.contains("device-job")));
