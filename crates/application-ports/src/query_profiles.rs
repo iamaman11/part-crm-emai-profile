@@ -189,12 +189,21 @@ pub trait ProfileReadModelPort {
     ) -> impl Future<Output = Result<QueryPage<ProfileReadProjection>, QueryPortError>>;
 }
 
+pub trait ClientProfileReadModelPort {
+    fn list_profiles_for_client(
+        &self,
+        actor: &ActorContext,
+        client_id: &ClientId,
+        page: &QueryPageRequest,
+    ) -> impl Future<Output = Result<QueryPage<ProfileReadProjection>, QueryPortError>>;
+}
+
 #[cfg(test)]
 mod directory_filter_tests {
-    use super::{ProfileDirectoryFilter, ProfileDirectoryStatus};
+    use super::{ProfileDirectoryFilter, ProfileDirectoryInputError, ProfileDirectoryStatus};
 
     #[test]
-    fn validates_bounded_literal_search_and_status() {
+    fn validates_bounded_literal_search_and_status() -> Result<(), ProfileDirectoryInputError> {
         assert_eq!(
             ProfileDirectoryStatus::parse(None),
             Ok(ProfileDirectoryStatus::Active)
@@ -207,8 +216,7 @@ mod directory_filter_tests {
         assert!(ProfileDirectoryStatus::parse(Some("READY OR 1=1")).is_err());
 
         let filter =
-            ProfileDirectoryFilter::new(Some("  50%_ mailbox  "), ProfileDirectoryStatus::All)
-                .expect("wildcards are literal search text");
+            ProfileDirectoryFilter::new(Some("  50%_ mailbox  "), ProfileDirectoryStatus::All)?;
         assert_eq!(filter.search(), "50%_ mailbox");
         assert_eq!(filter.status(), ProfileDirectoryStatus::All);
         assert!(
@@ -220,14 +228,6 @@ mod directory_filter_tests {
                 .is_err()
         );
         assert!(ProfileDirectoryFilter::new(Some("a\nb"), ProfileDirectoryStatus::Active).is_err());
+        Ok(())
     }
-}
-
-pub trait ClientProfileReadModelPort {
-    fn list_profiles_for_client(
-        &self,
-        actor: &ActorContext,
-        client_id: &ClientId,
-        page: &QueryPageRequest,
-    ) -> impl Future<Output = Result<QueryPage<ProfileReadProjection>, QueryPortError>>;
 }

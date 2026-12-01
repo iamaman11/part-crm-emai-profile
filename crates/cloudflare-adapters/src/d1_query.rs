@@ -496,13 +496,13 @@ fn profile_cursor(page: &QueryPageRequest) -> Result<String, QueryPortError> {
     Ok(value)
 }
 
-fn profile_directory_context(filter: &ProfileDirectoryFilter) -> String {
+fn profile_directory_context(filter: &ProfileDirectoryFilter) -> Result<String, QueryPortError> {
     use core::fmt::Write;
     let mut context = format!("{}:", filter.status().as_str());
     for byte in filter.search().as_bytes() {
-        write!(&mut context, "{byte:02x}").expect("String formatting cannot fail");
+        write!(&mut context, "{byte:02x}").map_err(|_| integrity_error())?;
     }
-    context
+    Ok(context)
 }
 
 fn profile_directory_cursor(
@@ -515,7 +515,7 @@ fn profile_directory_cursor(
     }
     let (context, remainder) = value.split_once(':').ok_or_else(invalid_cursor)?;
     let (search_hex, remainder) = remainder.split_once(':').ok_or_else(invalid_cursor)?;
-    if format!("{context}:{search_hex}") != profile_directory_context(filter) {
+    if format!("{context}:{search_hex}") != profile_directory_context(filter)? {
         return Err(invalid_cursor());
     }
     let (bucket, remainder) = remainder.split_once(':').ok_or_else(invalid_cursor)?;
@@ -549,7 +549,7 @@ fn profile_directory_next_cursor(
         PROFILE_DIRECTORY_CURSOR_PREFIX,
         &format!(
             "{}:{bucket}:{}:{}",
-            profile_directory_context(filter),
+            profile_directory_context(filter)?,
             row.created_at_ms,
             row.profile_id
         ),
@@ -824,8 +824,10 @@ mod tests {
             QueryPageSize::new(25)?,
             Some(QueryCursor::parse("mailboxes:binding_01JQUERY")?),
         );
-        let error = client_cursor(&page).expect_err("mailbox cursor must not enter client query");
-        assert_eq!(error.class(), QueryPortErrorClass::InvalidCursor);
+        assert_eq!(
+            client_cursor(&page).err().map(|error| error.class()),
+            Some(QueryPortErrorClass::InvalidCursor)
+        );
         assert_eq!(mailbox_cursor(&page)?, "binding_01JQUERY");
         Ok(())
     }
@@ -856,7 +858,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let page_size = QueryPageSize::new(1)?;
         let filter = ProfileDirectoryFilter::new(None, ProfileDirectoryStatus::Active)
-            .expect("valid directory filter");
+            .map_err(|_| super::integrity_error())?;
         let row = |id: &str, status: &str, time| ProfileRow {
             profile_id: id.to_owned(),
             display_name: id.to_owned(),
@@ -899,7 +901,7 @@ mod tests {
             &first_page,
             |row| profile_directory_next_cursor(row, &filter),
         )?;
-        let next = page.next_cursor().expect("more profiles").clone();
+        let next = page.next_cursor().ok_or_else(super::integrity_error)?.clone();
         assert_eq!(
             next.as_str(),
             "profile-directory-v2:ACTIVE::0:200:profile_01JQUERYNEW"
@@ -921,15 +923,15 @@ mod tests {
         );
         let changed_filter =
             ProfileDirectoryFilter::new(Some("other"), ProfileDirectoryStatus::Active)
-                .expect("valid changed filter");
+                .map_err(|_| super::integrity_error())?;
         assert_eq!(
             profile_directory_cursor(
                 &QueryPageRequest::new(page_size, Some(next)),
                 &changed_filter
             )
-            .expect_err("cursor from another search must fail")
-            .class(),
-            QueryPortErrorClass::InvalidCursor
+            .err()
+            .map(|error| error.class()),
+            Some(QueryPortErrorClass::InvalidCursor)
         );
         for value in [
             "profiles:profile_01JQUERYNEW",
@@ -942,9 +944,9 @@ mod tests {
             let page = QueryPageRequest::new(page_size, Some(QueryCursor::parse(value)?));
             assert_eq!(
                 profile_directory_cursor(&page, &filter)
-                    .expect_err("invalid directory cursor")
-                    .class(),
-                QueryPortErrorClass::InvalidCursor
+                    .err()
+                    .map(|error| error.class()),
+                Some(QueryPortErrorClass::InvalidCursor)
             );
         }
         let beyond_js_number = QueryCursor::parse(format!(
@@ -954,18 +956,18 @@ mod tests {
         let page = QueryPageRequest::new(page_size, Some(beyond_js_number));
         assert_eq!(
             profile_directory_cursor(&page, &filter)
-                .expect_err("timestamp exceeding JS Number safety must fail before D1 binding")
-                .class(),
-            QueryPortErrorClass::InvalidCursor
+                .err()
+                .map(|error| error.class()),
+            Some(QueryPortErrorClass::InvalidCursor)
         );
         assert_eq!(
             profile_directory_next_cursor(
                 &row("profile_01JQUERYNEW", "READY", super::MAX_D1_JS_INTEGER + 1),
                 &filter
             )
-            .expect_err("out-of-range D1 row timestamp cannot yield a cursor")
-            .class(),
-            QueryPortErrorClass::IntegrityFailure
+            .err()
+            .map(|error| error.class()),
+            Some(QueryPortErrorClass::IntegrityFailure)
         );
         let client_page = QueryPageRequest::new(
             page_size,
