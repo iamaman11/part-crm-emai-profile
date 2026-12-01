@@ -61,15 +61,14 @@ function ClientProfileRow({ tenantId, actorId, profile, missingActor, detachPend
   return (
     <article className="registry-row">
       <div>
-        <strong>{current.displayName}</strong>
+        <a href={`/profiles/${encodeURIComponent(current.profileId)}?tenant=${encodeURIComponent(tenantId)}`}
+          aria-label={`View profile ${current.profileId}`}>{current.displayName}</a>
         <div><StatusBadge status={current.status} /></div>
         <details className="profile-row-id"><summary>Technical details</summary>{current.displayName !== current.profileId && <><code>{current.profileId}</code> · </>}browser v{current.version} · metadata v{current.metadataVersion}</details>
       </div>
       <div className="row-actions">
-        <ProfileOpenAction tenantId={tenantId} actorId={actorId} profile={current}
+        <ProfileOpenAction compact tenantId={tenantId} actorId={actorId} profile={current}
           observation={observation} dispatchOpen={dispatchBrowserProfileOpen} onError={onOpenError} />
-        <a href={`/profiles/${encodeURIComponent(current.profileId)}?tenant=${encodeURIComponent(tenantId)}`}
-          aria-label={`View profile ${current.profileId}`}>View profile</a>
         <DetachProfileControl profile={current} disabled={missingActor} busy={detachPending} onDetach={onDetach} />
       </div>
     </article>
@@ -91,6 +90,10 @@ export function ClientProfilesPanel({
 }) {
   const queryClient = useQueryClient();
   const [attachError, setAttachError] = useState<string | null>(null);
+  const [attachExpanded, setAttachExpanded] = useState(false);
+  const [attachSearch, setAttachSearch] = useState('');
+  const search = attachSearch.trim();
+  const searchTooLong = new TextEncoder().encode(search).byteLength > 160;
   const createForm = useRef<HTMLFormElement>(null);
   const missingActor = !actorId || !tenantId;
   const inactiveClient = clientStatus !== 'ACTIVE';
@@ -108,11 +111,11 @@ export function ClientProfilesPanel({
   // Independently visible profiles are discoverable by name. The client
   // relationship never grants profile visibility or permission to Open.
   const available = useInfiniteQuery({
-    queryKey: ['operator-query', tenantId, 'profiles', 'client-picker'],
+    queryKey: ['operator-query', tenantId, 'profiles', 'client-picker', search],
     initialPageParam: null as string | null,
-    queryFn: ({ pageParam, signal }) => listProfiles(tenantId, signal, pageParam),
+    queryFn: ({ pageParam, signal }) => listProfiles(tenantId, signal, pageParam, 50, { search, status: 'ACTIVE' }),
     getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
-    enabled: !relationshipUnavailable,
+    enabled: !relationshipUnavailable && attachExpanded && !searchTooLong,
   });
 
   const refreshRelationship = async () => {
@@ -211,20 +214,58 @@ export function ClientProfilesPanel({
     .filter((profile) => profile.linkedClientId !== clientId && profile.status !== 'DELETED' && profile.status !== 'DELETING') ?? [];
   return (
     <section className="panel full-span">
-      <span className="eyebrow">Client workspace</span>
-      <h2>Browser profiles</h2>
-      <p>Open a ready profile or create a new one for this client.</p>
+      <div className="directory-heading">
+        <h2>Profiles</h2>
+        <a href="#client-profile-create" className="secondary-link" onClick={() => {
+          const target = globalThis.document.getElementById('client-profile-create');
+          if (target instanceof HTMLDetailsElement) target.open = true;
+        }}>Create profile</a>
+      </div>
       {inactiveClient && (
         <p role="status">This client is {clientStatus.toLowerCase()}. Profile creation and attachment require an active client.</p>
       )}
-      <p className="muted">New computer? <a href={`/devices?tenant=${encodeURIComponent(tenantId)}`}>Install and connect Profile Bridge</a>. After closing a browser, refresh for the latest cloud status; Open alone does not confirm Saved.</p>
+      <details id="client-profile-create" className="relationship-tools">
+        <summary>Create a profile for this client</summary>
+        <p>Give the browser a name. The server creates and links it in one action.</p>
+        <form
+          ref={createForm}
+          className="stack-form"
+          onSubmit={(event: FormEvent<HTMLFormElement>) => {
+            event.preventDefault();
+            const name = field(new FormData(event.currentTarget), 'displayName');
+            if (!name || relationshipUnavailable || createForClient.isPending || createForClient.isError) return;
+            createForClient.mutate({
+              tenantId,
+              clientId,
+              profileId: `profile_${globalThis.crypto.randomUUID().replaceAll('-', '')}`,
+              displayName: name,
+            });
+          }}
+        >
+          <label htmlFor={`client-profile-create-name-${clientId}`}>Profile name</label>
+          <input id={`client-profile-create-name-${clientId}`} name="displayName" required minLength={1} maxLength={80} placeholder="For example, Sales mailbox" disabled={relationshipUnavailable || createForClient.isPending || createForClient.isError} />
+          <button type="submit" disabled={relationshipUnavailable || createForClient.isPending || createForClient.isError}>{createForClient.isPending ? 'Creating…' : 'Create profile'}</button>
+        </form>
+        {createForClient.data && !createForClient.error && (
+          <p role="status">Profile created and linked. <a href={`/profiles/${encodeURIComponent(createForClient.data.profileId)}?tenant=${encodeURIComponent(tenantId)}`}>Open profile details</a></p>
+        )}
+        {createForClient.error && (
+          <div role="alert">
+            <p>Creation is not confirmed. Another profile will not be created until the original request is resolved.</p>
+            {createForClient.variables?.input && (
+              <p>Profile ID: <code>{createForClient.variables.input.profileId}</code> · <a href={`/profiles/${encodeURIComponent(createForClient.variables.input.profileId)}?tenant=${encodeURIComponent(tenantId)}`}>Inspect profile</a></p>
+            )}
+            <button type="button" disabled={relationshipUnavailable || createForClient.isPending} onClick={() => { void createForClient.retryLatestCommand().catch(() => undefined); }}>Retry original request</button>
+          </div>
+        )}
+      </details>
       <button
         type="button"
         className="secondary"
-        disabled={profiles.isFetching || available.isFetching}
-        onClick={() => { void Promise.all([profiles.refetch(), available.refetch()]); }}
+        disabled={profiles.isFetching || (attachExpanded && available.isFetching)}
+        onClick={() => { void Promise.all([profiles.refetch(), ...(attachExpanded ? [available.refetch()] : [])]); }}
       >
-        {profiles.isFetching || available.isFetching ? 'Refreshing profiles…' : 'Refresh profiles'}
+        {profiles.isFetching || (attachExpanded && available.isFetching) ? 'Refreshing profiles…' : 'Refresh profiles'}
       </button>
       <StatusMessage
         state={
@@ -278,48 +319,21 @@ export function ClientProfilesPanel({
         </button>
       ) : null}
 
-      <hr />
-      <h3>Create a profile for this client</h3>
-      <p>Give the browser a name. Its identifier is generated automatically; the server creates and links the profile in one action.</p>
-      <form
-        ref={createForm}
-        className="stack-form"
-        onSubmit={(event: FormEvent<HTMLFormElement>) => {
-          event.preventDefault();
-          const name = field(new FormData(event.currentTarget), 'displayName');
-          if (!name || relationshipUnavailable || createForClient.isPending || createForClient.isError) return;
-          createForClient.mutate({
-            tenantId,
-            clientId,
-            profileId: `profile_${globalThis.crypto.randomUUID().replaceAll('-', '')}`,
-            displayName: name,
-          });
-        }}
-      >
-        <label htmlFor={`client-profile-create-name-${clientId}`}>New profile name</label>
-        <input id={`client-profile-create-name-${clientId}`} name="displayName" required minLength={1} maxLength={80} placeholder="For example, Sales mailbox" disabled={relationshipUnavailable || createForClient.isPending || createForClient.isError} />
-        <button type="submit" disabled={relationshipUnavailable || createForClient.isPending || createForClient.isError}>{createForClient.isPending ? 'Creating and linking…' : 'Create and attach profile'}</button>
-      </form>
-      {createForClient.data && !createForClient.error && (
-        <p role="status">Profile created and linked. <a href={`/profiles/${encodeURIComponent(createForClient.data.profileId)}?tenant=${encodeURIComponent(tenantId)}`}>Open profile details</a></p>
-      )}
-      {createForClient.error && (
-        <div role="alert">
-          <p>Profile creation or attachment is not confirmed. Creating another profile is paused to avoid duplicates. Check the existing profile and retry the original request when this client is active.</p>
-          {createForClient.variables?.input && (
-            <p>Profile ID: <code>{createForClient.variables.input.profileId}</code> · <a href={`/profiles/${encodeURIComponent(createForClient.variables.input.profileId)}?tenant=${encodeURIComponent(tenantId)}`}>Inspect profile</a></p>
-          )}
-          <button type="button" disabled={relationshipUnavailable || createForClient.isPending} onClick={() => { void createForClient.retryLatestCommand().catch(() => undefined); }}>Retry creation / attachment</button>
-        </div>
-      )}
-
-      <hr />
-      <h3>Attach an existing profile</h3>
+      <details className="relationship-tools" onToggle={(event) => setAttachExpanded(event.currentTarget.open)}>
+      <summary>Attach existing profile</summary>
       <p>
         Select an accessible profile by name. The server separately checks profile visibility,
         current version and permission to change the client relationship.
       </p>
-      <StatusMessage state={available.error ?? (!relationshipUnavailable && available.isPending ? 'Loading available profiles…' : null) ?? attachError} />
+      <label htmlFor={`client-profile-attach-search-${clientId}`}>Search profiles</label>
+      <input id={`client-profile-attach-search-${clientId}`} type="search" maxLength={80}
+        value={attachSearch} onChange={(event) => setAttachSearch(event.currentTarget.value)}
+        placeholder="Profile name" disabled={relationshipUnavailable || assign.isPending || assign.isError} />
+      {searchTooLong && <p role="alert">Search text is too long. Use 160 UTF-8 bytes or fewer.</p>}
+      <StatusMessage state={searchTooLong ? attachError : (available.error ?? (attachExpanded && !relationshipUnavailable && available.isPending ? 'Loading available profiles…' : null) ?? attachError)} />
+      {attachExpanded && !searchTooLong && available.data && selectableProfiles.length === 0 && !available.hasNextPage && (
+        <p>No available profiles match this search.</p>
+      )}
       <form
         className="stack-form"
         onSubmit={(event: FormEvent<HTMLFormElement>) => {
@@ -348,11 +362,11 @@ export function ClientProfilesPanel({
         }}
       >
         <label htmlFor={`client-profile-attach-choice-${clientId}`}>Available profiles</label>
-        <select id={`client-profile-attach-choice-${clientId}`} name="profileId" disabled={relationshipUnavailable || assign.isPending || assign.isError} defaultValue="">
+        <select key={search} id={`client-profile-attach-choice-${clientId}`} name="profileId" disabled={relationshipUnavailable || assign.isPending || assign.isError || searchTooLong || available.isPending || available.isError} defaultValue="">
           <option value="">Choose a profile…</option>
           {selectableProfiles.map((profile) => (
             <option key={profile.profileId} value={profile.profileId}>
-              {profile.displayName} · {profile.status} · {profile.profileId}
+              {profile.displayName} · {profile.status}{profile.linkedClientId ? ` · Assigned to ${profile.linkedClientName ?? 'another client'}` : ''}
             </option>
           ))}
         </select>
@@ -377,6 +391,7 @@ export function ClientProfilesPanel({
           {available.isFetchingNextPage ? 'Loading more available profiles…' : 'Load more available profiles'}
         </button>
       )}
+      </details>
     </section>
   );
 }

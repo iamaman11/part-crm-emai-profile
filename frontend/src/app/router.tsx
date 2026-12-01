@@ -21,7 +21,6 @@ function Shell() {
         <div className="brand-heading">
           <span className="brand-mark" aria-hidden="true">P</span>
           <div>
-            <span className="eyebrow">Profile Operations</span>
             <h1>Workspace</h1>
           </div>
         </div>

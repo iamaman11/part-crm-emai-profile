@@ -18,7 +18,7 @@ use application_ports::query_mail::{ClientMailEligibilityProjection, MailReadMod
 use application_ports::query_mailboxes::{MailboxReadModelPort, MailboxReadProjection};
 use application_ports::query_members::{MemberReadModelPort, MemberReadProjection};
 use application_ports::query_profiles::{
-    ClientProfileReadModelPort, ProfileReadModelPort, ProfileReadProjection,
+    ClientProfileReadModelPort, ProfileDirectoryFilter, ProfileReadModelPort, ProfileReadProjection,
 };
 use core::fmt;
 use profile_platform_primitives::{ActorContext, ClientId};
@@ -66,6 +66,7 @@ pub async fn list_profiles<A, P>(
     authorization: &A,
     projection: &P,
     page: &QueryPageRequest,
+    filter: &ProfileDirectoryFilter,
 ) -> Result<QueryPage<ProfileReadProjection>, QueryApplicationError>
 where
     A: QueryAuthorizationPort,
@@ -75,7 +76,7 @@ where
         return Ok(QueryPage::empty());
     }
     projection
-        .list_profiles(actor, page)
+        .list_profiles(actor, page, filter)
         .await
         .map_err(map_port_error)
 }

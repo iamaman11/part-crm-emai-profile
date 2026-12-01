@@ -2,15 +2,19 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { TenantProvider } from '../../app/TenantContext';
-import { listClients } from '../../shared/api/generated/operations';
+import { getClient, listClients } from '../../shared/api/generated/operations';
 import { assignProfile, changeGenerationActivation, deleteProfile, detachProfile, dispatchBrowserProfileDelete, dispatchBrowserProfileOpen, dispatchReadyLocalCopyEviction, getCoordinator, getGeneration, getProfile, renameProfile } from './api';
 import { ProfilesWorkspace } from './ProfilesWorkspace';
 
 vi.mock('../../shared/api/generated/operations', async (importOriginal) => ({
   ...await importOriginal<typeof import('../../shared/api/generated/operations')>(),
   listClients: vi.fn(),
+  getClient: vi.fn(),
 }));
 beforeEach(() => {
+  vi.mocked(getClient).mockResolvedValue({
+    clientId: 'client_test', displayName: 'Test Client', status: 'ACTIVE', kind: 'PERSON', version: 1,
+  } as Awaited<ReturnType<typeof getClient>>);
   vi.mocked(listClients).mockResolvedValue({
     clients: [
       { clientId: 'client_test', displayName: 'Test Client', status: 'ACTIVE', kind: 'PERSON', version: 1 },
@@ -123,7 +127,7 @@ describe('Profile card client relationship (#870)', () => {
     );
     fireEvent.click(await screen.findByRole('button', { name: 'Remove clean local copy' }));
     // The READY action disappears as soon as the refreshed projection is SUSPENDED.
-    expect(await screen.findByText('This profile is SUSPENDED and cannot be opened.')).toBeTruthy();
+    expect(await screen.findByText('Cannot open a SUSPENDED profile.')).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Confirm Remove clean local copy' })).toBeNull();
     expect(readyLocalEviction).not.toHaveBeenCalled();
   });
@@ -148,6 +152,29 @@ describe('Profile card client relationship (#870)', () => {
     expect(await screen.findByText(/latest profile version could not be confirmed/)).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Confirm Remove clean local copy' })).toBeNull();
     expect(readyLocalEviction).not.toHaveBeenCalled();
+  });
+
+  it('reads the linked client directly, without depending on the first registry page', async () => {
+    profileLookup.mockResolvedValue({
+      profileId: 'profile_test', displayName: 'profile_test', status: 'READY', version: 7,
+      metadataVersion: 7, linkedClientId: 'client_later_page', canOperate: true,
+    } as Awaited<ReturnType<typeof getProfile>>);
+    vi.mocked(getClient).mockResolvedValueOnce({
+      clientId: 'client_later_page', displayName: 'Later page client', status: 'ACTIVE', kind: 'PERSON', version: 1,
+    } as Awaited<ReturnType<typeof getClient>>);
+    const cache = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={cache}>
+        <TenantProvider loadTenantContexts={async () => ({ tenants: [{
+          tenantId: 'tenant_test', displayName: 'Test tenant', actorId: 'actor_test', role: 'TENANT_OWNER',
+        }] })}>
+          <ProfilesWorkspace selectedProfileId="profile_test" onProfileSelected={() => undefined} />
+        </TenantProvider>
+      </QueryClientProvider>,
+    );
+    expect(await screen.findByText('Later page client', { selector: '.profile-summary span' })).toBeTruthy();
+    expect(getClient).toHaveBeenCalledWith(expect.objectContaining({ tenantId: 'tenant_test', clientId: 'client_later_page' }));
+    expect(listClients).not.toHaveBeenCalled();
   });
 
   it('attaches and detaches through the existing typed, versioned commands with confirmed readback', async () => {
@@ -198,13 +225,13 @@ describe('Profile card client relationship (#870)', () => {
     fireEvent.change(screen.getByLabelText('Reason', { selector: '#profile-client-association-reason' }), { target: { value: 'Verified relationship' } });
     fireEvent.click(screen.getByRole('button', { name: 'Attach client' }));
     await waitFor(() => expect(assignProfile).toHaveBeenCalledTimes(1));
-    await waitFor(() => expect(screen.getByText('Test Client', { selector: 'dd' })).toBeTruthy());
+    await waitFor(() => expect(screen.getByText('Test Client', { selector: '.profile-summary span' })).toBeTruthy());
 
     fireEvent.change(screen.getByLabelText('Reason', { selector: '#profile-client-association-reason' }), { target: { value: 'Verified detachment' } });
     fireEvent.click(screen.getByRole('button', { name: 'Detach client' }));
     fireEvent.click(screen.getByRole('button', { name: 'Confirm Detach client' }));
     await waitFor(() => expect(detachProfile).toHaveBeenCalledTimes(1));
-    await waitFor(() => expect(screen.getByText('Not assigned')).toBeTruthy());
+    await waitFor(() => expect(screen.getByText('Unassigned')).toBeTruthy());
     expect(current.version).toBe(7);
     expect(current.metadataVersion).toBe(9);
   });
@@ -241,7 +268,7 @@ describe('Profile card client relationship (#870)', () => {
     expect(assignProfile).toHaveBeenCalledTimes(1);
     current = { ...current, metadataVersion: 5, linkedClientId: 'client_test' };
     fireEvent.click(screen.getByRole('button', { name: 'Refresh relationship' }));
-    await waitFor(() => expect(screen.getByText('Test Client', { selector: 'dd' })).toBeTruthy());
+    await waitFor(() => expect(screen.getByText('Test Client', { selector: '.profile-summary span' })).toBeTruthy());
     expect(screen.queryByText(/Relationship command completed, but the new metadata version was not confirmed/)).toBeNull();
     expect(assignProfile).toHaveBeenCalledTimes(1);
   });
@@ -356,12 +383,12 @@ describe('ProfilesWorkspace generation refresh (#802 F06)', () => {
       'tenant_test', 'actor_test', 'profile_test', 7, 'READY',
     );
     expect(screen.getByText('Open requested. The first launch can take more than a minute.')).toBeTruthy();
-    expect(screen.getByText('Verified copy recorded')).toBeTruthy();
+    expect(screen.getByText('Cloud copy available')).toBeTruthy();
     expect(profileLookup).toHaveBeenCalledTimes(2); // initial projection + read-only observation after handoff
 
     localOpen.mockImplementationOnce(() => { throw new Error('protocol unavailable'); });
     fireEvent.click(open);
-    expect(screen.getByRole('alert').textContent).toContain('Could not send the Open request');
+    expect(screen.getByRole('alert').textContent).toContain('Could not hand off');
     expect(screen.queryByText(/Open requested/)).toBeNull();
   });
 
@@ -398,7 +425,7 @@ describe('ProfilesWorkspace generation refresh (#802 F06)', () => {
     await waitFor(() => expect(open.disabled).toBe(false));
     // The Generation controls are intentionally inside a collapsed advanced
     // disclosure. Exercise the real operator path rather than querying hidden UI.
-    fireEvent.click(screen.getByText('Administration and diagnostics'));
+    fireEvent.click(screen.getByText('Advanced administration'));
     fireEvent.change(screen.getAllByLabelText('Generation ID')[0]!, { target: { value: 'generation_test' } });
     fireEvent.click(screen.getByRole('button', { name: 'Lookup generation' }));
     await screen.findByRole('button', { name: 'deactivate generation' });
@@ -458,7 +485,7 @@ describe('ProfilesWorkspace generation refresh (#802 F06)', () => {
     );
     const view = render(provider('profile_old'));
     await screen.findByRole('button', { name: 'Open browser' });
-    fireEvent.click(screen.getByText('Administration and diagnostics'));
+    fireEvent.click(screen.getByText('Advanced administration'));
     fireEvent.change(screen.getAllByLabelText('Generation ID')[0]!, { target: { value: 'generation_old' } });
     fireEvent.click(screen.getByRole('button', { name: 'Lookup generation' }));
     await screen.findByRole('button', { name: 'deactivate generation' });
@@ -602,10 +629,10 @@ describe('ProfilesWorkspace generation refresh (#802 F06)', () => {
         </TenantProvider>
       </QueryClientProvider>,
     );
-    await screen.findByText('This profile was deleted and cannot be opened.');
+    await screen.findByText('Cannot open a DELETED profile.');
     const open = screen.getByRole('button', { name: 'Open browser' }) as HTMLButtonElement;
     expect(open.disabled).toBe(true);
-    expect(screen.getByText('This profile was deleted and cannot be opened.')).toBeTruthy();
+    expect(screen.getByText('Cannot open a DELETED profile.')).toBeTruthy();
     fireEvent.click(open);
     expect(localOpen).not.toHaveBeenCalled();
   });
@@ -626,10 +653,10 @@ describe('ProfilesWorkspace generation refresh (#802 F06)', () => {
         </TenantProvider>
       </QueryClientProvider>,
     );
-    await screen.findByText('This account has no operator permission for this profile.');
+    await screen.findByText('Operator permission is required.');
     const open = screen.getByRole('button', { name: 'Open browser' }) as HTMLButtonElement;
     expect(open.disabled).toBe(true);
-    expect(screen.getByText('This account has no operator permission for this profile.')).toBeTruthy();
+    expect(screen.getByText('Operator permission is required.')).toBeTruthy();
     fireEvent.click(open);
     expect(localOpen).not.toHaveBeenCalled();
   });
@@ -698,7 +725,7 @@ describe('ProfilesWorkspace generation refresh (#802 F06)', () => {
     );
     const view = render(provider('profile_old'));
     await screen.findByRole('button', { name: 'Open browser' });
-    fireEvent.click(screen.getByText('Administration and diagnostics'));
+    fireEvent.click(screen.getByText('Advanced administration'));
     fireEvent.change(screen.getAllByLabelText('Generation ID')[0]!, { target: { value: 'generation_old' } });
     fireEvent.click(screen.getByRole('button', { name: 'Lookup generation' }));
     fireEvent.click(screen.getByRole('button', { name: 'Load coordinator snapshot' }));
@@ -769,7 +796,7 @@ describe('ProfilesWorkspace generation refresh (#802 F06)', () => {
       </QueryClientProvider>,
     );
     await screen.findByRole('button', { name: 'Open browser' });
-    fireEvent.click(screen.getByText('Administration and diagnostics'));
+    fireEvent.click(screen.getByText('Advanced administration'));
     fireEvent.change(screen.getAllByLabelText('Generation ID')[0]!, { target: { value: 'generation_old' } });
     fireEvent.click(screen.getByRole('button', { name: 'Lookup generation' }));
     expect((await screen.findByRole('button', { name: 'activate generation' }) as HTMLButtonElement).disabled).toBe(true);

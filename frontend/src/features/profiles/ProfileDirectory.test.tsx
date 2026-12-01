@@ -3,12 +3,12 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { TenantProvider } from '../../app/TenantContext';
 import { dispatchBrowserProfileOpen, getProfile, listProfiles } from './api';
-import { invokeProfileBridgeDiagnostics } from '../../shared/bridgeDiagnostics';
+import type { ProfileListPageDto } from './api';
 import { ApiProblem } from '../../shared/api/openapi-runtime';
 import { ProfileDirectory } from './ProfileDirectory';
+import { reconcileObservedProfile } from './useProfileObservation';
 
 vi.mock('./api', () => ({ listProfiles: vi.fn(), getProfile: vi.fn(), dispatchBrowserProfileOpen: vi.fn() }));
-vi.mock('../../shared/bridgeDiagnostics', () => ({ invokeProfileBridgeDiagnostics: vi.fn() }));
 
 const mockedListProfiles = vi.mocked(listProfiles);
 const mockedGetProfile = vi.mocked(getProfile);
@@ -37,6 +37,16 @@ describe('ProfileDirectory tenant bootstrap boundary', () => {
     }));
   });
 
+  it('never pairs a previous client name with a newly observed assignment', () => {
+    const listed: ProfileListPageDto['profiles'][number] = {
+      profileId: 'profile_test', displayName: 'Test', status: 'READY', version: 1, metadataVersion: 1,
+      linkedClientId: 'client_old', linkedClientName: 'Old client', activeGenerationId: null, canOperate: true,
+    };
+    const latest = { ...listed, linkedClientId: 'client_new', metadataVersion: 2 };
+    expect(reconcileObservedProfile(listed, latest).linkedClientName).toBeNull();
+    expect(reconcileObservedProfile(listed, { ...latest, linkedClientId: null }).linkedClientName).toBeNull();
+  });
+
   it('does not start a tenant-scoped profile request while tenant authorization is unresolved', async () => {
     renderDirectory(() => new Promise(() => undefined));
 
@@ -44,9 +54,8 @@ describe('ProfileDirectory tenant bootstrap boundary', () => {
     expect(mockedListProfiles).not.toHaveBeenCalled();
   });
 
-  it('hides terminal deleted profiles until explicitly requested', async () => {
-    mockedListProfiles.mockResolvedValue({
-      profiles: [
+  it('requests deleted profiles only through the server status filter', async () => {
+    const active: ProfileListPageDto['profiles'][number] =
         {
           profileId: 'profile_active_test',
           displayName: 'Test profile_active_test',
@@ -55,7 +64,8 @@ describe('ProfileDirectory tenant bootstrap boundary', () => {
           linkedClientId: null,
           activeGenerationId: 'generation_active_test',
           canOperate: true,
-        },
+        };
+    const deleted: ProfileListPageDto['profiles'][number] =
         {
           profileId: 'profile_deleted_test',
           displayName: 'Test profile_deleted_test',
@@ -64,10 +74,10 @@ describe('ProfileDirectory tenant bootstrap boundary', () => {
           linkedClientId: null,
           activeGenerationId: null,
           canOperate: false,
-        },
-      ],
-      nextCursor: null,
-    });
+        };
+    mockedListProfiles.mockImplementation(async (_tenant, _signal, _cursor, _limit, filter) => ({
+      profiles: filter?.status === 'DELETED' ? [deleted] : [active], nextCursor: null,
+    }));
 
     renderDirectory(async () => ({
       tenants: [{
@@ -78,29 +88,18 @@ describe('ProfileDirectory tenant bootstrap boundary', () => {
       }],
     }));
 
-    expect(await screen.findByText('profile_active_test')).toBeTruthy();
-    expect(screen.queryByText('profile_deleted_test')).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: 'Show deleted profiles (1)' }));
-    expect(screen.getByText('profile_deleted_test')).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: 'Hide deleted profiles' }));
-    expect(screen.queryByText('profile_deleted_test')).toBeNull();
-    // Presentation filtering must not issue a second tenant query.
-    expect(mockedListProfiles).toHaveBeenCalledTimes(1);
+    expect(await screen.findByRole('button', { name: 'Test profile_active_test' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Test profile_deleted_test' })).toBeNull();
+    fireEvent.change(screen.getByRole('combobox', { name: 'Filter profiles by status' }), { target: { value: 'DELETED' } });
+    expect(await screen.findByRole('button', { name: 'Test profile_deleted_test' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Test profile_active_test' })).toBeNull();
+    expect(mockedListProfiles.mock.calls[1]?.[4]).toEqual({ search: '', status: 'DELETED' });
+    fireEvent.change(screen.getByRole('combobox', { name: 'Filter profiles by status' }), { target: { value: 'ACTIVE' } });
+    expect(await screen.findByRole('button', { name: 'Test profile_active_test' })).toBeTruthy();
   });
 
-  it('does not offer another page when all loaded profiles are deleted and there is no next cursor', async () => {
-    mockedListProfiles.mockResolvedValue({
-      profiles: [{
-        profileId: 'profile_only_deleted',
-          displayName: 'Test profile_only_deleted',
-        status: 'DELETED',
-        version: 3, metadataVersion: 3,
-        linkedClientId: null,
-        activeGenerationId: null,
-        canOperate: false,
-      }],
-      nextCursor: null,
-    });
+  it('shows a server-backed empty state without offering an absent cursor', async () => {
+    mockedListProfiles.mockResolvedValue({ profiles: [], nextCursor: null });
 
     renderDirectory(async () => ({
       tenants: [{
@@ -111,20 +110,18 @@ describe('ProfileDirectory tenant bootstrap boundary', () => {
       }],
     }));
 
-    expect(await screen.findByText('No active profiles loaded. Show deleted profiles.')).toBeTruthy();
-    expect(screen.queryByText(/or load more/)).toBeNull();
+    expect(await screen.findByText('No active profiles are visible in this organization.')).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Show more profiles' })).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: 'Show deleted profiles (1)' }));
-    expect(screen.getByText('profile_only_deleted')).toBeTruthy();
+    expect(mockedListProfiles.mock.calls[0]?.[4]).toEqual({ search: '', status: 'ACTIVE' });
   });
 
-  it('loads an active profile beyond a deleted-only first page using the server cursor', async () => {
+  it('loads a matching profile beyond the first server page using the same filter and cursor', async () => {
     mockedListProfiles.mockImplementation(async (_tenantId, _signal, cursor) => {
       if (cursor === 'next_test_page') {
         return {
           profiles: [{
             profileId: 'profile_page_two_ready',
-          displayName: 'Test profile_page_two_ready',
+            displayName: 'Test profile_page_two_ready',
             status: 'READY',
             version: 4, metadataVersion: 4,
             linkedClientId: null,
@@ -136,13 +133,13 @@ describe('ProfileDirectory tenant bootstrap boundary', () => {
       }
       return {
         profiles: [{
-          profileId: 'profile_page_one_deleted',
-          displayName: 'Test profile_page_one_deleted',
-          status: 'DELETED',
+          profileId: 'profile_page_one_ready',
+          displayName: 'Test profile_page_one_ready',
+          status: 'READY',
           version: 3, metadataVersion: 3,
           linkedClientId: null,
           activeGenerationId: null,
-          canOperate: false,
+          canOperate: true,
         }],
         nextCursor: 'next_test_page',
       };
@@ -157,17 +154,13 @@ describe('ProfileDirectory tenant bootstrap boundary', () => {
       }],
     }));
 
-    expect(await screen.findByText('No active profiles loaded. Show deleted profiles or load more.')).toBeTruthy();
-    expect(screen.queryByText('profile_page_one_deleted')).toBeNull();
+    expect(await screen.findByRole('button', { name: 'Test profile_page_one_ready' })).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Show more profiles' }));
-    expect(await screen.findByText('profile_page_two_ready')).toBeTruthy();
+    expect(await screen.findByRole('button', { name: 'Test profile_page_two_ready' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Show more profiles' })).toBeNull();
     expect(mockedListProfiles).toHaveBeenCalledTimes(2);
     expect(mockedListProfiles.mock.calls[1]?.[2]).toBe('next_test_page');
-
-    fireEvent.click(screen.getByRole('button', { name: 'Show deleted profiles (1)' }));
-    expect(screen.getByText('profile_page_one_deleted')).toBeTruthy();
-    expect(screen.getByText('profile_page_two_ready')).toBeTruthy();
+    expect(mockedListProfiles.mock.calls[1]?.[4]).toEqual({ search: '', status: 'ACTIVE' });
   });
 
   it('keeps already loaded profiles visible after a later page fails', async () => {
@@ -196,10 +189,10 @@ describe('ProfileDirectory tenant bootstrap boundary', () => {
       }],
     }));
 
-    expect(await screen.findByText('profile_page_one_ready')).toBeTruthy();
+    expect(await screen.findByRole('button', { name: 'Test profile_page_one_ready' })).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Show more profiles' }));
     await waitFor(() => expect(mockedListProfiles).toHaveBeenCalledTimes(2));
-    expect(screen.getByText('profile_page_one_ready')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Test profile_page_one_ready' })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Show more profiles' })).toBeTruthy();
   });
 
@@ -219,6 +212,29 @@ describe('ProfileDirectory tenant bootstrap boundary', () => {
 
     await waitFor(() => expect(mockedListProfiles).toHaveBeenCalledTimes(1));
     expect(mockedListProfiles.mock.calls[0]?.[0]).toBe('tenant_01JAUTH');
+  });
+
+  it('only links a client name when the server separately authorizes that client', async () => {
+    mockedListProfiles.mockResolvedValue({ profiles: [
+      { profileId: 'profile_visible_client', displayName: 'Sales browser', status: 'READY',
+        version: 2, metadataVersion: 1, linkedClientId: 'client_visible',
+        linkedClientName: 'Sales team', activeGenerationId: null, canOperate: true },
+      { profileId: 'profile_restricted_client', displayName: 'Private browser', status: 'READY',
+        version: 2, metadataVersion: 1, linkedClientId: 'client_restricted',
+        linkedClientName: null, activeGenerationId: null, canOperate: true },
+    ], nextCursor: null });
+    renderDirectory(async () => ({ tenants: [{
+      tenantId: 'tenant_01JAUTH', displayName: 'Organization', actorId: 'actor_01JAUTH', role: 'MEMBER',
+    }] }));
+
+    const visible = await screen.findByRole('row', { name: /Sales browser/ });
+    expect(within(visible).getByRole('link', { name: 'Sales team' }).getAttribute('href'))
+      .toBe('/clients/client_visible?tenant=tenant_01JAUTH');
+    const restricted = screen.getByRole('row', { name: /Private browser/ });
+    expect(within(restricted).getByText('Restricted client')).toBeTruthy();
+    expect(within(restricted).queryByRole('link')).toBeNull();
+    expect(restricted.textContent).not.toContain('client_restricted');
+    expect(screen.queryByRole('button', { name: 'View details' })).toBeNull();
   });
 
   it('opens DRAFT and READY profiles directly from their list rows with the existing native URI owner', async () => {
@@ -241,55 +257,56 @@ describe('ProfileDirectory tenant bootstrap boundary', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Open browser for Ready browser' }));
     expect(mockedOpen).toHaveBeenNthCalledWith(2, 'tenant_01JAUTH', 'actor_01JAUTH', 'profile_ready_click', 7, 'READY');
     expect(screen.getAllByText(/Open requested. The first launch can take more than a minute/)).toHaveLength(2);
-    fireEvent.click(screen.getByLabelText('More actions for Draft browser'));
-    fireEvent.click(screen.getAllByRole('button', { name: 'Copy diagnostics' })[0]!);
-    expect(invokeProfileBridgeDiagnostics).toHaveBeenCalledTimes(1);
-    expect(mockedOpen).toHaveBeenCalledTimes(2); // diagnostics never replays Open
+    expect(screen.queryByRole('button', { name: 'Copy diagnostics' })).toBeNull();
+    expect(mockedOpen).toHaveBeenCalledTimes(2);
     expect(mockedListProfiles).toHaveBeenCalledTimes(1);
     expect(onSelect).not.toHaveBeenCalled();
-    fireEvent.click(screen.getAllByRole('button', { name: 'View details' })[0]!);
+    fireEvent.click(screen.getByRole('button', { name: 'Draft browser' }));
     expect(onSelect).toHaveBeenCalledWith('profile_draft_click');
   });
 
-  it('searches loaded rows and filters status without issuing new tenant requests or Open', async () => {
-    mockedListProfiles.mockResolvedValue({
-      profiles: [
+  it('searches all authorized profiles on the server and filters without dispatching Open', async () => {
+    const items: ProfileListPageDto['profiles'] = [
         { profileId: 'profile_sales', displayName: 'Sales browser', status: 'READY', version: 2,
           metadataVersion: 2, linkedClientId: 'client_sales', activeGenerationId: null, canOperate: true },
         { profileId: 'profile_review', displayName: 'Review browser', status: 'DIRTY_LOCAL', version: 5,
           metadataVersion: 3, linkedClientId: null, activeGenerationId: null, canOperate: true },
-      ],
+      ];
+    mockedListProfiles.mockImplementation(async (_tenant, _signal, _cursor, _limit, filter) => ({
+      profiles: items.filter((profile) => (!filter?.search || profile.displayName.toLowerCase().includes(filter.search.toLowerCase()))
+        && (filter?.status !== 'ATTENTION' || profile.status === 'DIRTY_LOCAL')),
       nextCursor: null,
-    });
+    }));
     renderDirectory(async () => ({ tenants: [{
       tenantId: 'tenant_01JAUTH', displayName: 'Organization', actorId: 'actor_01JAUTH', role: 'MEMBER',
     }] }));
 
     expect(await screen.findByText('Sales browser')).toBeTruthy();
     expect(screen.getByText('Review browser')).toBeTruthy();
-    fireEvent.change(screen.getByRole('searchbox', { name: 'Search loaded profiles' }), { target: { value: 'client_sales' } });
-    expect(screen.getByText('Sales browser')).toBeTruthy();
-    expect(screen.queryByText('Review browser')).toBeNull();
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search profiles' }), { target: { value: 'Sales' } });
+    await waitFor(() => expect(mockedListProfiles.mock.lastCall?.[4]).toEqual({ search: 'Sales', status: 'ACTIVE' }));
+    expect(await screen.findByText('Sales browser')).toBeTruthy();
+    await waitFor(() => expect(screen.queryByText('Review browser')).toBeNull());
     fireEvent.change(screen.getByRole('searchbox'), { target: { value: '' } });
-    fireEvent.change(screen.getByRole('combobox', { name: 'Filter profiles by status' }), { target: { value: 'attention' } });
+    fireEvent.change(screen.getByRole('combobox', { name: 'Filter profiles by status' }), { target: { value: 'ATTENTION' } });
+    await waitFor(() => expect(mockedListProfiles.mock.lastCall?.[4]).toEqual({ search: '', status: 'ATTENTION' }));
+    expect(await screen.findByText('Review browser')).toBeTruthy();
     expect(screen.queryByText('Sales browser')).toBeNull();
-    expect(screen.getByText('Review browser')).toBeTruthy();
-    expect(mockedListProfiles).toHaveBeenCalledTimes(1);
     expect(mockedOpen).not.toHaveBeenCalled();
   });
 
   it('disables direct Open for viewer grants and non-launchable or deleted lifecycle states', async () => {
-    mockedListProfiles.mockResolvedValue({
-      profiles: [
+    const items: ProfileListPageDto['profiles'] = [
         { profileId: 'profile_viewer_only', displayName: 'Viewer only', status: 'READY', version: 3,
           metadataVersion: 3, linkedClientId: null, activeGenerationId: null, canOperate: false },
         { profileId: 'profile_suspended', displayName: 'Suspended browser', status: 'SUSPENDED', version: 8,
           metadataVersion: 3, linkedClientId: null, activeGenerationId: null, canOperate: true },
         { profileId: 'profile_deleted', displayName: 'Deleted browser', status: 'DELETED', version: 9,
           metadataVersion: 5, linkedClientId: null, activeGenerationId: null, canOperate: true },
-      ],
-      nextCursor: null,
-    });
+      ];
+    mockedListProfiles.mockImplementation(async (_tenant, _signal, _cursor, _limit, filter) => ({
+      profiles: filter?.status === 'DELETED' ? [items[2]!] : items.slice(0, 2), nextCursor: null,
+    }));
     renderDirectory(async () => ({ tenants: [{
       tenantId: 'tenant_01JAUTH', displayName: 'Organization', actorId: 'actor_01JAUTH', role: 'MEMBER',
     }] }));
@@ -303,8 +320,8 @@ describe('ProfileDirectory tenant bootstrap boundary', () => {
     expect(suspended.title).toContain('SUSPENDED');
     expect(screen.getByText('Cannot open a SUSPENDED profile.')).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Open browser for Deleted browser' })).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: 'Show deleted profiles (1)' }));
-    expect((screen.getByRole('button', { name: 'Open browser for Deleted browser' }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.change(screen.getByRole('combobox', { name: 'Filter profiles by status' }), { target: { value: 'DELETED' } });
+    expect((await screen.findByRole('button', { name: 'Open browser for Deleted browser' }) as HTMLButtonElement).disabled).toBe(true);
     expect(mockedOpen).not.toHaveBeenCalled();
   });
 
@@ -325,7 +342,7 @@ describe('ProfileDirectory tenant bootstrap boundary', () => {
     expect(screen.queryByText(/sensitive native details/)).toBeNull();
   });
 
-  it('only watches the clicked row and does not confuse activation of an older cloud copy with this Open saving', async () => {
+  it('only watches the clicked row and does not confuse an older cloud copy with this Open saving', async () => {
     mockedListProfiles.mockResolvedValue({ profiles: [
       { profileId: 'profile_observed', displayName: 'Observed browser', status: 'READY', version: 5,
         metadataVersion: 2, linkedClientId: null, activeGenerationId: 'generation_before', canOperate: true },
@@ -343,26 +360,10 @@ describe('ProfileDirectory tenant bootstrap boundary', () => {
     await waitFor(() => expect(mockedGetProfile).toHaveBeenCalledTimes(1));
     expect(mockedGetProfile).toHaveBeenCalledWith('tenant_01JAUTH', 'profile_observed');
     expect(screen.getByText('Previous cloud copy available. Waiting for a profile update.')).toBeTruthy();
-    await waitFor(() => expect((screen.getByRole('button', { name: 'Check status for profile_observed' }) as HTMLButtonElement).disabled).toBe(false));
-
-    mockedGetProfile.mockResolvedValueOnce({
-      profileId: 'profile_observed', displayName: 'Renamed browser', status: 'READY', version: 6,
-      metadataVersion: 4, linkedClientId: null, activeGenerationId: 'generation_before', canOperate: true,
-    });
-    fireEvent.click(screen.getByRole('button', { name: 'Check status for profile_observed' }));
-    await waitFor(() => expect(mockedGetProfile).toHaveBeenCalledTimes(2));
-    await waitFor(() => expect((screen.getByRole('button', { name: 'Check status for Renamed browser' }) as HTMLButtonElement).disabled).toBe(false));
-    expect(screen.getByText('Previous cloud copy available. Waiting for a profile update.')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /Check status for/ })).toBeNull();
     expect(screen.queryByText(/New cloud copy confirmed/)).toBeNull();
-
-    mockedGetProfile.mockResolvedValueOnce({
-      profileId: 'profile_observed', displayName: 'Renamed browser', status: 'READY', version: 7,
-      metadataVersion: 4, linkedClientId: null, activeGenerationId: 'generation_activated', canOperate: true,
-    });
-    fireEvent.click(screen.getByRole('button', { name: 'Check status for Renamed browser' }));
-    expect(await screen.findByText('Active cloud copy updated. This does not confirm which browser session saved it.')).toBeTruthy();
     expect(mockedOpen).toHaveBeenCalledTimes(1);
-    expect(mockedGetProfile).toHaveBeenCalledTimes(3);
+    expect(mockedGetProfile).toHaveBeenCalledTimes(1);
     expect(screen.queryByText(/New cloud copy confirmed/)).toBeNull();
   });
 
@@ -445,7 +446,7 @@ describe('ProfileDirectory tenant bootstrap boundary', () => {
     }] }));
     fireEvent.click(await screen.findByRole('button', { name: 'Open browser for Revoked browser' }));
     expect(await screen.findByText('Profile access is no longer available. Automatic checks stopped.')).toBeTruthy();
-    expect(screen.getByText(/Status: Ready · Cloud copy available/)).toBeTruthy();
+    expect(within(screen.getByRole('row', { name: /Revoked browser/ })).getByText('Ready')).toBeTruthy();
     expect(mockedGetProfile).toHaveBeenCalledTimes(1);
     await act(async () => { fireEvent.focus(window); await Promise.resolve(); });
     expect(mockedGetProfile).toHaveBeenCalledTimes(1);

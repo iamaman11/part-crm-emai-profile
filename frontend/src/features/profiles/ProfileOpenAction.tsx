@@ -8,7 +8,7 @@ type OpenableProfile = Pick<ProfileProjection, 'profileId' | 'displayName' | 'st
 
 export const PROFILE_OPEN_REQUESTED = 'Open requested. The first launch can take more than a minute.';
 
-/** A list-row user gesture. The installed Bridge owns launch admission; the
+/** A shared profile Open user gesture. The installed Bridge owns launch admission; the
  * CRM read projection only explains whether this actor may request Open.
  */
 export function ProfileOpenAction({
@@ -18,6 +18,9 @@ export function ProfileOpenAction({
   observation,
   dispatchOpen,
   onError,
+  compact = false,
+  blockedReason = null,
+  buttonLabel,
 }: {
   tenantId: string;
   actorId: string | null;
@@ -25,6 +28,9 @@ export function ProfileOpenAction({
   observation: ReturnType<typeof useProfileObservation>;
   dispatchOpen: typeof dispatchBrowserProfileOpen;
   onError: (error: Error | null) => void;
+  compact?: boolean;
+  blockedReason?: string | null;
+  buttonLabel?: string;
 }) {
   const reasonId = useId();
   const [openRequested, setOpenRequested] = useState(false);
@@ -32,7 +38,7 @@ export function ProfileOpenAction({
     : !actorId ? 'Organization access is unavailable.'
     : !profile.canOperate ? 'Operator permission is required.'
       : profile.status !== 'DRAFT' && profile.status !== 'READY'
-        ? `Cannot open a ${profile.status} profile.` : null;
+        ? `Cannot open a ${profile.status} profile.` : blockedReason;
 
   const open = () => {
     // No asynchronous preflight: the protocol dispatch remains in the actual
@@ -51,10 +57,10 @@ export function ProfileOpenAction({
   };
 
   return (
-    <div className="profile-open-control">
+    <div className={compact ? 'profile-open-control compact' : 'profile-open-control'}>
       <button
         type="button"
-        aria-label={`Open browser for ${profile.displayName}`}
+        aria-label={buttonLabel ?? `Open browser for ${profile.displayName}`}
         disabled={unavailable !== null}
         aria-describedby={unavailable ? reasonId : undefined}
         title={unavailable ?? 'Open with installed Profile Bridge'}
@@ -62,7 +68,7 @@ export function ProfileOpenAction({
       >
         Open browser
       </button>
-      <button
+      {!compact && <button
         type="button"
         className="secondary"
         aria-label={`Check status for ${profile.displayName}`}
@@ -70,8 +76,8 @@ export function ProfileOpenAction({
         onClick={() => { void observation.check(); }}
       >
         Check status
-      </button>
-      <details className="profile-row-tools">
+      </button>}
+      {!compact && <details className="profile-row-tools">
         <summary className="inline-summary" aria-label={`More actions for ${profile.displayName}`}>More</summary>
         <button
           type="button"
@@ -81,13 +87,13 @@ export function ProfileOpenAction({
         >
           Copy diagnostics
         </button>
-      </details>
+      </details>}
       {openRequested && (
         <small className="profile-open-reason" role="status">
           {PROFILE_OPEN_REQUESTED}
         </small>
       )}
-      <ProfileObservationStatus observation={observation} />
+      <ProfileObservationStatus observation={observation} compact={compact} />
       {unavailable && <small className="profile-open-reason" id={reasonId}>{unavailable}</small>}
     </div>
   );

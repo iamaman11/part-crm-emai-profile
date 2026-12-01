@@ -28,6 +28,7 @@ import type {
   CoordinatorCommandRequestDto,
   CoordinatorResponseDto,
   MutationReceipt,
+  OperatorProfileDirectoryFilter,
   ProfileCreateRequest,
   ProfileRenameRequest,
   ProfileDeleteResponse,
@@ -54,17 +55,21 @@ export type GenerationProjection = ProfileGenerationResponse;
 export type CoordinatorResponse = CoordinatorResponseDto;
 export type CoordinatorCommandDto = GeneratedCoordinatorCommandDto;
 export type { CoordinatorCommandRequestDto, ProfileListPageDto };
+export type ProfileDirectoryStatus = OperatorProfileDirectoryFilter;
 
 export function listProfiles(
   tenantId: string,
   signal?: AbortSignal,
   cursor?: string | null,
   limit = 50,
+  filter?: { search?: string; status?: ProfileDirectoryStatus },
 ): Promise<ProfileListPageDto> {
   return listProfilesOperation({
     tenantId,
     limit,
     ...(cursor === undefined || cursor === null ? {} : { cursor }),
+    ...(filter?.search ? { search: filter.search } : {}),
+    ...(filter?.status ? { status: filter.status } : {}),
     ...(signal === undefined ? {} : { signal }),
   });
 }

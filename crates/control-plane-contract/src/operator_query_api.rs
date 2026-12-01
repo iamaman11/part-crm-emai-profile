@@ -12,6 +12,8 @@ pub const PROFILE_STATUSES: [&str; 9] = [
     "DELETING",
     "DELETED",
 ];
+pub const PROFILE_DIRECTORY_FILTERS: [&str; 6] =
+    ["ACTIVE", "READY", "IN_USE", "ATTENTION", "DELETED", "ALL"];
 pub const MEMBERSHIP_ROLES: [&str; 2] = ["TENANT_OWNER", "MEMBER"];
 pub const MEMBERSHIP_STATUSES: [&str; 3] = ["ACTIVE", "SUSPENDED", "REVOKED"];
 pub const MAILBOX_PROVIDERS: [&str; 4] =
@@ -27,6 +29,7 @@ pub struct ProfileListItemDto {
     pub version: u64,
     pub metadata_version: u64,
     pub linked_client_id: Option<String>,
+    pub linked_client_name: Option<String>,
     pub active_generation_id: Option<String>,
     pub can_operate: bool,
 }
@@ -74,21 +77,22 @@ pub fn openapi_fragment() -> Value {
     json!({
         "paths": {
             "/api/v1/tenants/{tenantId}/profiles": {
-                "get": list_operation("listProfiles", "ProfileListPageDto", None)
+                "get": list_operation("listProfiles", "ProfileListPageDto", None, true)
             },
             "/api/v1/tenants/{tenantId}/clients/{clientId}/profiles": {
-                "get": list_operation("listClientProfiles", "ProfileListPageDto", Some("clientId"))
+                "get": list_operation("listClientProfiles", "ProfileListPageDto", Some("clientId"), false)
             },
             "/api/v1/tenants/{tenantId}/members": {
-                "get": list_operation("listMembers", "MemberListPageDto", None)
+                "get": list_operation("listMembers", "MemberListPageDto", None, false)
             },
             "/api/v1/tenants/{tenantId}/mailboxes": {
-                "get": list_operation("listMailboxes", "MailboxListPageDto", None)
+                "get": list_operation("listMailboxes", "MailboxListPageDto", None, false)
             }
         },
         "components": {
             "schemas": {
                 "OperatorProfileStatus": string_enum(&PROFILE_STATUSES),
+                "OperatorProfileDirectoryFilter": string_enum(&PROFILE_DIRECTORY_FILTERS),
                 "OperatorMembershipRole": string_enum(&MEMBERSHIP_ROLES),
                 "OperatorMembershipStatus": string_enum(&MEMBERSHIP_STATUSES),
                 "OperatorMailboxProvider": string_enum(&MAILBOX_PROVIDERS),
@@ -104,6 +108,9 @@ pub fn openapi_fragment() -> Value {
                         "version": {"type": "integer", "minimum": 1},
                         "metadataVersion": {"type": "integer", "minimum": 1},
                         "linkedClientId": nullable_opaque_id_schema(),
+                        "linkedClientName": {
+                            "oneOf": [{"type": "string", "minLength": 1, "maxLength": 200}, {"type": "null"}]
+                        },
                         "activeGenerationId": nullable_opaque_id_schema(),
                         "canOperate": {"type": "boolean"}
                     }
@@ -173,7 +180,12 @@ pub fn openapi_fragment() -> Value {
     })
 }
 
-fn list_operation(operation_id: &str, response_schema: &str, resource_id: Option<&str>) -> Value {
+fn list_operation(
+    operation_id: &str,
+    response_schema: &str,
+    resource_id: Option<&str>,
+    profile_directory: bool,
+) -> Value {
     let mut parameters = vec![
         json!({"$ref": "#/components/parameters/CorrelationHeader"}),
         json!({
@@ -205,6 +217,16 @@ fn list_operation(operation_id: &str, response_schema: &str, resource_id: Option
             "schema": {"type": "string", "minLength": 1, "maxLength": 512}
         }),
     ]);
+    if profile_directory {
+        parameters.push(json!({
+            "name": "search", "in": "query", "required": false,
+            "schema": {"type": "string", "maxLength": 80}
+        }));
+        parameters.push(json!({
+            "name": "status", "in": "query", "required": false,
+            "schema": schema_ref("OperatorProfileDirectoryFilter")
+        }));
+    }
     json!({
         "operationId": operation_id,
         "parameters": parameters,
@@ -352,6 +374,7 @@ mod tests {
             version: 3,
             metadata_version: 2,
             linked_client_id: None,
+            linked_client_name: None,
             active_generation_id: None,
             can_operate: false,
         };

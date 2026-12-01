@@ -126,7 +126,6 @@ export function ClientsWorkspace({
       />
 
       <section className="panel client-overview">
-        <span className="eyebrow">Client overview</span>
         <h2>{selectedClient?.displayName ?? 'Choose a client'}</h2>
         <StatusMessage
           state={

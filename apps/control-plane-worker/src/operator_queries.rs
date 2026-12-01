@@ -5,6 +5,7 @@ use crate::access_session::{
 use crate::composition::{client_application, query_repository};
 use application_ports::query_mailboxes::{MailboxBindingStatus, MailboxProvider};
 use application_ports::query_profiles::ProfileStatus;
+use application_ports::query_profiles::{ProfileDirectoryFilter, ProfileDirectoryStatus};
 use application_ports::{QueryCursor, QueryPageRequest, QueryPageSize};
 use control_plane_contract::RouteClass;
 use control_plane_contract::operator_query_api::{
@@ -35,7 +36,9 @@ pub async fn dispatch(route: RouteClass, request: &Request, env: &Env) -> Result
     let Some(actor) = resolve_active_request_actor(request, env, Some(tenant_id)).await? else {
         return neutral_not_found(&correlation_hint(request));
     };
-    let page = match page_request(request) {
+    let profile_directory = matches!(route, RouteClass::ProfileCollectionApi)
+        && matches!(client_scope_for_profile_route(&segments), Ok(None));
+    let (page, filter) = match page_request(request, profile_directory) {
         Ok(value) => value,
         Err(()) => {
             return problem(
@@ -51,7 +54,9 @@ pub async fn dispatch(route: RouteClass, request: &Request, env: &Env) -> Result
     match route {
         RouteClass::ProfileCollectionApi => {
             let result = match client_scope_for_profile_route(&segments) {
-                Ok(None) => list_profiles(actor.actor(), &repository, &repository, &page).await,
+                Ok(None) => {
+                    list_profiles(actor.actor(), &repository, &repository, &page, &filter).await
+                }
                 Ok(Some(client_id)) => {
                     let clients = client_application(env)?;
                     match get_visible_client(
@@ -94,6 +99,7 @@ pub async fn dispatch(route: RouteClass, request: &Request, env: &Env) -> Result
                             linked_client_id: profile
                                 .linked_client_id()
                                 .map(|value| value.as_str().to_owned()),
+                            linked_client_name: profile.linked_client_name().map(str::to_owned),
                             active_generation_id: profile
                                 .active_generation_id()
                                 .map(|value| value.as_str().to_owned()),
@@ -156,10 +162,15 @@ fn client_scope_for_profile_route(segments: &[&str]) -> Result<Option<ClientId>,
     }
 }
 
-fn page_request(request: &Request) -> Result<QueryPageRequest, ()> {
+fn page_request(
+    request: &Request,
+    profile_directory: bool,
+) -> Result<(QueryPageRequest, ProfileDirectoryFilter), ()> {
     let url = request.url().map_err(|_| ())?;
     let mut limit = DEFAULT_PAGE_SIZE;
     let mut cursor = None;
+    let mut search = None;
+    let mut status = None;
     for (key, value) in url.query_pairs() {
         match key.as_ref() {
             "limit" => {
@@ -171,11 +182,25 @@ fn page_request(request: &Request) -> Result<QueryPageRequest, ()> {
                 }
                 cursor = Some(QueryCursor::parse(value.into_owned()).map_err(|_| ())?);
             }
+            "search" if profile_directory => {
+                if search.is_some() {
+                    return Err(());
+                }
+                search = Some(value.into_owned());
+            }
+            "status" if profile_directory => {
+                if status.is_some() {
+                    return Err(());
+                }
+                status = Some(value.into_owned());
+            }
             _ => return Err(()),
         }
     }
     let limit = QueryPageSize::new(limit).map_err(|_| ())?;
-    Ok(QueryPageRequest::new(limit, cursor))
+    let status = ProfileDirectoryStatus::parse(status.as_deref()).map_err(|_| ())?;
+    let filter = ProfileDirectoryFilter::new(search.as_deref(), status).map_err(|_| ())?;
+    Ok((QueryPageRequest::new(limit, cursor), filter))
 }
 
 fn client_visibility_failure(

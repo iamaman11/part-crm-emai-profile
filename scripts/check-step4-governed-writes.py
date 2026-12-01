@@ -377,7 +377,7 @@ def validate_inverse_relationship_acl(database: sqlite3.Connection, errors: list
     def visible_profiles(actor_id: str) -> list[tuple[object, ...]]:
         return database.execute(
             profiles_sql,
-            (actor_id, client_id, tenant_id, "", actor_id, 26),
+            (actor_id, client_id, actor_id, tenant_id, "", actor_id, 26),
         ).fetchall()
 
     if len(visible_profiles("actor_owner_p1_fixture")) != 1:
@@ -392,6 +392,15 @@ def validate_inverse_relationship_acl(database: sqlite3.Connection, errors: list
         errors.append("PROFILE_VIEWER obtained direct Open authorization from a Client relationship")
     if visible_profiles("actor_member_profile_only_p1")[0][-1] != 0:
         errors.append("PROFILE_VIEWER obtained direct Open authorization from profile visibility")
+    # The independent Client-name projection must not alter Profile visibility or Open authority.
+    for actor_id, expected_name in (
+        ("actor_owner_p1_fixture", "Client B"),
+        ("actor_member_profile_p1", "Client B"),
+        ("actor_member_profile_only_p1", None),
+    ):
+        rows = visible_profiles(actor_id)
+        if len(rows) != 1 or rows[0][7] != expected_name:
+            errors.append(f"{actor_id}: incorrect independently authorized Client name")
     if visible_profiles("actor_member_client_only_p1"):
         errors.append("Client relationship leaked attached Profile without an independent Profile grant")
     if visible_profiles("actor_member_no_client_p1"):
