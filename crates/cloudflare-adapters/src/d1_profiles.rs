@@ -78,25 +78,27 @@ impl ProfileApplicationPort for D1ProfileApplicationRepository {
             envelope: mutation_envelope(evidence, write.event_payload_json()),
         };
         let persisted = match write.assignment() {
-            Some(assignment) => self
-                .governed
-                .create_and_attach_profile(
-                    actor,
-                    mutation,
-                    assignment,
-                    map_profile_grant_role(write.creator_grant_role()),
-                    write.creator_grant_reason(),
-                )
-                .await,
-            None => self
-                .governed
-                .create_profile(
-                    actor,
-                    mutation,
-                    map_profile_grant_role(write.creator_grant_role()),
-                    write.creator_grant_reason(),
-                )
-                .await,
+            Some(assignment) => {
+                self.governed
+                    .create_and_attach_profile(
+                        actor,
+                        mutation,
+                        assignment,
+                        map_profile_grant_role(write.creator_grant_role()),
+                        write.creator_grant_reason(),
+                    )
+                    .await
+            }
+            None => {
+                self.governed
+                    .create_profile(
+                        actor,
+                        mutation,
+                        map_profile_grant_role(write.creator_grant_role()),
+                        write.creator_grant_reason(),
+                    )
+                    .await
+            }
         };
         persisted.map(|_| ()).map_err(map_write_error)
     }

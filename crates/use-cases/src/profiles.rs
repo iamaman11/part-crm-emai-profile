@@ -31,7 +31,10 @@ pub struct CreateProfileAttachment {
 impl CreateProfileAttachment {
     #[must_use]
     pub const fn new(client_id: ClientId, assignment_id: AssignmentId) -> Self {
-        Self { client_id, assignment_id }
+        Self {
+            client_id,
+            assignment_id,
+        }
     }
 }
 
@@ -472,9 +475,9 @@ mod tests {
     use crate::error::ApplicationError;
     use application_ports::CommandExecutionEvidence;
     use application_ports::profiles::{
-        ProfileApplicationPort, ProfileCreateClientContextPort, ProfileCreateWrite, ProfilePortError,
-        ProfilePortErrorClass, ProfileReadModel, ProfileRenameWrite, ProfileReplayDecision,
-        ProfileReplayReceipt,
+        ProfileApplicationPort, ProfileCreateClientContextPort, ProfileCreateWrite,
+        ProfilePortError, ProfilePortErrorClass, ProfileReadModel, ProfileRenameWrite,
+        ProfileReplayDecision, ProfileReplayReceipt,
     };
     use client_domain::{ClientKind, ClientRecord, ClientStatus};
     use contracts::ProblemCode;
@@ -557,12 +560,13 @@ mod tests {
             write: &ProfileCreateWrite,
         ) -> Result<(), ProfilePortError> {
             self.create_calls.set(self.create_calls.get() + 1);
-            self.observed_assignment.replace(write.assignment().map(|assignment| {
-                (
-                    assignment.client_id().clone(),
-                    assignment.assignment_id().clone(),
-                )
-            }));
+            self.observed_assignment
+                .replace(write.assignment().map(|assignment| {
+                    (
+                        assignment.client_id().clone(),
+                        assignment.assignment_id().clone(),
+                    )
+                }));
             match self.create_error.get() {
                 Some(class) => Err(ProfilePortError::new(class)),
                 None => Ok(()),
@@ -626,12 +630,14 @@ mod tests {
         ))
     }
 
-    fn create_and_attach_command()
-    -> Result<ExecuteCreateProfileCommand, Box<dyn std::error::Error>> {
-        Ok(create_command()?.with_attachment(CreateProfileAttachment::new(
-            ClientId::parse("client_01JPROFILEAPP")?,
-            AssignmentId::parse("assignment_01JPROFILEAPP")?,
-        )))
+    fn create_and_attach_command() -> Result<ExecuteCreateProfileCommand, Box<dyn std::error::Error>>
+    {
+        Ok(
+            create_command()?.with_attachment(CreateProfileAttachment::new(
+                ClientId::parse("client_01JPROFILEAPP")?,
+                AssignmentId::parse("assignment_01JPROFILEAPP")?,
+            )),
+        )
     }
 
     fn create_client(
