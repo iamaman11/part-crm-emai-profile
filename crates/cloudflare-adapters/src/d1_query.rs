@@ -701,13 +701,13 @@ fn map_profile_row(row: ProfileRow) -> Result<ProfileReadProjection, QueryPortEr
             .map(ClientId::parse)
             .transpose()
             .map_err(|_| integrity_error())?,
-        row.linked_client_name,
         row.active_generation_id
             .map(GenerationId::parse)
             .transpose()
             .map_err(|_| integrity_error())?,
         row.display_name,
     )
+    .with_linked_client_name(row.linked_client_name)
     .with_can_operate(can_operate))
 }
 

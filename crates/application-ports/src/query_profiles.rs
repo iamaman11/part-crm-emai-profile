@@ -105,7 +105,6 @@ impl ProfileReadProjection {
         version: AggregateVersion,
         metadata_version: AggregateVersion,
         linked_client_id: Option<ClientId>,
-        linked_client_name: Option<String>,
         active_generation_id: Option<GenerationId>,
         display_name: String,
     ) -> Self {
@@ -116,7 +115,7 @@ impl ProfileReadProjection {
             version,
             metadata_version,
             linked_client_id,
-            linked_client_name,
+            linked_client_name: None,
             active_generation_id,
             can_operate: false,
         }
@@ -159,6 +158,13 @@ impl ProfileReadProjection {
     #[must_use]
     pub const fn active_generation_id(&self) -> Option<&GenerationId> {
         self.active_generation_id.as_ref()
+    }
+
+    /// Display name independently authorized by the query owner, not by assignment.
+    #[must_use]
+    pub fn with_linked_client_name(mut self, linked_client_name: Option<String>) -> Self {
+        self.linked_client_name = linked_client_name;
+        self
     }
 
     /// Authorization already resolved by the query owner; never inferred by the UI.
