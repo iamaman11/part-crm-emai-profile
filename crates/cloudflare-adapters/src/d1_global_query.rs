@@ -271,7 +271,6 @@ fn map_profile_row(row: ProfileRow) -> Result<ProfileReadProjection, QueryPortEr
             .map(ClientId::parse)
             .transpose()
             .map_err(|_| integrity_error())?,
-        None,
         row.active_generation_id
             .map(GenerationId::parse)
             .transpose()
