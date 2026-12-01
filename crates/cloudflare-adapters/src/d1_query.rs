@@ -6,7 +6,7 @@ use application_ports::query_clients::{ClientReadModelPort, ClientReadProjection
 use application_ports::query_mailboxes::{MailboxReadModelPort, MailboxReadProjection};
 use application_ports::query_members::{MemberReadModelPort, MemberReadProjection};
 use application_ports::query_profiles::{
-    ClientProfileReadModelPort, ProfileReadModelPort, ProfileReadProjection,
+    ClientProfileReadModelPort, ProfileDirectoryFilter, ProfileReadModelPort, ProfileReadProjection,
 };
 use client_domain::{ClientKind, ClientStatus};
 use identity_access_domain::{MembershipRole, MembershipStatus};
@@ -21,7 +21,7 @@ use worker::query;
 
 const CLIENT_CURSOR_PREFIX: &str = "clients:";
 const PROFILE_CURSOR_PREFIX: &str = "profiles:";
-const PROFILE_DIRECTORY_CURSOR_PREFIX: &str = "profile-directory:";
+const PROFILE_DIRECTORY_CURSOR_PREFIX: &str = "profile-directory-v2:";
 // workers-rs query! binds i64 via serde-wasm-bindgen's JS Number serializer.
 // Values above Number.MAX_SAFE_INTEGER fail before the D1 query is dispatched.
 const MAX_D1_JS_INTEGER: i64 = 9_007_199_254_740_991;
@@ -141,16 +141,17 @@ impl ProfileReadModelPort for D1QueryRepository {
         &self,
         actor: &ActorContext,
         page: &QueryPageRequest,
+        filter: &ProfileDirectoryFilter,
     ) -> Result<QueryPage<ProfileReadProjection>, QueryPortError> {
         let (after_deleted, after_created_at_ms, after_profile_id) =
-            profile_directory_cursor(page)?;
+            profile_directory_cursor(page, filter)?;
         let fetch_limit = fetch_limit(page);
         let result = query!(
             &self.database,
             r#"
             SELECT profile.profile_id, profile.display_name, profile.status, profile.version, profile.metadata_version,
                    profile.created_at_ms,
-                   assignment.client_id AS linked_client_id,
+                   assignment.client_id AS linked_client_id, client.display_name AS linked_client_name,
                    profile.active_generation_id,
                    EXISTS (
                        SELECT 1 FROM memberships AS operator_member
@@ -173,6 +174,21 @@ impl ProfileReadModelPort for D1QueryRepository {
               ON assignment.tenant_id = profile.tenant_id
              AND assignment.profile_id = profile.profile_id
              AND assignment.closed_at_ms IS NULL
+            LEFT JOIN clients AS client
+              ON client.tenant_id = profile.tenant_id
+             AND client.client_id = assignment.client_id
+             AND EXISTS (
+                 SELECT 1 FROM memberships AS client_member
+                 WHERE client_member.tenant_id = client.tenant_id
+                   AND client_member.actor_id = ?
+                   AND client_member.status = 'ACTIVE'
+                   AND (client_member.role = 'TENANT_OWNER' OR EXISTS (
+                       SELECT 1 FROM client_grants AS client_grant
+                       WHERE client_grant.tenant_id = client.tenant_id
+                         AND client_grant.client_id = client.client_id
+                         AND client_grant.actor_id = client_member.actor_id
+                   ))
+             )
             WHERE profile.tenant_id = ?
               AND (
                   (profile.status = 'DELETED') > ?
@@ -183,6 +199,13 @@ impl ProfileReadModelPort for D1QueryRepository {
                           OR (profile.created_at_ms = ? AND profile.profile_id > ?)
                       )
                   )
+              )
+              AND instr(lower(profile.display_name), lower(?)) > 0
+              AND (
+                  ? = 'ALL'
+                  OR (? = 'ACTIVE' AND profile.status <> 'DELETED')
+                  OR (? = 'ATTENTION' AND profile.status IN ('DIRTY_LOCAL', 'QUARANTINED', 'SUSPENDED', 'SYNCING', 'DELETING'))
+                  OR profile.status = ?
               )
               AND EXISTS (
                   SELECT 1
@@ -208,12 +231,18 @@ impl ProfileReadModelPort for D1QueryRepository {
             LIMIT ?
             "#,
             actor.actor_id().as_str(),
+            actor.actor_id().as_str(),
             actor.tenant_scope().tenant_id().as_str(),
             after_deleted,
             after_deleted,
             after_created_at_ms,
             after_created_at_ms,
             after_profile_id.as_str(),
+            filter.search(),
+            filter.status().as_str(),
+            filter.status().as_str(),
+            filter.status().as_str(),
+            filter.status().as_str(),
             actor.actor_id().as_str(),
             fetch_limit,
         )
@@ -223,7 +252,7 @@ impl ProfileReadModelPort for D1QueryRepository {
         .map_err(dependency_error)?;
 
         let rows = result.results::<ProfileRow>().map_err(dependency_error)?;
-        profile_page(rows, page, profile_directory_next_cursor)
+        profile_page(rows, page, |row| profile_directory_next_cursor(row, filter))
     }
 }
 
@@ -241,7 +270,7 @@ impl ClientProfileReadModelPort for D1QueryRepository {
             r#"
             SELECT profile.profile_id, profile.display_name, profile.status, profile.version, profile.metadata_version,
                    profile.created_at_ms,
-                   assignment.client_id AS linked_client_id,
+                   assignment.client_id AS linked_client_id, client.display_name AS linked_client_name,
                    profile.active_generation_id,
                    EXISTS (
                        SELECT 1 FROM memberships AS operator_member
@@ -265,6 +294,21 @@ impl ClientProfileReadModelPort for D1QueryRepository {
              AND assignment.profile_id = profile.profile_id
              AND assignment.client_id = ?
              AND assignment.closed_at_ms IS NULL
+            LEFT JOIN clients AS client
+              ON client.tenant_id = profile.tenant_id
+             AND client.client_id = assignment.client_id
+             AND EXISTS (
+                 SELECT 1 FROM memberships AS client_member
+                 WHERE client_member.tenant_id = client.tenant_id
+                   AND client_member.actor_id = ?
+                   AND client_member.status = 'ACTIVE'
+                   AND (client_member.role = 'TENANT_OWNER' OR EXISTS (
+                       SELECT 1 FROM client_grants AS client_grant
+                       WHERE client_grant.tenant_id = client.tenant_id
+                         AND client_grant.client_id = client.client_id
+                         AND client_grant.actor_id = client_member.actor_id
+                   ))
+             )
             WHERE profile.tenant_id = ?
               AND profile.profile_id > ?
               AND EXISTS (
@@ -292,6 +336,7 @@ impl ClientProfileReadModelPort for D1QueryRepository {
             "#,
             actor.actor_id().as_str(),
             client_id.as_str(),
+            actor.actor_id().as_str(),
             actor.tenant_scope().tenant_id().as_str(),
             after.as_str(),
             actor.actor_id().as_str(),
@@ -409,6 +454,7 @@ struct ProfileRow {
     metadata_version: i64,
     created_at_ms: i64,
     linked_client_id: Option<String>,
+    linked_client_name: Option<String>,
     active_generation_id: Option<String>,
     can_operate: i64,
 }
@@ -450,12 +496,29 @@ fn profile_cursor(page: &QueryPageRequest) -> Result<String, QueryPortError> {
     Ok(value)
 }
 
-fn profile_directory_cursor(page: &QueryPageRequest) -> Result<(i64, i64, String), QueryPortError> {
+fn profile_directory_context(filter: &ProfileDirectoryFilter) -> String {
+    use core::fmt::Write;
+    let mut context = format!("{}:", filter.status().as_str());
+    for byte in filter.search().as_bytes() {
+        write!(&mut context, "{byte:02x}").expect("String formatting cannot fail");
+    }
+    context
+}
+
+fn profile_directory_cursor(
+    page: &QueryPageRequest,
+    filter: &ProfileDirectoryFilter,
+) -> Result<(i64, i64, String), QueryPortError> {
     let value = cursor_value(page, PROFILE_DIRECTORY_CURSOR_PREFIX)?;
     if value.is_empty() {
         return Ok((0, MAX_D1_JS_INTEGER, String::new()));
     }
-    let (bucket, remainder) = value.split_once(':').ok_or_else(invalid_cursor)?;
+    let (context, remainder) = value.split_once(':').ok_or_else(invalid_cursor)?;
+    let (search_hex, remainder) = remainder.split_once(':').ok_or_else(invalid_cursor)?;
+    if format!("{context}:{search_hex}") != profile_directory_context(filter) {
+        return Err(invalid_cursor());
+    }
+    let (bucket, remainder) = remainder.split_once(':').ok_or_else(invalid_cursor)?;
     let (created_at_ms, profile_id) = remainder.split_once(':').ok_or_else(invalid_cursor)?;
     let bucket = match bucket {
         "0" => 0,
@@ -470,7 +533,10 @@ fn profile_directory_cursor(page: &QueryPageRequest) -> Result<(i64, i64, String
     Ok((bucket, created_at_ms, profile_id.to_owned()))
 }
 
-fn profile_directory_next_cursor(row: &ProfileRow) -> Result<QueryCursor, QueryPortError> {
+fn profile_directory_next_cursor(
+    row: &ProfileRow,
+    filter: &ProfileDirectoryFilter,
+) -> Result<QueryCursor, QueryPortError> {
     if !(0..=MAX_D1_JS_INTEGER).contains(&row.created_at_ms) {
         return Err(integrity_error());
     }
@@ -481,7 +547,7 @@ fn profile_directory_next_cursor(row: &ProfileRow) -> Result<QueryCursor, QueryP
     };
     cursor(
         PROFILE_DIRECTORY_CURSOR_PREFIX,
-        &format!("{bucket}:{}:{}", row.created_at_ms, row.profile_id),
+        &format!("{}:{bucket}:{}:{}", profile_directory_context(filter), row.created_at_ms, row.profile_id),
     )
 }
 
@@ -630,6 +696,7 @@ fn map_profile_row(row: ProfileRow) -> Result<ProfileReadProjection, QueryPortEr
             .map(ClientId::parse)
             .transpose()
             .map_err(|_| integrity_error())?,
+        row.linked_client_name,
         row.active_generation_id
             .map(GenerationId::parse)
             .transpose()
@@ -743,6 +810,7 @@ mod tests {
     use application_ports::query::{
         QueryCursor, QueryPageRequest, QueryPageSize, QueryPortErrorClass,
     };
+    use application_ports::query_profiles::{ProfileDirectoryFilter, ProfileDirectoryStatus};
 
     #[test]
     fn domain_scoped_cursors_reject_cross_projection_reuse()
@@ -768,6 +836,7 @@ mod tests {
             metadata_version: 2,
             created_at_ms: 100,
             linked_client_id: None,
+            linked_client_name: None,
             active_generation_id: None,
             can_operate,
         };
@@ -781,6 +850,8 @@ mod tests {
     fn profile_directory_cursor_keeps_non_deleted_first_and_rejects_foreign_cursors()
     -> Result<(), Box<dyn std::error::Error>> {
         let page_size = QueryPageSize::new(1)?;
+        let filter = ProfileDirectoryFilter::new(None, ProfileDirectoryStatus::Active)
+            .expect("valid directory filter");
         let row = |id: &str, status: &str, time| ProfileRow {
             profile_id: id.to_owned(),
             display_name: id.to_owned(),
@@ -789,21 +860,22 @@ mod tests {
             metadata_version: 1,
             created_at_ms: time,
             linked_client_id: None,
+            linked_client_name: None,
             active_generation_id: None,
             can_operate: 0,
         };
         let first_page = QueryPageRequest::new(page_size, None);
         assert_eq!(
-            profile_directory_cursor(&first_page)?,
+            profile_directory_cursor(&first_page, &filter)?,
             (0, super::MAX_D1_JS_INTEGER, String::new())
         );
         assert!(super::MAX_D1_JS_INTEGER < i64::MAX);
         let safe_boundary = QueryCursor::parse(format!(
-            "profile-directory:0:{}:profile_01JQUERYNEW",
+            "profile-directory-v2:ACTIVE::0:{}:profile_01JQUERYNEW",
             super::MAX_D1_JS_INTEGER
         ))?;
         assert_eq!(
-            profile_directory_cursor(&QueryPageRequest::new(page_size, Some(safe_boundary)))?,
+            profile_directory_cursor(&QueryPageRequest::new(page_size, Some(safe_boundary)), &filter)?,
             (
                 0,
                 super::MAX_D1_JS_INTEGER,
@@ -817,41 +889,49 @@ mod tests {
                 row("profile_01JQUERYDELETED", "DELETED", 300),
             ],
             &first_page,
-            profile_directory_next_cursor,
+            |row| profile_directory_next_cursor(row, &filter),
         )?;
         let next = page.next_cursor().expect("more profiles").clone();
-        assert_eq!(next.as_str(), "profile-directory:0:200:profile_01JQUERYNEW");
+        assert_eq!(next.as_str(), "profile-directory-v2:ACTIVE::0:200:profile_01JQUERYNEW");
         assert_eq!(
-            profile_directory_cursor(&QueryPageRequest::new(page_size, Some(next)))?,
+            profile_directory_cursor(&QueryPageRequest::new(page_size, Some(next.clone())), &filter)?,
             (0, 200, "profile_01JQUERYNEW".to_owned())
         );
         assert_eq!(
-            profile_directory_next_cursor(&row("profile_01JQUERYDELETED", "DELETED", 300))?
+            profile_directory_next_cursor(&row("profile_01JQUERYDELETED", "DELETED", 300), &filter)?
                 .as_str(),
-            "profile-directory:1:300:profile_01JQUERYDELETED"
+            "profile-directory-v2:ACTIVE::1:300:profile_01JQUERYDELETED"
+        );
+        let changed_filter = ProfileDirectoryFilter::new(Some("other"), ProfileDirectoryStatus::Active)
+            .expect("valid changed filter");
+        assert_eq!(
+            profile_directory_cursor(&QueryPageRequest::new(page_size, Some(next)), &changed_filter)
+                .expect_err("cursor from another search must fail").class(),
+            QueryPortErrorClass::InvalidCursor
         );
         for value in [
             "profiles:profile_01JQUERYNEW",
-            "profile-directory:2:100:profile_01JQUERYNEW",
-            "profile-directory:0:-1:profile_01JQUERYNEW",
-            "profile-directory:0:abc:profile_01JQUERYNEW",
-            "profile-directory:0:100:invalid id",
+            "profile-directory:0:100:profile_01JQUERYNEW",
+            "profile-directory-v2:ACTIVE::2:100:profile_01JQUERYNEW",
+            "profile-directory-v2:ACTIVE::0:-1:profile_01JQUERYNEW",
+            "profile-directory-v2:ACTIVE::0:abc:profile_01JQUERYNEW",
+            "profile-directory-v2:ACTIVE::0:100:invalid id",
         ] {
             let page = QueryPageRequest::new(page_size, Some(QueryCursor::parse(value)?));
             assert_eq!(
-                profile_directory_cursor(&page)
+                profile_directory_cursor(&page, &filter)
                     .expect_err("invalid directory cursor")
                     .class(),
                 QueryPortErrorClass::InvalidCursor
             );
         }
         let beyond_js_number = QueryCursor::parse(format!(
-            "profile-directory:0:{}:profile_01JQUERYNEW",
+            "profile-directory-v2:ACTIVE::0:{}:profile_01JQUERYNEW",
             super::MAX_D1_JS_INTEGER + 1
         ))?;
         let page = QueryPageRequest::new(page_size, Some(beyond_js_number));
         assert_eq!(
-            profile_directory_cursor(&page)
+            profile_directory_cursor(&page, &filter)
                 .expect_err("timestamp exceeding JS Number safety must fail before D1 binding")
                 .class(),
             QueryPortErrorClass::InvalidCursor
@@ -861,7 +941,7 @@ mod tests {
                 "profile_01JQUERYNEW",
                 "READY",
                 super::MAX_D1_JS_INTEGER + 1
-            ))
+            ), &filter)
             .expect_err("out-of-range D1 row timestamp cannot yield a cursor")
             .class(),
             QueryPortErrorClass::IntegrityFailure

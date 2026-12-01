@@ -28,7 +28,6 @@ export function ClientRegistryList({
 
   return (
     <section className="panel">
-      <span className="eyebrow">Your workspace</span>
       <h2>Clients</h2>
       <div className="list-toolbar">
         <label className="search-field">Search clients

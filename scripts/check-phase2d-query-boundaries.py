@@ -244,7 +244,23 @@ def enforce(root: Path) -> None:
     profile_sql = d1_query.split("impl ProfileReadModelPort", 1)[1].split("impl MemberReadModelPort", 1)[0]
     if "profile_grants" not in profile_sql:
         fail("profile read projection must authorize through profile grants")
-    if "client_grants" in profile_sql:
+    # A linked Client's *name* is independently authorized for display. Such a
+    # grant may only appear in the LEFT JOIN which projects this optional name;
+    # it must never enter Profile visibility/operation WHERE predicates.
+    client_name_joins = re.compile(
+        r"LEFT JOIN clients AS client\s+ON.*?(?=\bWHERE profile\.tenant_id\s*=\s*\?)",
+        re.DOTALL,
+    )
+    joins = client_name_joins.findall(profile_sql)
+    if len(joins) != 2 or any(
+        "client_grants" not in join
+        or "client_member.status = 'ACTIVE'" not in join
+        or "client_member.role = 'TENANT_OWNER'" not in join
+        for join in joins
+    ):
+        fail("linked Client name must require separate active membership and Client grant in both profile projections")
+    outside_client_name_joins = client_name_joins.sub("", profile_sql)
+    if "client_grants" in outside_client_name_joins:
         fail("profile assignment/client grants must not become profile authorization")
 
 

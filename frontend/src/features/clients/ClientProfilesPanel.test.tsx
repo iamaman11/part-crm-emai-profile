@@ -103,6 +103,14 @@ function renderPanel(
   };
 }
 
+function openCreatePanel() {
+  fireEvent.click(screen.getByText('Create a profile for this client'));
+}
+
+function openAttachPanel() {
+  fireEvent.click(screen.getByText('Attach existing profile'));
+}
+
 describe('ClientProfilesPanel relationship and native Open navigation', () => {
   beforeEach(() => {
     vi.resetAllMocks();
@@ -161,6 +169,14 @@ describe('ClientProfilesPanel relationship and native Open navigation', () => {
     expect(mockedListClientProfiles.mock.calls[1]?.[3]).toBe('profiles:profile_01JCLIENTPROFILES_A');
   });
 
+  it('defers the global profile picker until the operator expands attachment', async () => {
+    renderPanel();
+    await screen.findByText(/No profiles attached to this client are visible to your account/);
+    expect(mockedListProfiles).not.toHaveBeenCalled();
+    openAttachPanel();
+    await waitFor(() => expect(mockedListProfiles).toHaveBeenCalledTimes(1));
+  });
+
   it('lets the client operator choose a visible existing profile by name instead of typing its ID', async () => {
     mockedListProfiles.mockResolvedValue({
       profiles: [
@@ -172,6 +188,7 @@ describe('ClientProfilesPanel relationship and native Open navigation', () => {
     mockedGetProfile.mockResolvedValue({ ...profileItem('profile_01JCLIENTPROFILES_PICK', 5), linkedClientId: null });
     const user = userEvent.setup();
     renderPanel();
+    openAttachPanel();
 
     const picker = await screen.findByRole('combobox', { name: 'Available profiles' });
     await waitFor(() => expect(picker.textContent).toContain('Sales mailbox'));
@@ -196,6 +213,7 @@ describe('ClientProfilesPanel relationship and native Open navigation', () => {
     mockedGetProfile.mockResolvedValue({ ...profileItem(profileId, 1), status: 'DRAFT', linkedClientId: null });
     const user = userEvent.setup();
     renderPanel();
+    openAttachPanel();
 
     const picker = await screen.findByRole('combobox', { name: 'Available profiles' });
     await waitFor(() => expect(picker.textContent).toContain('First-time browser'));
@@ -220,6 +238,7 @@ describe('ClientProfilesPanel relationship and native Open navigation', () => {
     });
     const user = userEvent.setup();
     renderPanel();
+    openAttachPanel();
 
     const picker = await screen.findByRole('combobox', { name: 'Available profiles' });
     await waitFor(() => expect(picker.textContent).toContain(profileId));
@@ -241,7 +260,9 @@ describe('ClientProfilesPanel relationship and native Open navigation', () => {
     renderPanel(undefined, actorId, 'ARCHIVED');
 
     expect(await screen.findByText(/Profile creation and attachment require an active client/)).toBeTruthy();
-    expect((screen.getByRole('button', { name: 'Create and attach profile' }) as HTMLButtonElement).disabled).toBe(true);
+    openCreatePanel();
+    openAttachPanel();
+    expect((screen.getByRole('button', { name: 'Create profile' }) as HTMLButtonElement).disabled).toBe(true);
     expect((screen.getByRole('button', { name: 'Attach selected profile' }) as HTMLButtonElement).disabled).toBe(true);
     expect(mockedCreateProfile).not.toHaveBeenCalled();
     expect(mockedAssignProfile).not.toHaveBeenCalled();
@@ -251,10 +272,11 @@ describe('ClientProfilesPanel relationship and native Open navigation', () => {
     mockedCreateProfile.mockRejectedValueOnce(new Error('Client has been archived'));
     const user = userEvent.setup();
     renderPanel();
-    await user.type(screen.getByLabelText('New profile name'), 'Must not create');
-    await user.click(screen.getByRole('button', { name: 'Create and attach profile' }));
+    openCreatePanel();
+    await user.type(screen.getByLabelText('Profile name'), 'Must not create');
+    await user.click(screen.getByRole('button', { name: 'Create profile' }));
 
-    expect((await screen.findByRole('alert')).textContent).toContain('Profile creation or attachment is not confirmed');
+    expect((await screen.findByRole('alert')).textContent).toContain('Creation is not confirmed');
     expect(mockedGetClient).not.toHaveBeenCalled();
     expect(mockedCreateProfile).toHaveBeenCalledWith(
       tenantId, expect.stringMatching(/^profile_[0-9a-f]{32}$/), 'Must not create', expect.any(String), clientId,
@@ -268,6 +290,7 @@ describe('ClientProfilesPanel relationship and native Open navigation', () => {
       : { profiles: [{ ...profileItem('profile_01JCLIENTPROFILES_FIRST', 1), linkedClientId: null }], nextCursor: 'next-available' });
     const user = userEvent.setup();
     renderPanel();
+    openAttachPanel();
 
     const picker = await screen.findByRole('combobox', { name: 'Available profiles' });
     await waitFor(() => expect(picker.textContent).toContain('profile_01JCLIENTPROFILES_FIRST'));
@@ -285,10 +308,11 @@ describe('ClientProfilesPanel relationship and native Open navigation', () => {
     const user = userEvent.setup();
     const { onMutated } = renderPanel();
 
-    await user.type(screen.getByLabelText('New profile name'), 'Client sales profile');
-    await user.click(screen.getByRole('button', { name: 'Create and attach profile' }));
+    openCreatePanel();
+    await user.type(screen.getByLabelText('Profile name'), 'Client sales profile');
+    await user.click(screen.getByRole('button', { name: 'Create profile' }));
 
-    expect((await screen.findByRole('status')).textContent).toContain('Profile created and linked');
+    expect(await screen.findByText(/Profile created and linked/)).toBeTruthy();
     expect(mockedCreateProfile).toHaveBeenCalledTimes(1);
     const created = mockedCreateProfile.mock.calls[0]!;
     expect(created[0]).toBe(tenantId);
@@ -307,18 +331,19 @@ describe('ClientProfilesPanel relationship and native Open navigation', () => {
     const user = userEvent.setup();
     renderPanel();
 
-    await user.type(screen.getByLabelText('New profile name'), 'Recoverable profile');
-    await user.click(screen.getByRole('button', { name: 'Create and attach profile' }));
+    openCreatePanel();
+    await user.type(screen.getByLabelText('Profile name'), 'Recoverable profile');
+    await user.click(screen.getByRole('button', { name: 'Create profile' }));
 
     const warning = await screen.findByRole('alert');
-    expect(warning.textContent).toContain('Creating another profile is paused to avoid duplicates');
+    expect(warning.textContent).toContain('Another profile will not be created until the original request is resolved');
     expect(warning.textContent).not.toContain('private transport details');
-    expect((screen.getByRole('button', { name: 'Create and attach profile' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: 'Create profile' }) as HTMLButtonElement).disabled).toBe(true);
     const originalId = mockedCreateProfile.mock.calls[0]![1];
     expect(warning.textContent).toContain(originalId);
-    await user.click(screen.getByRole('button', { name: 'Retry creation / attachment' }));
+    await user.click(screen.getByRole('button', { name: 'Retry original request' }));
 
-    expect((await screen.findByRole('status')).textContent).toContain('Profile created and linked');
+    expect(await screen.findByText(/Profile created and linked/)).toBeTruthy();
     expect(mockedCreateProfile).toHaveBeenCalledTimes(2);
     expect(mockedCreateProfile.mock.calls[1]![1]).toBe(originalId);
     expect(mockedCreateProfile.mock.calls[1]![3]).toBe(mockedCreateProfile.mock.calls[0]![3]);
@@ -336,12 +361,13 @@ describe('ClientProfilesPanel relationship and native Open navigation', () => {
     const user = userEvent.setup();
     renderPanel();
 
-    await user.type(screen.getByLabelText('New profile name'), 'Stable retry identity');
-    await user.click(screen.getByRole('button', { name: 'Create and attach profile' }));
+    openCreatePanel();
+    await user.type(screen.getByLabelText('Profile name'), 'Stable retry identity');
+    await user.click(screen.getByRole('button', { name: 'Create profile' }));
     await screen.findByRole('alert');
-    await user.click(screen.getByRole('button', { name: 'Retry creation / attachment' }));
+    await user.click(screen.getByRole('button', { name: 'Retry original request' }));
 
-    expect((await screen.findByRole('status')).textContent).toContain('Profile created and linked');
+    expect(await screen.findByText(/Profile created and linked/)).toBeTruthy();
     expect(mockedCreateProfile).toHaveBeenCalledTimes(2);
     expect(mockedCreateProfile.mock.calls[0]![1]).toBe(mockedCreateProfile.mock.calls[1]![1]);
     expect(mockedCreateProfile.mock.calls[0]![3]).toBe(mockedCreateProfile.mock.calls[1]![3]);
@@ -360,6 +386,7 @@ describe('ClientProfilesPanel relationship and native Open navigation', () => {
     mockedAssignProfile.mockRejectedValueOnce(new Error('Network failed after dispatch'));
     const user = userEvent.setup();
     renderPanel();
+    openAttachPanel();
 
     const picker = await screen.findByRole('combobox', { name: 'Available profiles' });
     await waitFor(() => expect(picker.textContent).toContain(profileId));
@@ -382,6 +409,7 @@ describe('ClientProfilesPanel relationship and native Open navigation', () => {
     mockedGetProfile.mockResolvedValue({ ...profileItem(profileId, 2), linkedClientId: null });
     const user = userEvent.setup();
     const { onMutated } = renderPanel();
+    openAttachPanel();
 
     const picker = await screen.findByRole('combobox', { name: 'Available profiles' });
     await waitFor(() => expect(picker.textContent).toContain(profileId));
@@ -400,11 +428,12 @@ describe('ClientProfilesPanel relationship and native Open navigation', () => {
     const user = userEvent.setup();
     renderPanel();
 
-    await user.type(screen.getByLabelText('New profile name'), 'Unconfirmed association');
-    await user.click(screen.getByRole('button', { name: 'Create and attach profile' }));
+    openCreatePanel();
+    await user.type(screen.getByLabelText('Profile name'), 'Unconfirmed association');
+    await user.click(screen.getByRole('button', { name: 'Create profile' }));
 
     const warning = await screen.findByRole('alert');
-    expect(warning.textContent).toContain('Profile creation or attachment is not confirmed');
+    expect(warning.textContent).toContain('Creation is not confirmed');
     expect(screen.queryByText(/Profile created and linked/)).toBeNull();
     expect(mockedCreateProfile).toHaveBeenCalledTimes(1);
     expect(mockedCreateProfile.mock.calls[0]![4]).toBe(clientId);
@@ -427,9 +456,8 @@ describe('ClientProfilesPanel relationship and native Open navigation', () => {
     fireEvent.click(screen.getByRole('button', { name: `Open browser for ${profileId}` }));
     expect(mockedOpen).toHaveBeenCalledExactlyOnceWith(tenantId, actorId, profileId, 4, 'READY');
     expect(screen.getByText(/Open requested. The first launch can take more than a minute/)).toBeTruthy();
-    fireEvent.click(screen.getByLabelText(`More actions for ${profileId}`));
-    fireEvent.click(screen.getByRole('button', { name: 'Copy diagnostics' }));
-    expect(invokeProfileBridgeDiagnostics).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('button', { name: 'Copy diagnostics' })).toBeNull();
+    expect(invokeProfileBridgeDiagnostics).not.toHaveBeenCalled();
     expect(mockedOpen).toHaveBeenCalledTimes(1);
     expect(mockedGetProfile).not.toHaveBeenCalled();
   });
@@ -461,6 +489,7 @@ describe('ClientProfilesPanel relationship and native Open navigation', () => {
     fireEvent.click(await screen.findByRole('button', { name: `Open browser for ${profileId}` }));
     expect(await screen.findByText('Ready')).toBeTruthy();
     expect(screen.queryByText('Draft')).toBeNull();
+    fireEvent.click(screen.getByText('Technical details'));
     expect(screen.getByText('browser v2 · metadata v2')).toBeTruthy();
     expect(screen.getByText('Cloud copy available. The saving browser session is not confirmed.')).toBeTruthy();
 
@@ -485,14 +514,14 @@ describe('ClientProfilesPanel relationship and native Open navigation', () => {
     renderPanel();
 
     expect(await screen.findByText('Draft')).toBeTruthy();
+    fireEvent.click(screen.getByText('Technical details'));
     expect(screen.getByText('browser v1 · metadata v1')).toBeTruthy();
-    expect(screen.getByText(/Open alone does not confirm Saved/)).toBeTruthy();
     await user.click(screen.getByRole('button', { name: 'Refresh profiles' }));
 
     expect(await screen.findByText('Ready')).toBeTruthy();
     expect(screen.getByText('browser v3 · metadata v3')).toBeTruthy();
     expect(mockedListClientProfiles).toHaveBeenCalledTimes(2);
-    expect(mockedListProfiles).toHaveBeenCalledTimes(2);
+    expect(mockedListProfiles).not.toHaveBeenCalled(); // picker loads only after expansion
     expect(mockedOpen).not.toHaveBeenCalled();
     expect(mockedGetProfile).not.toHaveBeenCalled();
     expect(mockedAssignProfile).not.toHaveBeenCalled();
@@ -514,6 +543,7 @@ describe('ClientProfilesPanel relationship and native Open navigation', () => {
     renderPanel();
 
     expect(await screen.findByText('Draft')).toBeTruthy();
+    fireEvent.click(screen.getByText('Technical details'));
     expect(screen.getByText('browser v1 · metadata v1')).toBeTruthy();
     await user.click(screen.getByRole('button', { name: 'Refresh profiles' }));
     expect((await screen.findByRole('alert')).textContent).toContain('Could not load current profile status');
@@ -543,7 +573,7 @@ describe('ClientProfilesPanel relationship and native Open navigation', () => {
     expect(viewer.disabled).toBe(true);
     expect(screen.getByText('Cannot open a SUSPENDED profile.')).toBeTruthy();
     expect(screen.getByText('Operator permission is required.')).toBeTruthy();
-    expect(screen.getAllByText('More')).toHaveLength(2);
+    expect(screen.queryByText('More')).toBeNull();
     expect(mockedOpen).not.toHaveBeenCalled();
   });
 
@@ -589,6 +619,7 @@ describe('ClientProfilesPanel relationship and native Open navigation', () => {
     const { onMutated } = renderPanel();
 
     await screen.findByText(/No profiles attached to this client are visible to your account/);
+    openAttachPanel();
     await user.click(screen.getByText('Advanced options'));
     await user.type(screen.getByLabelText('Profile ID'), 'profile_01JCLIENTPROFILES_ATTACH');
     await user.type(screen.getByLabelText('Reason for association'), 'move to selected client');

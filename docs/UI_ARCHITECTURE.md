@@ -44,6 +44,12 @@ infrastructure/admin area rather than a primary business object.
 
 ### Profile Catalog
 
+- компактный серверный каталог: `профиль · доступное имя клиента · состояние · Open`; имя профиля открывает детали;
+  поиск, статус (включая удалённые) и cursor pagination выполняет Worker до выдачи страницы, строго внутри Profile ACL;
+- имя назначенного клиента возвращается отдельно от Profile grant только после независимой активной Client membership/grant
+  проверки. При отсутствии прав UI отображает нейтральное «Restricted client» и не раскрывает имя;
+- на карточке клиента связанные профили идут прежде контактов и истории; создание и привязка доступны
+  в раскрываемых формах, а технические идентификаторы не входят в повседневный путь;
 - client, assignee, lifecycle, cloud, certification, mailbox and runtime filters;
 - явные состояния `READY`, `IN_USE`, `DIRTY_LOCAL`, `SYNCING`, `QUARANTINED`;
 - primary action зависит от capability/state, но reason недоступности объясняется;

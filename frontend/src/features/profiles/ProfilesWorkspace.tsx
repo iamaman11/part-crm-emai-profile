@@ -554,9 +554,13 @@ export function ProfilesWorkspace({
 
   return (
     <div className="workspace-grid">
-      <section className="panel">
-        <span className="eyebrow">Browser profile</span>
+      {selectedProfileId && <section className="panel full-span">
         <h2>{profile?.displayName ?? profile?.profileId ?? selectedProfileId ?? 'Profile'}</h2>
+        {profile && <div className="profile-summary">
+          <StatusBadge status={profile.status} />
+          <span>{clientName ?? (profile.linkedClientId ? 'Restricted client' : 'Unassigned')}</span>
+          <span className="muted">{profile.activeGenerationId ? 'Cloud copy available' : 'Cloud copy not confirmed'}</span>
+        </div>}
         <details><summary>Find a profile by identifier</summary>
         <form
           className="stack-form"
@@ -577,15 +581,23 @@ export function ProfilesWorkspace({
         {profile && <>
           <div className="action-row">
             <button type="button" disabled={openUnavailableReason !== null} aria-describedby={openUnavailableReason ? 'profile-open-status' : undefined} onClick={openSelectedProfile}>Open browser</button>
-            <button className="secondary" type="button" disabled={lookup.isPending || observation.checking} onClick={() => {
-              void cache.invalidateQueries({ queryKey: ['operator-query', tenantId, 'profiles'] });
-              void observation.check();
-            }}>Check status</button>
           </div>
           {openUnavailableReason && <p id="profile-open-status" role="status">{openUnavailableReason}</p>}
           <StatusMessage state={openFeedback} />
-          <ProfileObservationStatus observation={observation} />
+          <ProfileObservationStatus observation={observation} compact />
           <StatusMessage state={deletionStatus} />
+          <details className="relationship-tools">
+            <summary>Diagnostics</summary>
+            <p className="muted">Browser launch, latest server observation and cloud Save are separate facts. A request alone does not mean Saved.</p>
+            <p className="muted">Last checked: {observation.lastCheckedAt === null ? 'Not checked' : new Date(observation.lastCheckedAt).toLocaleTimeString()}</p>
+            <div className="action-row">
+              <button className="secondary" type="button" disabled={lookup.isPending || observation.checking} onClick={() => {
+                void cache.invalidateQueries({ queryKey: ['operator-query', tenantId, 'profiles'] });
+                void observation.check();
+              }}>Check status</button>
+              <button className="secondary" type="button" onClick={invokeProfileBridgeDiagnostics}>Copy diagnostics</button>
+            </div>
+          </details>
           {owner && (
             <details className="danger-zone">
               <summary>Advanced actions · use with care</summary>
@@ -628,13 +640,6 @@ export function ProfilesWorkspace({
           )}
         </>}
         {profile && <>
-          <dl className="projection">
-            <div><dt>Status</dt><dd><StatusBadge status={profile.status} /></dd></div>
-            <div><dt>Client</dt><dd>{clientName ?? (profile.linkedClientId ? 'Assigned' : 'Not assigned')}</dd></div>
-            {profile.status === 'READY' && (
-              <div><dt>Cloud backup</dt><dd>Verified copy recorded</dd></div>
-            )}
-          </dl>
           {owner && ['DRAFT', 'READY', 'SUSPENDED', 'QUARANTINED'].includes(profile.status) && (
             <details>
               <summary>Rename profile</summary>
@@ -726,10 +731,9 @@ export function ProfilesWorkspace({
             </dl>
           </details>
         </>}
-      </section>
+      </section>}
 
-      {!selectedProfileId && <section className="panel">
-        <span className="eyebrow">New browser profile</span>
+      {!selectedProfileId && <section id="create-profile" className="panel full-span">
         <h2>Create profile</h2>
         <p>Name your profile, then choose Open browser. The application prepares the browser state and saves changes when you close it.</p>
         <form className="stack-form" onSubmit={(event) => {
@@ -749,8 +753,7 @@ export function ProfilesWorkspace({
         <StatusMessage state={create.error ?? (create.data ? `${create.data.resultCode}: ${create.data.resourceId}` : null)} />
       </section>}
 
-      <details className="panel full-span"><summary>Administration and diagnostics</summary>
-      <button type="button" onClick={invokeProfileBridgeDiagnostics}>Copy diagnostics</button>
+      {selectedProfileId && <details className="panel full-span"><summary>Advanced administration</summary>
       <section className="panel">
         <span className="eyebrow">Explicit profile ACL</span>
         <h2>Profile grant</h2>
@@ -834,7 +837,7 @@ export function ProfilesWorkspace({
           </>
         )}
       </section>
-      </details>
+      </details>}
     </div>
   );
 }
