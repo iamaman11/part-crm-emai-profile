@@ -578,9 +578,10 @@ mod tests {
     #[test]
     fn profile_mutations_are_strict_and_reject_legacy_request_digest() {
         let legacy = r#"{"profileId":"profile_01JTEST","displayName":"Test profile"}"#;
-        let create: ProfileCreateRequest =
-            serde_json::from_str(legacy).expect("ordinary create remains valid");
-        assert_eq!(serde_json::to_string(&create).ok().as_deref(), Some(legacy));
+        let roundtrip = serde_json::from_str::<ProfileCreateRequest>(legacy)
+            .ok()
+            .and_then(|create| serde_json::to_string(&create).ok());
+        assert_eq!(roundtrip.as_deref(), Some(legacy));
         assert!(serde_json::from_str::<ProfileCreateRequest>(
             r#"{"profileId":"profile_01JTEST","displayName":"Test profile","clientId":"client_01JTEST"}"#
         ).is_ok());
