@@ -2,15 +2,19 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { TenantProvider } from '../../app/TenantContext';
-import { listClients } from '../../shared/api/generated/operations';
+import { getClient, listClients } from '../../shared/api/generated/operations';
 import { assignProfile, changeGenerationActivation, deleteProfile, detachProfile, dispatchBrowserProfileDelete, dispatchBrowserProfileOpen, dispatchReadyLocalCopyEviction, getCoordinator, getGeneration, getProfile, renameProfile } from './api';
 import { ProfilesWorkspace } from './ProfilesWorkspace';
 
 vi.mock('../../shared/api/generated/operations', async (importOriginal) => ({
   ...await importOriginal<typeof import('../../shared/api/generated/operations')>(),
   listClients: vi.fn(),
+  getClient: vi.fn(),
 }));
 beforeEach(() => {
+  vi.mocked(getClient).mockResolvedValue({
+    clientId: 'client_test', displayName: 'Test Client', status: 'ACTIVE', kind: 'PERSON', version: 1,
+  } as Awaited<ReturnType<typeof getClient>>);
   vi.mocked(listClients).mockResolvedValue({
     clients: [
       { clientId: 'client_test', displayName: 'Test Client', status: 'ACTIVE', kind: 'PERSON', version: 1 },
@@ -123,7 +127,7 @@ describe('Profile card client relationship (#870)', () => {
     );
     fireEvent.click(await screen.findByRole('button', { name: 'Remove clean local copy' }));
     // The READY action disappears as soon as the refreshed projection is SUSPENDED.
-    expect(await screen.findByText('This profile is SUSPENDED and cannot be opened.')).toBeTruthy();
+    expect(await screen.findByText('Cannot open a SUSPENDED profile.')).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Confirm Remove clean local copy' })).toBeNull();
     expect(readyLocalEviction).not.toHaveBeenCalled();
   });
@@ -148,6 +152,29 @@ describe('Profile card client relationship (#870)', () => {
     expect(await screen.findByText(/latest profile version could not be confirmed/)).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Confirm Remove clean local copy' })).toBeNull();
     expect(readyLocalEviction).not.toHaveBeenCalled();
+  });
+
+  it('reads the linked client directly, without depending on the first registry page', async () => {
+    profileLookup.mockResolvedValue({
+      profileId: 'profile_test', displayName: 'profile_test', status: 'READY', version: 7,
+      metadataVersion: 7, linkedClientId: 'client_later_page', canOperate: true,
+    } as Awaited<ReturnType<typeof getProfile>>);
+    vi.mocked(getClient).mockResolvedValueOnce({
+      clientId: 'client_later_page', displayName: 'Later page client', status: 'ACTIVE', kind: 'PERSON', version: 1,
+    } as Awaited<ReturnType<typeof getClient>>);
+    const cache = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={cache}>
+        <TenantProvider loadTenantContexts={async () => ({ tenants: [{
+          tenantId: 'tenant_test', displayName: 'Test tenant', actorId: 'actor_test', role: 'TENANT_OWNER',
+        }] })}>
+          <ProfilesWorkspace selectedProfileId="profile_test" onProfileSelected={() => undefined} />
+        </TenantProvider>
+      </QueryClientProvider>,
+    );
+    expect(await screen.findByText('Later page client', { selector: '.profile-summary span' })).toBeTruthy();
+    expect(getClient).toHaveBeenCalledWith(expect.objectContaining({ tenantId: 'tenant_test', clientId: 'client_later_page' }));
+    expect(listClients).not.toHaveBeenCalled();
   });
 
   it('attaches and detaches through the existing typed, versioned commands with confirmed readback', async () => {
@@ -361,7 +388,7 @@ describe('ProfilesWorkspace generation refresh (#802 F06)', () => {
 
     localOpen.mockImplementationOnce(() => { throw new Error('protocol unavailable'); });
     fireEvent.click(open);
-    expect(screen.getByRole('alert').textContent).toContain('Could not send the Open request');
+    expect(screen.getByRole('alert').textContent).toContain('Could not hand off');
     expect(screen.queryByText(/Open requested/)).toBeNull();
   });
 
@@ -602,10 +629,10 @@ describe('ProfilesWorkspace generation refresh (#802 F06)', () => {
         </TenantProvider>
       </QueryClientProvider>,
     );
-    await screen.findByText('This profile was deleted and cannot be opened.');
+    await screen.findByText('Cannot open a DELETED profile.');
     const open = screen.getByRole('button', { name: 'Open browser' }) as HTMLButtonElement;
     expect(open.disabled).toBe(true);
-    expect(screen.getByText('This profile was deleted and cannot be opened.')).toBeTruthy();
+    expect(screen.getByText('Cannot open a DELETED profile.')).toBeTruthy();
     fireEvent.click(open);
     expect(localOpen).not.toHaveBeenCalled();
   });
@@ -626,10 +653,10 @@ describe('ProfilesWorkspace generation refresh (#802 F06)', () => {
         </TenantProvider>
       </QueryClientProvider>,
     );
-    await screen.findByText('This account has no operator permission for this profile.');
+    await screen.findByText('Operator permission is required.');
     const open = screen.getByRole('button', { name: 'Open browser' }) as HTMLButtonElement;
     expect(open.disabled).toBe(true);
-    expect(screen.getByText('This account has no operator permission for this profile.')).toBeTruthy();
+    expect(screen.getByText('Operator permission is required.')).toBeTruthy();
     fireEvent.click(open);
     expect(localOpen).not.toHaveBeenCalled();
   });

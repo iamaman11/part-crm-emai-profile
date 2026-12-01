@@ -177,6 +177,24 @@ describe('ClientProfilesPanel relationship and native Open navigation', () => {
     await waitFor(() => expect(mockedListProfiles).toHaveBeenCalledTimes(1));
   });
 
+  it('searches the server directory from the attachment picker, not only loaded profiles', async () => {
+    mockedListProfiles.mockImplementation(async (_tenant, _signal, _cursor, _limit, filter) => ({
+      profiles: filter?.search === 'Later mailbox'
+        ? [{ ...profileItem('profile_later', 5), displayName: 'Later mailbox', linkedClientId: null }]
+        : [],
+      nextCursor: null,
+    }));
+    renderPanel();
+    openAttachPanel();
+    await waitFor(() => expect(mockedListProfiles).toHaveBeenCalled());
+    fireEvent.change(screen.getByLabelText('Search profiles'), { target: { value: 'Later mailbox' } });
+    expect(await screen.findByRole('option', { name: 'Later mailbox · READY' })).toBeTruthy();
+    expect(mockedListProfiles).toHaveBeenLastCalledWith(tenantId, expect.anything(), null, 50, {
+      search: 'Later mailbox', status: 'ACTIVE',
+    });
+    expect(mockedAssignProfile).not.toHaveBeenCalled();
+  });
+
   it('lets the client operator choose a visible existing profile by name instead of typing its ID', async () => {
     mockedListProfiles.mockResolvedValue({
       profiles: [

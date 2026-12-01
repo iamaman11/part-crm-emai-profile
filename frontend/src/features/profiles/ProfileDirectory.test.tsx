@@ -6,6 +6,7 @@ import { dispatchBrowserProfileOpen, getProfile, listProfiles } from './api';
 import type { ProfileListPageDto } from './api';
 import { ApiProblem } from '../../shared/api/openapi-runtime';
 import { ProfileDirectory } from './ProfileDirectory';
+import { reconcileObservedProfile } from './useProfileObservation';
 
 vi.mock('./api', () => ({ listProfiles: vi.fn(), getProfile: vi.fn(), dispatchBrowserProfileOpen: vi.fn() }));
 
@@ -34,6 +35,16 @@ describe('ProfileDirectory tenant bootstrap boundary', () => {
       profileId, displayName: profileId, status: 'READY', version: 1,
       metadataVersion: 1, activeGenerationId: null, linkedClientId: null, canOperate: true,
     }));
+  });
+
+  it('never pairs a previous client name with a newly observed assignment', () => {
+    const listed: ProfileListPageDto['profiles'][number] = {
+      profileId: 'profile_test', displayName: 'Test', status: 'READY', version: 1, metadataVersion: 1,
+      linkedClientId: 'client_old', linkedClientName: 'Old client', activeGenerationId: null, canOperate: true,
+    };
+    const latest = { ...listed, linkedClientId: 'client_new', metadataVersion: 2 };
+    expect(reconcileObservedProfile(listed, latest).linkedClientName).toBeNull();
+    expect(reconcileObservedProfile(listed, { ...latest, linkedClientId: null }).linkedClientName).toBeNull();
   });
 
   it('does not start a tenant-scoped profile request while tenant authorization is unresolved', async () => {

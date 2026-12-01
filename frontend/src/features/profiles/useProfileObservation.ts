@@ -41,10 +41,12 @@ export function reconcileObservedProfile(
   latest: ProfileProjection | null,
 ): ProfileListPageDto['profiles'][number] {
   if (!latest) return listed;
+  const linkedClientId = latest.linkedClientId === undefined ? listed.linkedClientId : latest.linkedClientId;
   return {
     ...listed,
     ...latest,
-    linkedClientId: latest.linkedClientId === undefined ? listed.linkedClientId : latest.linkedClientId,
+    linkedClientId,
+    linkedClientName: linkedClientId === listed.linkedClientId ? (listed.linkedClientName ?? null) : null,
   };
 }
 

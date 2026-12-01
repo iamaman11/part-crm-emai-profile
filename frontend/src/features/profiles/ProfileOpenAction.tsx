@@ -8,7 +8,7 @@ type OpenableProfile = Pick<ProfileProjection, 'profileId' | 'displayName' | 'st
 
 export const PROFILE_OPEN_REQUESTED = 'Open requested. The first launch can take more than a minute.';
 
-/** A list-row user gesture. The installed Bridge owns launch admission; the
+/** A shared profile Open user gesture. The installed Bridge owns launch admission; the
  * CRM read projection only explains whether this actor may request Open.
  */
 export function ProfileOpenAction({
@@ -19,6 +19,8 @@ export function ProfileOpenAction({
   dispatchOpen,
   onError,
   compact = false,
+  blockedReason = null,
+  buttonLabel,
 }: {
   tenantId: string;
   actorId: string | null;
@@ -27,6 +29,8 @@ export function ProfileOpenAction({
   dispatchOpen: typeof dispatchBrowserProfileOpen;
   onError: (error: Error | null) => void;
   compact?: boolean;
+  blockedReason?: string | null;
+  buttonLabel?: string;
 }) {
   const reasonId = useId();
   const [openRequested, setOpenRequested] = useState(false);
@@ -34,7 +38,7 @@ export function ProfileOpenAction({
     : !actorId ? 'Organization access is unavailable.'
     : !profile.canOperate ? 'Operator permission is required.'
       : profile.status !== 'DRAFT' && profile.status !== 'READY'
-        ? `Cannot open a ${profile.status} profile.` : null;
+        ? `Cannot open a ${profile.status} profile.` : blockedReason;
 
   const open = () => {
     // No asynchronous preflight: the protocol dispatch remains in the actual
@@ -56,7 +60,7 @@ export function ProfileOpenAction({
     <div className={compact ? 'profile-open-control compact' : 'profile-open-control'}>
       <button
         type="button"
-        aria-label={`Open browser for ${profile.displayName}`}
+        aria-label={buttonLabel ?? `Open browser for ${profile.displayName}`}
         disabled={unavailable !== null}
         aria-describedby={unavailable ? reasonId : undefined}
         title={unavailable ?? 'Open with installed Profile Bridge'}

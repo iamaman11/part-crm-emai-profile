@@ -91,6 +91,9 @@ export function ClientProfilesPanel({
   const queryClient = useQueryClient();
   const [attachError, setAttachError] = useState<string | null>(null);
   const [attachExpanded, setAttachExpanded] = useState(false);
+  const [attachSearch, setAttachSearch] = useState('');
+  const search = attachSearch.trim();
+  const searchTooLong = new TextEncoder().encode(search).byteLength > 160;
   const createForm = useRef<HTMLFormElement>(null);
   const missingActor = !actorId || !tenantId;
   const inactiveClient = clientStatus !== 'ACTIVE';
@@ -108,11 +111,11 @@ export function ClientProfilesPanel({
   // Independently visible profiles are discoverable by name. The client
   // relationship never grants profile visibility or permission to Open.
   const available = useInfiniteQuery({
-    queryKey: ['operator-query', tenantId, 'profiles', 'client-picker'],
+    queryKey: ['operator-query', tenantId, 'profiles', 'client-picker', search],
     initialPageParam: null as string | null,
-    queryFn: ({ pageParam, signal }) => listProfiles(tenantId, signal, pageParam),
+    queryFn: ({ pageParam, signal }) => listProfiles(tenantId, signal, pageParam, 50, { search, status: 'ACTIVE' }),
     getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
-    enabled: !relationshipUnavailable && attachExpanded,
+    enabled: !relationshipUnavailable && attachExpanded && !searchTooLong,
   });
 
   const refreshRelationship = async () => {
@@ -322,7 +325,15 @@ export function ClientProfilesPanel({
         Select an accessible profile by name. The server separately checks profile visibility,
         current version and permission to change the client relationship.
       </p>
-      <StatusMessage state={available.error ?? (!relationshipUnavailable && available.isPending ? 'Loading available profiles…' : null) ?? attachError} />
+      <label htmlFor={`client-profile-attach-search-${clientId}`}>Search profiles</label>
+      <input id={`client-profile-attach-search-${clientId}`} type="search" maxLength={80}
+        value={attachSearch} onChange={(event) => setAttachSearch(event.currentTarget.value)}
+        placeholder="Profile name" disabled={relationshipUnavailable || assign.isPending || assign.isError} />
+      {searchTooLong && <p role="alert">Search text is too long. Use 160 UTF-8 bytes or fewer.</p>}
+      <StatusMessage state={searchTooLong ? attachError : (available.error ?? (attachExpanded && !relationshipUnavailable && available.isPending ? 'Loading available profiles…' : null) ?? attachError)} />
+      {attachExpanded && !searchTooLong && available.data && selectableProfiles.length === 0 && !available.hasNextPage && (
+        <p>No available profiles match this search.</p>
+      )}
       <form
         className="stack-form"
         onSubmit={(event: FormEvent<HTMLFormElement>) => {
@@ -351,11 +362,11 @@ export function ClientProfilesPanel({
         }}
       >
         <label htmlFor={`client-profile-attach-choice-${clientId}`}>Available profiles</label>
-        <select id={`client-profile-attach-choice-${clientId}`} name="profileId" disabled={relationshipUnavailable || assign.isPending || assign.isError} defaultValue="">
+        <select key={search} id={`client-profile-attach-choice-${clientId}`} name="profileId" disabled={relationshipUnavailable || assign.isPending || assign.isError || searchTooLong || available.isPending || available.isError} defaultValue="">
           <option value="">Choose a profile…</option>
           {selectableProfiles.map((profile) => (
             <option key={profile.profileId} value={profile.profileId}>
-              {profile.displayName} · {profile.status}
+              {profile.displayName} · {profile.status}{profile.linkedClientId ? ` · Assigned to ${profile.linkedClientName ?? 'another client'}` : ''}
             </option>
           ))}
         </select>

@@ -25,10 +25,10 @@ import { ConfirmAction } from '../../shared/ui/ConfirmAction';
 import { StatusMessage } from '../../shared/ui/StatusMessage';
 import { StatusBadge } from '../../shared/ui/StatusBadge';
 import { invokeProfileBridgeDiagnostics } from '../../shared/bridgeDiagnostics';
-import { listClients } from '../../shared/api/generated/operations';
-import { PROFILE_OPEN_REQUESTED } from './ProfileOpenAction';
+import { getClient, listClients } from '../../shared/api/generated/operations';
+import { ApiProblem } from '../../shared/api/openapi-runtime';
+import { ProfileOpenAction } from './ProfileOpenAction';
 import { useProfileObservation } from './useProfileObservation';
-import { ProfileObservationStatus } from './ProfileObservationStatus';
 
 function field(data: FormData, name: string): string {
   return String(data.get(name) ?? '').trim();
@@ -110,16 +110,28 @@ export function ProfilesWorkspace({
   const [relationshipReason, setRelationshipReason] = useState('');
   const [relationshipRefreshUnconfirmed, setRelationshipRefreshUnconfirmed] = useState(false);
   const relationshipReadback = useRef<ProfileClientAssociationReadback | null>(null);
-  const [openFeedback, setOpenFeedback] = useState<string | Error | null>(null);
+  const [openFeedback, setOpenFeedback] = useState<Error | null>(null);
+  const linkedClientId = profile?.profileId === profileId ? profile.linkedClientId : null;
+  const linkedClient = useQuery({
+    queryKey: ['client-registry', tenantId, 'profile-linked-client', linkedClientId],
+    queryFn: ({ signal }) => getClient({ tenantId, clientId: linkedClientId ?? '', signal }),
+    enabled: Boolean(activeTenant && linkedClientId),
+    retry: false,
+  });
+  const clientName = !linkedClient.isError && linkedClient.data && linkedClient.data.clientId === linkedClientId
+    ? linkedClient.data.displayName : undefined;
+  const clientLabel = clientName ?? (!linkedClientId ? 'Unassigned'
+    : linkedClient.isPending ? 'Checking client…'
+      : linkedClient.error instanceof ApiProblem && [403, 404].includes(linkedClient.error.status)
+        ? 'Restricted client' : 'Client name unavailable');
   const clientRegistry = useQuery({
     queryKey: ['client-registry', tenantId],
     queryFn: ({ signal }) => listClients({ tenantId, signal }),
     enabled: Boolean(activeTenant && profile?.profileId === profileId
-      && (profile.linkedClientId || (owner && showClientAssociation))),
+      && owner && showClientAssociation),
   });
   const visibleClients = clientRegistry.data?.clients ?? [];
   const activeClients = visibleClients.filter((client) => client.status === 'ACTIVE');
-  const clientName = visibleClients.find((client) => client.clientId === profile?.linkedClientId)?.displayName;
   const canSelectClient = !clientRegistry.isError && activeClients.some((client) =>
     client.clientId === clientIdDraft && client.clientId !== profile?.linkedClientId);
   const [localDeleteError, setLocalDeleteError] = useState<Error | null>(null);
@@ -209,26 +221,6 @@ export function ProfilesWorkspace({
       );
     } catch {
       setLocalDeleteError(new Error('Installed Profile Bridge did not accept the local copy request.'));
-    }
-  };
-  const openSelectedProfile = () => {
-    // Native protocol dispatch must stay synchronous in the actual user
-    // click. No ReactQuery mutation, background prefetch or Worker launch.
-    if (!activeTenant || !profile || profile.profileId !== profileId
-      || profile.canOperate !== true
-      || (profile.status !== 'DRAFT' && profile.status !== 'READY')
-      || generationRefreshUnconfirmed) {
-      setOpenFeedback(new Error('The selected profile is not ready to open.'));
-      return;
-    }
-    try {
-      dispatchBrowserProfileOpen(
-        tenantId, activeTenant.actorId, profile.profileId, profile.version, profile.status,
-      );
-      setOpenFeedback(PROFILE_OPEN_REQUESTED);
-      observation.start();
-    } catch {
-      setOpenFeedback(new Error('Could not send the Open request. Check that ProfileBridge is installed and try again.'));
     }
   };
   const lookup = useMutation({
@@ -524,13 +516,8 @@ export function ProfilesWorkspace({
   const enabled = tenantId.length > 0;
   // Explain an existing projection directly. Never query Worker merely to
   // decide whether a local Open button can be enabled.
-  const openUnavailableReason = !profile ? null
-    : profile.status === 'DELETED' ? 'This profile was deleted and cannot be opened.'
-    : profile.status === 'DELETING' ? 'This profile is being deleted and cannot be opened.'
-    : !['DRAFT', 'READY'].includes(profile.status) ? `This profile is ${profile.status} and cannot be opened.`
-    : !activeTenant ? 'Select an authorized tenant before opening this profile.'
-    : profile.profileId !== profileId ? 'Refresh the selected profile before opening it.'
-    : profile.canOperate !== true ? 'This account has no operator permission for this profile.'
+  const openBlockedReason = profile?.profileId !== profileId
+    ? 'Refresh the selected profile before opening it.'
     : generationAction.isPending ? 'The profile generation is being updated. Wait for the result.'
     : generationRefreshUnconfirmed ? 'The latest profile version is not confirmed. Refresh status.'
     : null;
@@ -558,7 +545,7 @@ export function ProfilesWorkspace({
         <h2>{profile?.displayName ?? profile?.profileId ?? selectedProfileId ?? 'Profile'}</h2>
         {profile && <div className="profile-summary">
           <StatusBadge status={profile.status} />
-          <span>{clientName ?? (profile.linkedClientId ? 'Restricted client' : 'Unassigned')}</span>
+          <span>{clientLabel}</span>
           <span className="muted">{profile.activeGenerationId ? 'Cloud copy available' : 'Cloud copy not confirmed'}</span>
         </div>}
         <details><summary>Find a profile by identifier</summary>
@@ -579,12 +566,11 @@ export function ProfilesWorkspace({
           <p>The selected profile is not visible to the active actor.</p>
         )}
         {profile && <>
-          <div className="action-row">
-            <button type="button" disabled={openUnavailableReason !== null} aria-describedby={openUnavailableReason ? 'profile-open-status' : undefined} onClick={openSelectedProfile}>Open browser</button>
-          </div>
-          {openUnavailableReason && <p id="profile-open-status" role="status">{openUnavailableReason}</p>}
+          <ProfileOpenAction key={`${tenantId}:${profile.profileId}:${activeTenant?.actorId ?? ''}`}
+            compact buttonLabel="Open browser" blockedReason={openBlockedReason}
+            tenantId={tenantId} actorId={activeTenant?.actorId ?? null} profile={profile}
+            observation={observation} dispatchOpen={dispatchBrowserProfileOpen} onError={setOpenFeedback} />
           <StatusMessage state={openFeedback} />
-          <ProfileObservationStatus observation={observation} compact />
           <StatusMessage state={deletionStatus} />
           <details className="relationship-tools">
             <summary>Diagnostics</summary>
