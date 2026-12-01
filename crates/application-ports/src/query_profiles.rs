@@ -63,10 +63,14 @@ impl ProfileDirectoryFilter {
         let search = search.unwrap_or_default().trim();
         // Keep the cursor context within the shared 512-byte bound, including
         // non-ASCII names. SQL matches the literal text, never LIKE wildcards.
-        if search.len() > 160 || search.chars().count() > 80 || search.chars().any(char::is_control) {
+        if search.len() > 160 || search.chars().count() > 80 || search.chars().any(char::is_control)
+        {
             return Err(ProfileDirectoryInputError::InvalidSearch);
         }
-        Ok(Self { search: search.to_owned(), status })
+        Ok(Self {
+            search: search.to_owned(),
+            status,
+        })
     }
 
     #[must_use]
@@ -185,17 +189,30 @@ mod directory_filter_tests {
 
     #[test]
     fn validates_bounded_literal_search_and_status() {
-        assert_eq!(ProfileDirectoryStatus::parse(None), Ok(ProfileDirectoryStatus::Active));
-        assert_eq!(ProfileDirectoryStatus::parse(Some("DELETED")), Ok(ProfileDirectoryStatus::Deleted));
+        assert_eq!(
+            ProfileDirectoryStatus::parse(None),
+            Ok(ProfileDirectoryStatus::Active)
+        );
+        assert_eq!(
+            ProfileDirectoryStatus::parse(Some("DELETED")),
+            Ok(ProfileDirectoryStatus::Deleted)
+        );
         assert!(ProfileDirectoryStatus::parse(Some("deleted")).is_err());
         assert!(ProfileDirectoryStatus::parse(Some("READY OR 1=1")).is_err());
 
-        let filter = ProfileDirectoryFilter::new(Some("  50%_ mailbox  "), ProfileDirectoryStatus::All)
-            .expect("wildcards are literal search text");
+        let filter =
+            ProfileDirectoryFilter::new(Some("  50%_ mailbox  "), ProfileDirectoryStatus::All)
+                .expect("wildcards are literal search text");
         assert_eq!(filter.search(), "50%_ mailbox");
         assert_eq!(filter.status(), ProfileDirectoryStatus::All);
-        assert!(ProfileDirectoryFilter::new(Some(&"a".repeat(81)), ProfileDirectoryStatus::Active).is_err());
-        assert!(ProfileDirectoryFilter::new(Some(&"🟢".repeat(41)), ProfileDirectoryStatus::Active).is_err());
+        assert!(
+            ProfileDirectoryFilter::new(Some(&"a".repeat(81)), ProfileDirectoryStatus::Active)
+                .is_err()
+        );
+        assert!(
+            ProfileDirectoryFilter::new(Some(&"🟢".repeat(41)), ProfileDirectoryStatus::Active)
+                .is_err()
+        );
         assert!(ProfileDirectoryFilter::new(Some("a\nb"), ProfileDirectoryStatus::Active).is_err());
     }
 }

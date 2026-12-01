@@ -547,7 +547,12 @@ fn profile_directory_next_cursor(
     };
     cursor(
         PROFILE_DIRECTORY_CURSOR_PREFIX,
-        &format!("{}:{bucket}:{}:{}", profile_directory_context(filter), row.created_at_ms, row.profile_id),
+        &format!(
+            "{}:{bucket}:{}:{}",
+            profile_directory_context(filter),
+            row.created_at_ms,
+            row.profile_id
+        ),
     )
 }
 
@@ -875,7 +880,10 @@ mod tests {
             super::MAX_D1_JS_INTEGER
         ))?;
         assert_eq!(
-            profile_directory_cursor(&QueryPageRequest::new(page_size, Some(safe_boundary)), &filter)?,
+            profile_directory_cursor(
+                &QueryPageRequest::new(page_size, Some(safe_boundary)),
+                &filter
+            )?,
             (
                 0,
                 super::MAX_D1_JS_INTEGER,
@@ -892,21 +900,35 @@ mod tests {
             |row| profile_directory_next_cursor(row, &filter),
         )?;
         let next = page.next_cursor().expect("more profiles").clone();
-        assert_eq!(next.as_str(), "profile-directory-v2:ACTIVE::0:200:profile_01JQUERYNEW");
         assert_eq!(
-            profile_directory_cursor(&QueryPageRequest::new(page_size, Some(next.clone())), &filter)?,
+            next.as_str(),
+            "profile-directory-v2:ACTIVE::0:200:profile_01JQUERYNEW"
+        );
+        assert_eq!(
+            profile_directory_cursor(
+                &QueryPageRequest::new(page_size, Some(next.clone())),
+                &filter
+            )?,
             (0, 200, "profile_01JQUERYNEW".to_owned())
         );
         assert_eq!(
-            profile_directory_next_cursor(&row("profile_01JQUERYDELETED", "DELETED", 300), &filter)?
-                .as_str(),
+            profile_directory_next_cursor(
+                &row("profile_01JQUERYDELETED", "DELETED", 300),
+                &filter
+            )?
+            .as_str(),
             "profile-directory-v2:ACTIVE::1:300:profile_01JQUERYDELETED"
         );
-        let changed_filter = ProfileDirectoryFilter::new(Some("other"), ProfileDirectoryStatus::Active)
-            .expect("valid changed filter");
+        let changed_filter =
+            ProfileDirectoryFilter::new(Some("other"), ProfileDirectoryStatus::Active)
+                .expect("valid changed filter");
         assert_eq!(
-            profile_directory_cursor(&QueryPageRequest::new(page_size, Some(next)), &changed_filter)
-                .expect_err("cursor from another search must fail").class(),
+            profile_directory_cursor(
+                &QueryPageRequest::new(page_size, Some(next)),
+                &changed_filter
+            )
+            .expect_err("cursor from another search must fail")
+            .class(),
             QueryPortErrorClass::InvalidCursor
         );
         for value in [
@@ -937,11 +959,10 @@ mod tests {
             QueryPortErrorClass::InvalidCursor
         );
         assert_eq!(
-            profile_directory_next_cursor(&row(
-                "profile_01JQUERYNEW",
-                "READY",
-                super::MAX_D1_JS_INTEGER + 1
-            ), &filter)
+            profile_directory_next_cursor(
+                &row("profile_01JQUERYNEW", "READY", super::MAX_D1_JS_INTEGER + 1),
+                &filter
+            )
             .expect_err("out-of-range D1 row timestamp cannot yield a cursor")
             .class(),
             QueryPortErrorClass::IntegrityFailure

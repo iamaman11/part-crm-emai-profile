@@ -54,7 +54,9 @@ pub async fn dispatch(route: RouteClass, request: &Request, env: &Env) -> Result
     match route {
         RouteClass::ProfileCollectionApi => {
             let result = match client_scope_for_profile_route(&segments) {
-                Ok(None) => list_profiles(actor.actor(), &repository, &repository, &page, &filter).await,
+                Ok(None) => {
+                    list_profiles(actor.actor(), &repository, &repository, &page, &filter).await
+                }
                 Ok(Some(client_id)) => {
                     let clients = client_application(env)?;
                     match get_visible_client(
@@ -160,7 +162,10 @@ fn client_scope_for_profile_route(segments: &[&str]) -> Result<Option<ClientId>,
     }
 }
 
-fn page_request(request: &Request, profile_directory: bool) -> Result<(QueryPageRequest, ProfileDirectoryFilter), ()> {
+fn page_request(
+    request: &Request,
+    profile_directory: bool,
+) -> Result<(QueryPageRequest, ProfileDirectoryFilter), ()> {
     let url = request.url().map_err(|_| ())?;
     let mut limit = DEFAULT_PAGE_SIZE;
     let mut cursor = None;
@@ -178,11 +183,15 @@ fn page_request(request: &Request, profile_directory: bool) -> Result<(QueryPage
                 cursor = Some(QueryCursor::parse(value.into_owned()).map_err(|_| ())?);
             }
             "search" if profile_directory => {
-                if search.is_some() { return Err(()); }
+                if search.is_some() {
+                    return Err(());
+                }
                 search = Some(value.into_owned());
             }
             "status" if profile_directory => {
-                if status.is_some() { return Err(()); }
+                if status.is_some() {
+                    return Err(());
+                }
                 status = Some(value.into_owned());
             }
             _ => return Err(()),

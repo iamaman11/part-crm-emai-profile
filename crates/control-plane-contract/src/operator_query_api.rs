@@ -12,9 +12,8 @@ pub const PROFILE_STATUSES: [&str; 9] = [
     "DELETING",
     "DELETED",
 ];
-pub const PROFILE_DIRECTORY_FILTERS: [&str; 6] = [
-    "ACTIVE", "READY", "IN_USE", "ATTENTION", "DELETED", "ALL",
-];
+pub const PROFILE_DIRECTORY_FILTERS: [&str; 6] =
+    ["ACTIVE", "READY", "IN_USE", "ATTENTION", "DELETED", "ALL"];
 pub const MEMBERSHIP_ROLES: [&str; 2] = ["TENANT_OWNER", "MEMBER"];
 pub const MEMBERSHIP_STATUSES: [&str; 3] = ["ACTIVE", "SUSPENDED", "REVOKED"];
 pub const MAILBOX_PROVIDERS: [&str; 4] =
@@ -181,7 +180,12 @@ pub fn openapi_fragment() -> Value {
     })
 }
 
-fn list_operation(operation_id: &str, response_schema: &str, resource_id: Option<&str>, profile_directory: bool) -> Value {
+fn list_operation(
+    operation_id: &str,
+    response_schema: &str,
+    resource_id: Option<&str>,
+    profile_directory: bool,
+) -> Value {
     let mut parameters = vec![
         json!({"$ref": "#/components/parameters/CorrelationHeader"}),
         json!({
