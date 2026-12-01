@@ -1,10 +1,47 @@
 import { useInfiniteQuery } from '@tanstack/react-query';
 import { useState } from 'react';
 import { useTenant } from '../../app/TenantContext';
-import { dispatchBrowserProfileOpen, listProfiles } from './api';
+import { dispatchBrowserProfileOpen, listProfiles, type ProfileListPageDto } from './api';
 import { ProfileOpenAction } from './ProfileOpenAction';
+import { reconcileObservedProfile, useProfileObservation } from './useProfileObservation';
 import { StatusMessage } from '../../shared/ui/StatusMessage';
 import { StatusBadge } from '../../shared/ui/StatusBadge';
+
+type ListedProfile = ProfileListPageDto['profiles'][number];
+
+function ProfileDirectoryRow({ tenantId, actorId, profile, selected, onSelect, onOpenError }: {
+  tenantId: string;
+  actorId: string | null;
+  profile: ListedProfile;
+  selected: boolean;
+  onSelect: (profileId: string) => void;
+  onOpenError: (error: Error | null) => void;
+}) {
+  // One observer owns both the visible status and the native Open arguments.
+  const observation = useProfileObservation({ tenantId, profile });
+  const current = reconcileObservedProfile(profile, observation.latestProfile);
+
+  return (
+    <tr aria-current={selected ? 'true' : undefined}>
+      <td><strong>{current.displayName}</strong><details className="profile-row-id"><summary>Identifier</summary><code>{current.profileId}</code></details></td>
+      <td><StatusBadge status={current.status} /></td>
+      <td>{current.linkedClientId ? <><span>Assigned</span><details className="profile-row-id"><summary>Client ID</summary><code>{current.linkedClientId}</code></details></> : <span className="muted">Unassigned</span>}</td>
+      <td><div className="profile-row-actions">
+        <ProfileOpenAction
+          tenantId={tenantId}
+          actorId={actorId}
+          profile={current}
+          observation={observation}
+          dispatchOpen={dispatchBrowserProfileOpen}
+          onError={onOpenError}
+        />
+        <button className="profile-row-details" type="button" onClick={() => onSelect(current.profileId)}>
+          {selected ? 'Selected' : 'View details'}
+        </button>
+      </div></td>
+    </tr>
+  );
+}
 
 export function ProfileDirectory({
   selectedProfileId,
@@ -87,23 +124,14 @@ export function ProfileDirectory({
             </thead>
             <tbody>
               {visibleProfiles.map((profile) => (
-                <tr key={profile.profileId} aria-current={profile.profileId === selectedProfileId ? 'true' : undefined}>
-                  <td><strong>{profile.displayName}</strong><details className="profile-row-id"><summary>Identifier</summary><code>{profile.profileId}</code></details></td>
-                  <td><StatusBadge status={profile.status} /></td>
-                  <td>{profile.linkedClientId ? <><span>Assigned</span><details className="profile-row-id"><summary>Client ID</summary><code>{profile.linkedClientId}</code></details></> : <span className="muted">Unassigned</span>}</td>
-                  <td><div className="profile-row-actions">
-                    <ProfileOpenAction
-                      tenantId={tenantId}
-                      actorId={activeTenant?.actorId ?? null}
-                      profile={profile}
-                      dispatchOpen={dispatchBrowserProfileOpen}
-                      onError={(error) => setOpenError(error ? { tenantId, error } : null)}
-                    />
-                    <button className="profile-row-details" type="button" onClick={() => onSelect(profile.profileId)}>
-                      {profile.profileId === selectedProfileId ? 'Selected' : 'View details'}
-                    </button>
-                  </div></td>
-                </tr>
+                <ProfileDirectoryRow key={profile.profileId}
+                  tenantId={tenantId}
+                  actorId={activeTenant?.actorId ?? null}
+                  profile={profile}
+                  selected={profile.profileId === selectedProfileId}
+                  onSelect={onSelect}
+                  onOpenError={(error) => setOpenError(error ? { tenantId, error } : null)}
+                />
               ))}
             </tbody>
           </table>
