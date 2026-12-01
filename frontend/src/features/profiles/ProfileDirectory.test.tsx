@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { TenantProvider } from '../../app/TenantContext';
 import { dispatchBrowserProfileOpen, getProfile, listProfiles } from './api';
@@ -343,15 +343,15 @@ describe('ProfileDirectory tenant bootstrap boundary', () => {
     await waitFor(() => expect(mockedGetProfile).toHaveBeenCalledTimes(1));
     expect(mockedGetProfile).toHaveBeenCalledWith('tenant_01JAUTH', 'profile_observed');
     expect(screen.getByText('Previous cloud copy available. Waiting for a profile update.')).toBeTruthy();
-    await waitFor(() => expect((screen.getByRole('button', { name: 'Check status for Observed browser' }) as HTMLButtonElement).disabled).toBe(false));
+    await waitFor(() => expect((screen.getByRole('button', { name: 'Check status for profile_observed' }) as HTMLButtonElement).disabled).toBe(false));
 
     mockedGetProfile.mockResolvedValueOnce({
       profileId: 'profile_observed', displayName: 'Renamed browser', status: 'READY', version: 6,
       metadataVersion: 4, linkedClientId: null, activeGenerationId: 'generation_before', canOperate: true,
     });
-    fireEvent.click(screen.getByRole('button', { name: 'Check status for Observed browser' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Check status for profile_observed' }));
     await waitFor(() => expect(mockedGetProfile).toHaveBeenCalledTimes(2));
-    await waitFor(() => expect((screen.getByRole('button', { name: 'Check status for Observed browser' }) as HTMLButtonElement).disabled).toBe(false));
+    await waitFor(() => expect((screen.getByRole('button', { name: 'Check status for Renamed browser' }) as HTMLButtonElement).disabled).toBe(false));
     expect(screen.getByText('Previous cloud copy available. Waiting for a profile update.')).toBeTruthy();
     expect(screen.queryByText(/New cloud copy confirmed/)).toBeNull();
 
@@ -359,7 +359,7 @@ describe('ProfileDirectory tenant bootstrap boundary', () => {
       profileId: 'profile_observed', displayName: 'Renamed browser', status: 'READY', version: 7,
       metadataVersion: 4, linkedClientId: null, activeGenerationId: 'generation_activated', canOperate: true,
     });
-    fireEvent.click(screen.getByRole('button', { name: 'Check status for Observed browser' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Check status for Renamed browser' }));
     expect(await screen.findByText('Active cloud copy updated. This does not confirm which browser session saved it.')).toBeTruthy();
     expect(mockedOpen).toHaveBeenCalledTimes(1);
     expect(mockedGetProfile).toHaveBeenCalledTimes(3);
@@ -380,8 +380,56 @@ describe('ProfileDirectory tenant bootstrap boundary', () => {
     }] }));
     fireEvent.click(await screen.findByRole('button', { name: 'Open browser for Fresh browser' }));
     expect(await screen.findByText('Cloud copy available. The saving browser session is not confirmed.')).toBeTruthy();
+    const profileRow = screen.getByRole('row', { name: /Fresh browser/ });
+    expect(within(profileRow).getByText('Ready')).toBeTruthy();
+    expect(within(profileRow).queryByText('Draft')).toBeNull();
     expect(mockedOpen).toHaveBeenCalledTimes(1);
     expect(screen.queryByText(/New cloud copy confirmed/)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Open browser for Fresh browser' }));
+    expect(mockedOpen).toHaveBeenNthCalledWith(2, 'tenant_01JAUTH', 'actor_01JAUTH', 'profile_first_cloud', 2, 'READY');
+  });
+
+  it('uses a fresh operator verdict to disable Open, without replaying the old row command', async () => {
+    mockedListProfiles.mockResolvedValue({ profiles: [{
+      profileId: 'profile_permission_changed', displayName: 'Restricted browser', status: 'READY', version: 3,
+      metadataVersion: 2, linkedClientId: null, activeGenerationId: 'generation_before', canOperate: true,
+    }], nextCursor: null });
+    mockedGetProfile.mockResolvedValue({
+      profileId: 'profile_permission_changed', displayName: 'Restricted browser', status: 'READY', version: 3,
+      metadataVersion: 2, linkedClientId: null, activeGenerationId: 'generation_before', canOperate: false,
+    });
+    renderDirectory(async () => ({ tenants: [{
+      tenantId: 'tenant_01JAUTH', displayName: 'Organization', actorId: 'actor_01JAUTH', role: 'MEMBER',
+    }] }));
+
+    const open = await screen.findByRole('button', { name: 'Open browser for Restricted browser' }) as HTMLButtonElement;
+    fireEvent.click(open);
+    await waitFor(() => expect(open.disabled).toBe(true));
+    expect(screen.getByText('Operator permission is required.')).toBeTruthy();
+    fireEvent.click(open);
+    expect(mockedOpen).toHaveBeenCalledTimes(1);
+  });
+
+  it('ignores a readback older than the listed version when preparing another Open', async () => {
+    mockedListProfiles.mockResolvedValue({ profiles: [{
+      profileId: 'profile_stale_read', displayName: 'Versioned browser', status: 'DRAFT', version: 4,
+      metadataVersion: 3, linkedClientId: null, activeGenerationId: null, canOperate: true,
+    }], nextCursor: null });
+    mockedGetProfile.mockResolvedValue({
+      profileId: 'profile_stale_read', displayName: 'Outdated browser', status: 'READY', version: 3,
+      metadataVersion: 2, linkedClientId: null, activeGenerationId: 'generation_outdated', canOperate: true,
+    });
+    renderDirectory(async () => ({ tenants: [{
+      tenantId: 'tenant_01JAUTH', displayName: 'Organization', actorId: 'actor_01JAUTH', role: 'MEMBER',
+    }] }));
+
+    const open = await screen.findByRole('button', { name: 'Open browser for Versioned browser' });
+    fireEvent.click(open);
+    await waitFor(() => expect(mockedGetProfile).toHaveBeenCalledTimes(1));
+    expect(screen.getByText('Draft')).toBeTruthy();
+    expect(screen.queryByText('Outdated browser')).toBeNull();
+    fireEvent.click(open);
+    expect(mockedOpen).toHaveBeenNthCalledWith(2, 'tenant_01JAUTH', 'actor_01JAUTH', 'profile_stale_read', 4, 'DRAFT');
   });
 
   it('stops automatic status reads on revoked access while retaining the last known state', async () => {

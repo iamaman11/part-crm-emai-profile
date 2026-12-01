@@ -2,4 +2,5 @@ export { assignProfile, createProfile, detachProfile, getProfile, listProfiles, 
 export type { AssignProfileInput, DetachProfileInput, ProfileProjection } from './api';
 export { invokeProfileBridgeLaunch } from './launchBridge';
 export { ProfileOpenAction } from './ProfileOpenAction';
+export { reconcileObservedProfile, useProfileObservation } from './useProfileObservation';
 export { createProfilesRoutes } from './route';

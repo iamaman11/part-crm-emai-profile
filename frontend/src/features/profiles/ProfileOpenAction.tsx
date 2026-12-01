@@ -1,10 +1,10 @@
 import { useId, useState } from 'react';
 import { invokeProfileBridgeDiagnostics } from '../../shared/bridgeDiagnostics';
-import type { dispatchBrowserProfileOpen, ProfileListPageDto } from './api';
-import { useProfileObservation } from './useProfileObservation';
+import type { dispatchBrowserProfileOpen, ProfileProjection } from './api';
+import type { useProfileObservation } from './useProfileObservation';
 import { ProfileObservationStatus } from './ProfileObservationStatus';
 
-type ListedProfile = ProfileListPageDto['profiles'][number];
+type OpenableProfile = Pick<ProfileProjection, 'profileId' | 'displayName' | 'status' | 'version' | 'canOperate'>;
 
 export const PROFILE_OPEN_REQUESTED = 'Open requested. The first launch can take more than a minute.';
 
@@ -15,19 +15,21 @@ export function ProfileOpenAction({
   tenantId,
   actorId,
   profile,
+  observation,
   dispatchOpen,
   onError,
 }: {
   tenantId: string;
   actorId: string | null;
-  profile: ListedProfile;
+  profile: OpenableProfile;
+  observation: ReturnType<typeof useProfileObservation>;
   dispatchOpen: typeof dispatchBrowserProfileOpen;
   onError: (error: Error | null) => void;
 }) {
   const reasonId = useId();
   const [openRequested, setOpenRequested] = useState(false);
-  const observation = useProfileObservation({ tenantId, profile });
-  const unavailable = !actorId ? 'Organization access is unavailable.'
+  const unavailable = observation.accessLost ? 'Profile access is no longer available.'
+    : !actorId ? 'Organization access is unavailable.'
     : !profile.canOperate ? 'Operator permission is required.'
       : profile.status !== 'DRAFT' && profile.status !== 'READY'
         ? `Cannot open a ${profile.status} profile.` : null;
@@ -35,7 +37,7 @@ export function ProfileOpenAction({
   const open = () => {
     // No asynchronous preflight: the protocol dispatch remains in the actual
     // click and must use this exact row's tenant, actor and profile version.
-    if (!actorId || !profile.canOperate || (profile.status !== 'DRAFT' && profile.status !== 'READY')) return;
+    if (unavailable !== null || !actorId || (profile.status !== 'DRAFT' && profile.status !== 'READY')) return;
     onError(null);
     setOpenRequested(false);
     try {

@@ -19,9 +19,13 @@ vi.mock('../profiles', async (importOriginal) => ({
   assignProfile: vi.fn(),
   createProfile: vi.fn(),
   detachProfile: vi.fn(),
-  getProfile: vi.fn(),
   listProfiles: vi.fn(),
   dispatchBrowserProfileOpen: vi.fn(),
+}));
+
+vi.mock('../profiles/api', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../profiles/api')>()),
+  getProfile: vi.fn(),
 }));
 
 vi.mock('./api', () => ({
@@ -78,6 +82,7 @@ function renderPanel(
 describe('ClientProfilesPanel relationship and native Open navigation', () => {
   beforeEach(() => {
     vi.resetAllMocks();
+    mockedGetProfile.mockImplementation(async (_tenant, profileId) => profileItem(profileId, 1));
     mockedGetClient.mockResolvedValue({
       clientId,
       displayName: 'Test client',
@@ -407,7 +412,7 @@ describe('ClientProfilesPanel relationship and native Open navigation', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Copy diagnostics' }));
     expect(invokeProfileBridgeDiagnostics).toHaveBeenCalledTimes(1);
     expect(mockedOpen).toHaveBeenCalledTimes(1);
-    expect(mockedGetProfile).not.toHaveBeenCalled();
+    await waitFor(() => expect(mockedGetProfile).toHaveBeenCalledWith(tenantId, profileId));
   });
 
   it('opens an authorized DRAFT from a client profile list with its exact row version', async () => {
@@ -421,8 +426,31 @@ describe('ClientProfilesPanel relationship and native Open navigation', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Open browser for New client browser' }));
     expect(mockedOpen).toHaveBeenCalledExactlyOnceWith(tenantId, actorId, profileId, 3, 'DRAFT');
     expect(mockedListClientProfiles).toHaveBeenCalledTimes(1);
-    expect(mockedGetProfile).not.toHaveBeenCalled();
+    await waitFor(() => expect(mockedGetProfile).toHaveBeenCalledWith(tenantId, profileId));
     expect(screen.getByText(profileId)).toBeTruthy();
+  });
+
+  it('updates the client-row badge and subsequent Open from the confirmed READY readback', async () => {
+    const profileId = 'profile_01JCLIENTPROFILES_OBSERVED';
+    mockedListClientProfiles.mockResolvedValue({
+      profiles: [{ ...profileItem(profileId, 1), status: 'DRAFT', activeGenerationId: null }],
+      nextCursor: null,
+    });
+    mockedGetProfile.mockResolvedValue({
+      ...profileItem(profileId, 2), activeGenerationId: 'generation_confirmed',
+    });
+    renderPanel();
+
+    fireEvent.click(await screen.findByRole('button', { name: `Open browser for ${profileId}` }));
+    expect(await screen.findByText('Ready')).toBeTruthy();
+    expect(screen.queryByText('Draft')).toBeNull();
+    expect(screen.getByText('browser v2 · metadata v2')).toBeTruthy();
+    expect(screen.getByText('Cloud copy available. The saving browser session is not confirmed.')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: `Open browser for ${profileId}` }));
+    expect(mockedOpen).toHaveBeenNthCalledWith(1, tenantId, actorId, profileId, 1, 'DRAFT');
+    expect(mockedOpen).toHaveBeenNthCalledWith(2, tenantId, actorId, profileId, 2, 'READY');
+    expect(mockedListClientProfiles).toHaveBeenCalledTimes(1);
   });
 
   it('explicitly refreshes a native-saved client profile from DRAFT v1 to READY v3 before the next Open', async () => {

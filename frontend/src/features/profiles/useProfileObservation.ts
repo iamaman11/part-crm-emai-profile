@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { ApiProblem } from '../../shared/api/openapi-runtime';
-import { getProfile, type ProfileProjection } from './api';
+import { getProfile, type ProfileListPageDto, type ProfileProjection } from './api';
 
 type ObservedProfile = Pick<
   ProfileProjection,
@@ -32,6 +32,20 @@ function safeReadback(read: ProfileProjection | undefined, initial: ObservedProf
     || read.version < initial.version || read.metadataVersion < initial.metadataVersion
     || (initial.status === 'DELETED' && read.status !== 'DELETED')) return null;
   return read;
+}
+
+/** Preserve list-only fields when the single-profile read omits an optional
+ * relationship, while taking every confirmed lifecycle/permission revision. */
+export function reconcileObservedProfile(
+  listed: ProfileListPageDto['profiles'][number],
+  latest: ProfileProjection | null,
+): ProfileListPageDto['profiles'][number] {
+  if (!latest) return listed;
+  return {
+    ...listed,
+    ...latest,
+    linkedClientId: latest.linkedClientId === undefined ? listed.linkedClientId : latest.linkedClientId,
+  };
 }
 
 function statusLabel(status: ProfileProjection['status']): string {
@@ -138,7 +152,16 @@ export function useProfileObservation({ tenantId, profile, onRead }: Observation
       startedAt: Date.now(), baselineGenerationId: baseline,
     });
   };
-  const check = () => query.refetch({ cancelRefetch: false });
+  const check = () => {
+    // A manual check resumes the same bounded observation, not a new Open.
+    // Preserve the original generation baseline so a later pointer change
+    // cannot be misreported as a save caused by this click.
+    if (activeWindow && !hasNewPointer && !terminal) {
+      setWindow((current) => current === activeWindow
+        ? { ...current, startedAt: Date.now() } : current);
+    }
+    return query.refetch({ cancelRefetch: false });
+  };
 
   let feedback: string | null = null;
   if (activeWindow) {
@@ -161,6 +184,8 @@ export function useProfileObservation({ tenantId, profile, onRead }: Observation
   return {
     start,
     check,
+    latestProfile: latest,
+    accessLost,
     statusLabel: statusLabel(status),
     cloudCopyLabel: status === 'DELETED' || status === 'DELETING'
       ? 'No available cloud copy'

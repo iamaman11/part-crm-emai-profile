@@ -8,6 +8,8 @@ import {
   listProfiles,
   dispatchBrowserProfileOpen,
   ProfileOpenAction,
+  reconcileObservedProfile,
+  useProfileObservation,
 } from '../profiles';
 import { newIdempotencyKey } from '../../shared/api/idempotency';
 import { ConfirmAction } from '../../shared/ui/ConfirmAction';
@@ -42,6 +44,36 @@ function DetachProfileControl({ profile, disabled, busy, onDetach }: {
         onConfirm={() => onDetach(profile, reason.trim())}
       />
     </details>
+  );
+}
+
+function ClientProfileRow({ tenantId, actorId, profile, missingActor, detachPending, onOpenError, onDetach }: {
+  tenantId: string;
+  actorId: string | null;
+  profile: AttachedProfile;
+  missingActor: boolean;
+  detachPending: boolean;
+  onOpenError: (error: Error | null) => void;
+  onDetach: (profile: AttachedProfile, reason: string) => Promise<void>;
+}) {
+  const observation = useProfileObservation({ tenantId, profile });
+  const current = reconcileObservedProfile(profile, observation.latestProfile);
+
+  return (
+    <article className="registry-row">
+      <div>
+        <strong>{current.displayName}</strong>
+        <div><StatusBadge status={current.status} /></div>
+        <details className="profile-row-id"><summary>Technical details</summary>{current.displayName !== current.profileId && <><code>{current.profileId}</code> · </>}browser v{current.version} · metadata v{current.metadataVersion}</details>
+      </div>
+      <div className="row-actions">
+        <ProfileOpenAction tenantId={tenantId} actorId={actorId} profile={current}
+          observation={observation} dispatchOpen={dispatchBrowserProfileOpen} onError={onOpenError} />
+        <a href={`/profiles/${encodeURIComponent(current.profileId)}?tenant=${encodeURIComponent(tenantId)}`}
+          aria-label={`View profile ${current.profileId}`}>View profile</a>
+        <DetachProfileControl profile={current} disabled={missingActor} busy={detachPending} onDetach={onDetach} />
+      </div>
+    </article>
   );
 }
 
@@ -240,34 +272,16 @@ export function ClientProfilesPanel({
         <div className="stack-form">
           <div className="registry-list">
             {visibleProfiles.map((profile) => (
-              <article className="registry-row" key={profile.profileId}>
-                <div>
-                  <strong>{profile.displayName}</strong>
-                  <div><StatusBadge status={profile.status} /></div>
-                  <details className="profile-row-id"><summary>Technical details</summary>{profile.displayName !== profile.profileId && <><code>{profile.profileId}</code> · </>}browser v{profile.version} · metadata v{profile.metadataVersion}</details>
-                </div>
-                <div className="row-actions">
-                  <ProfileOpenAction
-                    tenantId={tenantId}
-                    actorId={actorId}
-                    profile={profile}
-                    dispatchOpen={dispatchBrowserProfileOpen}
-                    onError={(error) => setOpenError(error ? { tenantId, clientId, error } : null)}
-                  />
-                  <a
-                    href={`/profiles/${encodeURIComponent(profile.profileId)}?tenant=${encodeURIComponent(tenantId)}`}
-                    aria-label={`View profile ${profile.profileId}`}
-                  >
-                    View profile
-                  </a>
-                  <DetachProfileControl profile={profile} disabled={missingActor} busy={detach.isPending}
-                    onDetach={(target, reason) => detach.mutateAsync({
-                      profileId: target.profileId,
-                      expectedMetadataVersion: target.metadataVersion,
-                      reason,
-                    }).then(() => undefined)} />
-                </div>
-              </article>
+              <ClientProfileRow key={profile.profileId}
+                tenantId={tenantId} actorId={actorId} profile={profile}
+                missingActor={missingActor} detachPending={detach.isPending}
+                onOpenError={(error) => setOpenError(error ? { tenantId, clientId, error } : null)}
+                onDetach={(target, reason) => detach.mutateAsync({
+                  profileId: target.profileId,
+                  expectedMetadataVersion: target.metadataVersion,
+                  reason,
+                }).then(() => undefined)}
+              />
             ))}
           </div>
         </div>
