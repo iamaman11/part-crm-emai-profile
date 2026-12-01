@@ -901,7 +901,10 @@ mod tests {
             &first_page,
             |row| profile_directory_next_cursor(row, &filter),
         )?;
-        let next = page.next_cursor().ok_or_else(super::integrity_error)?.clone();
+        let next = page
+            .next_cursor()
+            .ok_or_else(super::integrity_error)?
+            .clone();
         assert_eq!(
             next.as_str(),
             "profile-directory-v2:ACTIVE::0:200:profile_01JQUERYNEW"
