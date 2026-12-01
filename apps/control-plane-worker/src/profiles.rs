@@ -30,8 +30,8 @@ use use_cases::profile_grants::{
     ProfileGrantOutcome, authorize_profile_grant, execute_profile_grant,
 };
 use use_cases::profiles::{
-    ExecuteCreateProfileCommand, ExecuteRenameProfileCommand, ProfileDetails,
-    ProfileMutationOutcome, ProfileOperationError, authorize_profile_create,
+    CreateProfileAttachment, ExecuteCreateProfileCommand, ExecuteRenameProfileCommand,
+    ProfileDetails, ProfileMutationOutcome, ProfileOperationError, authorize_profile_create,
     execute_create_profile, execute_rename_profile, get_visible_profile,
 };
 use worker::{Env, Request, Response, Result};
@@ -107,19 +107,34 @@ async fn create_profile(request: &mut Request, env: &Env, tenant_id: &str) -> Re
         Ok(value) => value,
         Err(_) => return invalid_request(actor.actor().correlation_id().as_str()),
     };
+    let client_id = match body.client_id.as_deref().map(ClientId::parse).transpose() {
+        Ok(value) => value,
+        Err(_) => return invalid_request(actor.actor().correlation_id().as_str()),
+    };
     let evidence = match command_evidence::from_request(request, actor.actor(), &body) {
         Ok(value) => value,
         Err(_) => return invalid_request(actor.actor().correlation_id().as_str()),
     };
+    let attachment = if let Some(client_id) = client_id {
+        let assignment_id = match request_evidence::assignment_id(
+            actor.actor().tenant_scope().tenant_id(),
+            actor.actor().actor_id(),
+            evidence.idempotency_key(),
+        ) {
+            Ok(value) => value,
+            Err(_) => return invalid_request(actor.actor().correlation_id().as_str()),
+        };
+        Some(CreateProfileAttachment::new(client_id, assignment_id))
+    } else {
+        None
+    };
+    let command = ExecuteCreateProfileCommand::new(profile_id, display_name, evidence);
+    let command = match attachment {
+        Some(attachment) => command.with_attachment(attachment),
+        None => command,
+    };
     let application = profile_application(env)?;
-    match execute_create_profile(
-        actor.actor(),
-        role,
-        &application,
-        ExecuteCreateProfileCommand::new(profile_id, display_name, evidence),
-    )
-    .await
-    {
+    match execute_create_profile(actor.actor(), role, &application, command).await {
         Ok(outcome) => mutation_receipt(&outcome),
         Err(error) => operation_failure(actor.actor().correlation_id().as_str(), error),
     }

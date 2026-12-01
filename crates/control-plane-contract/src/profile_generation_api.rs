@@ -186,6 +186,8 @@ pub struct BridgeReadyLocalCopyReadback {
 pub struct ProfileCreateRequest {
     pub profile_id: String,
     pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -435,7 +437,11 @@ pub fn openapi_fragment() -> Value {
                     "type": "object",
                     "additionalProperties": false,
                     "required": ["profileId", "displayName"],
-                    "properties": {"profileId": opaque_id_schema(), "displayName": {"type": "string", "minLength": 1, "maxLength": 80}}
+                    "properties": {
+                        "profileId": opaque_id_schema(),
+                        "displayName": {"type": "string", "minLength": 1, "maxLength": 80},
+                        "clientId": opaque_id_schema()
+                    }
                 },
                 "ProfileRenameRequestDto": {
                     "type": "object", "additionalProperties": false,
@@ -571,12 +577,13 @@ mod tests {
 
     #[test]
     fn profile_mutations_are_strict_and_reject_legacy_request_digest() {
-        assert!(
-            serde_json::from_str::<ProfileCreateRequest>(
-                r#"{"profileId":"profile_01JTEST","displayName":"Test profile"}"#
-            )
-            .is_ok()
-        );
+        let legacy = r#"{"profileId":"profile_01JTEST","displayName":"Test profile"}"#;
+        let create: ProfileCreateRequest =
+            serde_json::from_str(legacy).expect("ordinary create remains valid");
+        assert_eq!(serde_json::to_string(&create).ok().as_deref(), Some(legacy));
+        assert!(serde_json::from_str::<ProfileCreateRequest>(
+            r#"{"profileId":"profile_01JTEST","displayName":"Test profile","clientId":"client_01JTEST"}"#
+        ).is_ok());
         for value in [
             r#"{"profileId":"profile_01JTEST","requestDigest":"legacy"}"#,
             r#"{"role":"PROFILE_VIEWER","reason":"grant","expectedMetadataVersion":1,"requestDigest":"legacy"}"#,

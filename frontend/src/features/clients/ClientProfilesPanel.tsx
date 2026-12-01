@@ -11,7 +11,6 @@ import {
   reconcileObservedProfile,
   useProfileObservation,
 } from '../profiles';
-import { newIdempotencyKey } from '../../shared/api/idempotency';
 import { ConfirmAction } from '../../shared/ui/ConfirmAction';
 import { StatusMessage } from '../../shared/ui/StatusMessage';
 import { useLogicalCommandMutation } from '../../shared/ui/useLogicalCommandMutation';
@@ -160,29 +159,11 @@ export function ClientProfilesPanel({
   );
 
   const createForClient = useLogicalCommandMutation(
-    async (input: { tenantId: string; clientId: string; profileId: string; displayName: string; assignmentKey: string }, idempotencyKey) => {
-      // A stale client card must not create a Profile when the Client has
-      // already been archived. This is a read-before-effect guard; the server
-      // remains the final authority and may still reject a racing archive.
-      const currentClient = await getClient(input.tenantId, input.clientId);
-      if (currentClient.status !== 'ACTIVE') {
-        throw new Error('This client is no longer active. No profile creation was requested.');
-      }
-      // Create and association are separate canonical commands. Keep the
-      // generated ID and both idempotency keys across a retry. Read back
-      // before assigning: a lost association ACK must not create a new link.
-      await createProfile(input.tenantId, input.profileId, input.displayName, idempotencyKey);
-      const current = await getProfile(input.tenantId, input.profileId);
-      if (current.linkedClientId !== input.clientId) {
-        if (current.linkedClientId) {
-          throw new Error('The newly created profile is linked to another client.');
-        }
-        await assignProfile(input.tenantId, input.profileId, {
-          clientId: input.clientId,
-          reason: 'Created from the client card',
-          expectedMetadataVersion: current.metadataVersion,
-        }, input.assignmentKey);
-      }
+    async (input: { tenantId: string; clientId: string; profileId: string; displayName: string }, idempotencyKey) => {
+      // The Profile application owns creation and initial Client association
+      // as one idempotent command. A stale card cannot override its Client
+      // status and authorization checks.
+      await createProfile(input.tenantId, input.profileId, input.displayName, idempotencyKey, input.clientId);
       const confirmed = await getProfile(input.tenantId, input.profileId);
       if (confirmed.linkedClientId !== input.clientId) {
         throw new Error('The profile association was not confirmed.');
@@ -200,7 +181,7 @@ export function ClientProfilesPanel({
         ]);
       },
       onError: async (_error, input) => {
-        // Creation may have committed even if association or its ACK failed.
+        // The atomic command may have committed even if its ACK was lost.
         await Promise.all([
           queryClient.invalidateQueries({ queryKey: ['operator-query', input.tenantId, 'profiles'] }),
           queryClient.invalidateQueries({ queryKey: ['client-registry', input.tenantId, input.clientId, 'profiles'] }),
@@ -299,7 +280,7 @@ export function ClientProfilesPanel({
 
       <hr />
       <h3>Create a profile for this client</h3>
-      <p>Give the browser a name. Its identifier is generated automatically; the new profile is linked to this client only after a confirmed server readback.</p>
+      <p>Give the browser a name. Its identifier is generated automatically; the server creates and links the profile in one action.</p>
       <form
         ref={createForm}
         className="stack-form"
@@ -312,7 +293,6 @@ export function ClientProfilesPanel({
             clientId,
             profileId: `profile_${globalThis.crypto.randomUUID().replaceAll('-', '')}`,
             displayName: name,
-            assignmentKey: newIdempotencyKey(),
           });
         }}
       >

@@ -1,4 +1,5 @@
 use crate::commands::CommandExecutionEvidence;
+use client_domain::{ClientRecord, ProfileClientAssignment};
 use core::fmt;
 use identity_access_domain::MembershipRole;
 pub use profile_domain::ProfileStatus;
@@ -34,6 +35,7 @@ pub trait ProfileRepository {
 pub struct ProfileCreateWrite {
     profile: BrowserProfile,
     display_name: ProfileName,
+    assignment: Option<ProfileClientAssignment>,
     evidence: CommandExecutionEvidence,
     event_payload_json: String,
 }
@@ -49,9 +51,21 @@ impl ProfileCreateWrite {
         Self {
             profile,
             display_name,
+            assignment: None,
             evidence,
             event_payload_json: event_payload_json.into(),
         }
+    }
+
+    #[must_use]
+    pub fn with_assignment(mut self, assignment: ProfileClientAssignment) -> Self {
+        self.assignment = Some(assignment);
+        self
+    }
+
+    #[must_use]
+    pub const fn assignment(&self) -> Option<&ProfileClientAssignment> {
+        self.assignment.as_ref()
     }
 
     #[must_use]
@@ -596,6 +610,18 @@ pub trait ProfileApplicationPort {
         role: MembershipRole,
         profile_id: &ProfileId,
     ) -> Result<Option<ProfileReadModel>, ProfilePortError>;
+}
+
+/// A preflight domain observation for an atomic Profile create-and-attach.
+/// The governed D1 assignment trigger must still revalidate ACTIVE in the
+/// same write transaction to close the concurrent Client archive race.
+#[allow(async_fn_in_trait)]
+pub trait ProfileCreateClientContextPort {
+    async fn load_create_client(
+        &self,
+        scope: &TenantScope,
+        client_id: &ClientId,
+    ) -> Result<Option<ClientRecord>, ProfilePortError>;
 }
 
 #[allow(async_fn_in_trait)]

@@ -6,9 +6,10 @@ use application_ports::profile_assignment_context::{
 };
 use application_ports::profiles::{
     ProfileApplicationPort, ProfileAssignmentApplicationPort, ProfileAssignmentPortError,
-    ProfileAssignmentPortErrorClass, ProfileAssignmentWrite, ProfileCreateWrite,
-    ProfileDetachmentWrite, ProfileGrantApplicationPort, ProfileGrantPortError, ProfileGrantWrite,
-    ProfilePortError, ProfileReadModel, ProfileRenameWrite, ProfileReplayDecision,
+    ProfileAssignmentPortErrorClass, ProfileAssignmentWrite, ProfileCreateClientContextPort,
+    ProfileCreateWrite, ProfileDetachmentWrite, ProfileGrantApplicationPort, ProfileGrantPortError,
+    ProfileGrantWrite, ProfilePortError, ProfilePortErrorClass, ProfileReadModel,
+    ProfileRenameWrite, ProfileReplayDecision,
 };
 use client_domain::{ClientKind, ClientRecord, ClientStatus};
 use identity_access_domain::MembershipRole;
@@ -82,6 +83,41 @@ impl ProfileApplicationPort for D1ProfileApplicationBundle {
         self.profiles
             .find_visible_profile(scope, actor_id, role, profile_id)
             .await
+    }
+}
+
+impl ProfileCreateClientContextPort for D1ProfileApplicationBundle {
+    async fn load_create_client(
+        &self,
+        scope: &TenantScope,
+        client_id: &ClientId,
+    ) -> Result<Option<ClientRecord>, ProfilePortError> {
+        let row = query!(
+            &self.assignment_context_database,
+            r#"
+            SELECT client_id, kind, display_name, status, version
+            FROM clients
+            WHERE tenant_id = ? AND client_id = ?
+            "#,
+            scope.tenant_id().as_str(),
+            client_id.as_str()
+        )
+        .map_err(|_| ProfilePortError::new(ProfilePortErrorClass::DependencyUnavailable))?
+        .first::<CreateProfileClientRow>(None)
+        .await
+        .map_err(|_| ProfilePortError::new(ProfilePortErrorClass::DependencyUnavailable))?;
+        row.map(|row| {
+            client_record(
+                scope.tenant_id(),
+                row.client_id,
+                row.kind,
+                row.display_name,
+                row.status,
+                row.version,
+            )
+            .map_err(|_| ProfilePortError::new(ProfilePortErrorClass::IntegrityFailure))
+        })
+        .transpose()
     }
 }
 
@@ -238,6 +274,15 @@ impl ProfileAssignmentContextPort for D1ProfileApplicationBundle {
         row.map(|row| map_detachment_context(scope.tenant_id(), row))
             .transpose()
     }
+}
+
+#[derive(Deserialize)]
+struct CreateProfileClientRow {
+    client_id: String,
+    kind: String,
+    display_name: String,
+    status: String,
+    version: i64,
 }
 
 #[derive(Deserialize)]

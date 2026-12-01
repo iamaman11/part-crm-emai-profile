@@ -835,8 +835,21 @@ def main() -> int:
 
     if "part-crm:d1-command-journal:v1" not in command_identity:
         errors.append("D1 command journal IDs are missing their domain-separated identity tag")
-    if governed.count("let command_id = command_journal_id(") != 8 or governed.count("command_id.as_str(),") != 8:
-        errors.append("governed command tables must use exactly eight actor-bound journal IDs, including profile.rename")
+    # Eight logical commands still derive exactly eight actor-bound IDs.
+    # Atomic Create-and-attach journals the same ID in two distinct command
+    # tables within one D1 batch, accounting for one additional bound use.
+    create_transaction = governed.split("async fn create_profile_transaction(", 1)
+    create_transaction_body = (
+        create_transaction[1].split("pub async fn rename_profile(", 1)[0]
+        if len(create_transaction) == 2 else ""
+    )
+    if (
+        governed.count("let command_id = command_journal_id(") != 8
+        or governed.count("command_id.as_str(),") != 9
+        or create_transaction_body.count("let command_id = command_journal_id(") != 1
+        or create_transaction_body.count("command_id.as_str(),") != 2
+    ):
+        errors.append("governed writes must derive eight actor-bound journal IDs and reuse the create ID only for the atomic assignment")
     if generation.count("let command_id = command_journal_id(") != 5 or generation.count("command_id.as_str(),") != 5:
         errors.append("profile generation command tables must use exactly five actor-bound journal IDs")
 
