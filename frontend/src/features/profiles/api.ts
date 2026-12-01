@@ -73,8 +73,18 @@ export function getProfile(tenantId: string, profileId: string): Promise<Profile
   return getProfileMetadataOperation({ tenantId, profileId });
 }
 
-export function createProfile(tenantId: string, profileId: string, displayName: string, idempotencyKey: string): Promise<MutationReceipt> {
-  return createProfileMetadataOperation({ tenantId, body: { profileId, displayName }, idempotencyKey });
+export function createProfile(
+  tenantId: string,
+  profileId: string,
+  displayName: string,
+  idempotencyKey: string,
+  clientId?: string,
+): Promise<MutationReceipt> {
+  return createProfileMetadataOperation({
+    tenantId,
+    body: { profileId, displayName, ...(clientId === undefined ? {} : { clientId }) },
+    idempotencyKey,
+  });
 }
 
 export function renameProfile(tenantId: string, profileId: string, body: RenameProfileInput, idempotencyKey: string): Promise<MutationReceipt> {

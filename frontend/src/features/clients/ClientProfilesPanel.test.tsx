@@ -247,16 +247,18 @@ describe('ClientProfilesPanel relationship and native Open navigation', () => {
     expect(mockedAssignProfile).not.toHaveBeenCalled();
   });
 
-  it('rechecks server client status before profile creation, even when the visible card is stale', async () => {
-    mockedGetClient.mockResolvedValueOnce({ clientId, kind: 'PERSON', displayName: 'Archived meanwhile', status: 'ARCHIVED', version: 2 });
+  it('does not claim success when the server rejects an archived client behind a stale card', async () => {
+    mockedCreateProfile.mockRejectedValueOnce(new Error('Client has been archived'));
     const user = userEvent.setup();
     renderPanel();
     await user.type(screen.getByLabelText('New profile name'), 'Must not create');
     await user.click(screen.getByRole('button', { name: 'Create and attach profile' }));
 
-    await screen.findByRole('alert');
-    expect(mockedGetClient).toHaveBeenCalledTimes(1);
-    expect(mockedCreateProfile).not.toHaveBeenCalled();
+    expect((await screen.findByRole('alert')).textContent).toContain('Profile creation or attachment is not confirmed');
+    expect(mockedGetClient).not.toHaveBeenCalled();
+    expect(mockedCreateProfile).toHaveBeenCalledWith(
+      tenantId, expect.stringMatching(/^profile_[0-9a-f]{32}$/), 'Must not create', expect.any(String), clientId,
+    );
     expect(mockedAssignProfile).not.toHaveBeenCalled();
   });
 
@@ -275,11 +277,10 @@ describe('ClientProfilesPanel relationship and native Open navigation', () => {
   });
 
   it('creates a browser profile from the client card and only reports success after a linked readback', async () => {
-    let readCount = 0;
     mockedGetProfile.mockImplementation(async (_tenant, id) => ({
       ...profileItem(id, 1),
       displayName: 'Client sales profile',
-      linkedClientId: ++readCount === 1 ? null : clientId,
+      linkedClientId: clientId,
     }));
     const user = userEvent.setup();
     const { onMutated } = renderPanel();
@@ -293,24 +294,16 @@ describe('ClientProfilesPanel relationship and native Open navigation', () => {
     expect(created[0]).toBe(tenantId);
     expect(created[1]).toMatch(/^profile_[0-9a-f]{32}$/);
     expect(created[2]).toBe('Client sales profile');
-    expect(mockedAssignProfile).toHaveBeenCalledExactlyOnceWith(
-      tenantId,
-      created[1],
-      { clientId, reason: 'Created from the client card', expectedMetadataVersion: 1 },
-      expect.any(String),
-    );
-    expect(mockedAssignProfile.mock.calls[0]![3]).not.toBe(created[3]);
-    expect(mockedGetProfile).toHaveBeenCalledTimes(2);
+    expect(created[3]).toEqual(expect.any(String));
+    expect(created[4]).toBe(clientId);
+    expect(mockedAssignProfile).not.toHaveBeenCalled();
+    expect(mockedGetProfile).toHaveBeenCalledExactlyOnceWith(tenantId, created[1]);
     await waitFor(() => expect(onMutated).toHaveBeenCalledTimes(1));
   });
 
-  it('retains the generated ID and creation idempotency key if the association ACK is lost', async () => {
-    let readCount = 0;
-    mockedGetProfile.mockImplementation(async (_tenant, id) => ({
-      ...profileItem(id, 1),
-      linkedClientId: ++readCount === 1 ? null : clientId,
-    }));
-    mockedAssignProfile.mockRejectedValueOnce(new Error('private transport details'));
+  it('retains one generated ID and one idempotency key if the atomic create ACK is lost', async () => {
+    mockedGetProfile.mockImplementation(async (_tenant, id) => profileItem(id, 1));
+    mockedCreateProfile.mockRejectedValueOnce(new Error('private transport details'));
     const user = userEvent.setup();
     renderPanel();
 
@@ -329,17 +322,17 @@ describe('ClientProfilesPanel relationship and native Open navigation', () => {
     expect(mockedCreateProfile).toHaveBeenCalledTimes(2);
     expect(mockedCreateProfile.mock.calls[1]![1]).toBe(originalId);
     expect(mockedCreateProfile.mock.calls[1]![3]).toBe(mockedCreateProfile.mock.calls[0]![3]);
-    expect(mockedAssignProfile).toHaveBeenCalledTimes(1);
-    expect(mockedGetProfile).toHaveBeenCalledTimes(3);
+    expect(mockedCreateProfile.mock.calls[1]![4]).toBe(clientId);
+    expect(mockedAssignProfile).not.toHaveBeenCalled();
+    expect(mockedGetProfile).toHaveBeenCalledTimes(1);
   });
 
-  it('reuses the original assignment key when an unconfirmed Create-and-attach is retried', async () => {
+  it('retries the same atomic command after an unconfirmed relationship readback', async () => {
     let readCount = 0;
     mockedGetProfile.mockImplementation(async (_tenant, id) => ({
       ...profileItem(id, 1),
-      linkedClientId: ++readCount === 3 ? clientId : null,
+      linkedClientId: ++readCount === 2 ? clientId : null,
     }));
-    mockedAssignProfile.mockRejectedValueOnce(new Error('Lost association acknowledgement'));
     const user = userEvent.setup();
     renderPanel();
 
@@ -352,9 +345,10 @@ describe('ClientProfilesPanel relationship and native Open navigation', () => {
     expect(mockedCreateProfile).toHaveBeenCalledTimes(2);
     expect(mockedCreateProfile.mock.calls[0]![1]).toBe(mockedCreateProfile.mock.calls[1]![1]);
     expect(mockedCreateProfile.mock.calls[0]![3]).toBe(mockedCreateProfile.mock.calls[1]![3]);
-    expect(mockedAssignProfile).toHaveBeenCalledTimes(2);
-    expect(mockedAssignProfile.mock.calls[0]![3]).toBe(mockedAssignProfile.mock.calls[1]![3]);
-    expect(mockedAssignProfile.mock.calls[0]![3]).not.toBe(mockedCreateProfile.mock.calls[0]![3]);
+    expect(mockedCreateProfile.mock.calls[0]![4]).toBe(clientId);
+    expect(mockedCreateProfile.mock.calls[1]![4]).toBe(clientId);
+    expect(mockedAssignProfile).not.toHaveBeenCalled();
+    expect(mockedGetProfile).toHaveBeenCalledTimes(2);
   });
 
   it('preserves the original attachment key after a lost response and checks the relationship before retry', async () => {
@@ -413,8 +407,9 @@ describe('ClientProfilesPanel relationship and native Open navigation', () => {
     expect(warning.textContent).toContain('Profile creation or attachment is not confirmed');
     expect(screen.queryByText(/Profile created and linked/)).toBeNull();
     expect(mockedCreateProfile).toHaveBeenCalledTimes(1);
-    expect(mockedAssignProfile).toHaveBeenCalledTimes(1);
-    expect(mockedGetProfile).toHaveBeenCalledTimes(2);
+    expect(mockedCreateProfile.mock.calls[0]![4]).toBe(clientId);
+    expect(mockedAssignProfile).not.toHaveBeenCalled();
+    expect(mockedGetProfile).toHaveBeenCalledTimes(1);
   });
 
   it('offers direct native Open alongside profile details without a Worker launch', async () => {

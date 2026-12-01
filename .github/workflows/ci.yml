@@ -2684,6 +2684,7 @@ jobs:
           python -m py_compile scripts/check-phase2a-client-boundaries.py
           python -m py_compile scripts/test-client-creator-grant.py
           python -m py_compile scripts/test-profile-creator-grant.py
+          python -m py_compile scripts/test-atomic-create-attach.py
           python -m py_compile scripts/test-mailbox-client-associations.py
           python -m py_compile scripts/test-mailbox-client-association-surface.py
           python -m py_compile scripts/test-mailbox-onboarding-lifecycle.py
@@ -2751,6 +2752,9 @@ jobs:
 
       - name: Prove A2 Profile creator grant policy and atomic D1 transaction
         run: python scripts/test-profile-creator-grant.py
+
+      - name: Prove atomic Profile Create-and-attach and rollback invariants
+        run: python scripts/test-atomic-create-attach.py
 
       - name: Prove Batch B mailbox Client relationship and Client Mail eligibility
         run: python scripts/test-mailbox-client-associations.py

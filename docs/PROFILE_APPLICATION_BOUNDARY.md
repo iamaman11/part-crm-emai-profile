@@ -30,14 +30,25 @@ Profile ACL owner, construct ad-hoc authorization SQL or duplicate application p
 
 The application use case owns these decisions and ordering rules:
 
-1. only a tenant owner may execute profile create; non-owner disclosure remains neutral `not_found`;
+1. an active tenant member may create a standalone Profile; creating and immediately assigning one to a Client requires a tenant owner, with unauthorized relationship disclosure remaining neutral `not_found`;
 2. active organization membership authorization is evaluated before request-body/idempotency parsing, preserving the disclosure boundary;
 3. the use case creates the typed `BrowserProfile` aggregate in its initial state;
 4. exact idempotency replay returns the prior logical result without a new write;
 5. a concurrent unique conflict is rechecked for exact replay and is otherwise a conflict;
 6. the D1 adapter maps typed Profile state and command evidence into the existing governed write path;
-7. the governed D1 transaction retains atomic command journal, Profile row, idempotency, audit and outbox behavior;
+7. the governed D1 transaction retains atomic command journal, Profile row, idempotency, audit and outbox behavior; for Create-and-attach it also validates the ACTIVE same-tenant Client and writes the canonical Profile assignment in that same transaction;
 8. provider failures map to stable application failure classes rather than leaking SDK/storage errors.
+
+The optional typed `clientId` on the existing Profile create command selects Create-and-attach;
+without it the standalone create contract remains unchanged. The Client card submits **one** command
+with one idempotency key and reads back the server-confirmed result. The browser does not issue a
+second assignment write or implement compensating deletion. An exact retry returns the prior
+command result; a failed D1 batch leaves neither a new Profile nor a partial assignment.
+The combined command emits one `profile.created_and_assigned.v1` outbox event (instead of two
+independent create/assign events), which consumers must handle as both facts; standalone
+`profile.created.v1` and later `profile.client_assigned.v1` retain their existing meaning. Its
+mutation receipt `aggregateVersion = 2` is the Client-relationship metadata revision, **not**
+the native generation version, which remains `1` for the newly created DRAFT Profile.
 
 ## Visible Profile Query Ownership
 

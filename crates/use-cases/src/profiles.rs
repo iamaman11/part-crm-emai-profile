@@ -1,9 +1,11 @@
 use crate::error::ApplicationError;
 use application_ports::CommandExecutionEvidence;
 use application_ports::profiles::{
-    ProfileApplicationPort, ProfileCreateWrite, ProfilePortError, ProfilePortErrorClass,
-    ProfileReadModel, ProfileRenameWrite, ProfileReplayDecision, ProfileReplayReceipt,
+    ProfileApplicationPort, ProfileCreateClientContextPort, ProfileCreateWrite, ProfilePortError,
+    ProfilePortErrorClass, ProfileReadModel, ProfileRenameWrite, ProfileReplayDecision,
+    ProfileReplayReceipt,
 };
+use client_domain::ProfileClientAssignment;
 use contracts::ProblemCode;
 use core::fmt;
 use identity_access_domain::{
@@ -12,17 +14,35 @@ use identity_access_domain::{
 };
 use profile_domain::{BrowserProfile, ProfileName, ProfileStatus};
 use profile_platform_primitives::{
-    ActorContext, AggregateVersion, ClientId, DeviceId, GenerationId, ProfileId,
+    ActorContext, AggregateVersion, AssignmentId, ClientId, DeviceId, GenerationId, ProfileId,
 };
 
 const PROFILE_CREATE_COMMAND: &str = "profile.create";
 const PROFILE_RENAME_COMMAND: &str = "profile.rename";
 const PROFILE_CREATED_EVENT_PAYLOAD: &str = "{}";
+const PROFILE_CREATE_ASSIGNMENT_REASON: &str = "Created from the client card";
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CreateProfileAttachment {
+    client_id: ClientId,
+    assignment_id: AssignmentId,
+}
+
+impl CreateProfileAttachment {
+    #[must_use]
+    pub const fn new(client_id: ClientId, assignment_id: AssignmentId) -> Self {
+        Self {
+            client_id,
+            assignment_id,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExecuteCreateProfileCommand {
     profile_id: ProfileId,
     display_name: ProfileName,
+    attachment: Option<CreateProfileAttachment>,
     evidence: CommandExecutionEvidence,
 }
 
@@ -36,8 +56,15 @@ impl ExecuteCreateProfileCommand {
         Self {
             profile_id,
             display_name,
+            attachment: None,
             evidence,
         }
+    }
+
+    #[must_use]
+    pub fn with_attachment(mut self, attachment: CreateProfileAttachment) -> Self {
+        self.attachment = Some(attachment);
+        self
     }
 }
 
@@ -163,13 +190,27 @@ pub const fn authorize_profile_create(role: MembershipRole) -> Result<(), Profil
     }
 }
 
-pub async fn execute_create_profile<P: ProfileApplicationPort>(
+pub async fn execute_create_profile<P: ProfileApplicationPort + ProfileCreateClientContextPort>(
     actor: &ActorContext,
     role: MembershipRole,
     port: &P,
     command: ExecuteCreateProfileCommand,
 ) -> Result<ProfileMutationOutcome, ProfileOperationError> {
     authorize_profile_create(role)?;
+
+    // The attachment is an administrative mutation. An ordinary unlinked
+    // Profile creation deliberately remains ACTIVE-member self-service.
+    if command.attachment.is_some() && role != MembershipRole::TenantOwner {
+        return Err(ProfileOperationError::NotFound);
+    }
+
+    let result_version = if command.attachment.is_some() {
+        AggregateVersion::INITIAL
+            .next()
+            .map_err(|_| ProfileOperationError::InternalFailure)?
+    } else {
+        AggregateVersion::INITIAL
+    };
 
     let profile =
         BrowserProfile::create(actor.tenant_scope().tenant_id().clone(), command.profile_id);
@@ -181,22 +222,40 @@ pub async fn execute_create_profile<P: ProfileApplicationPort>(
     {
         ProfileReplayDecision::Miss => {}
         ProfileReplayDecision::Replay(receipt) => {
-            return Ok(replay_outcome(&profile, &receipt));
+            return Ok(replay_outcome(&profile, &receipt, result_version));
         }
         ProfileReplayDecision::Conflict => return Err(ProfileOperationError::Conflict),
     }
 
-    let write = ProfileCreateWrite::new(
+    let mut write = ProfileCreateWrite::new(
         profile,
         command.display_name,
         command.evidence,
         PROFILE_CREATED_EVENT_PAYLOAD,
     );
+    if let Some(attachment) = command.attachment {
+        let client = port
+            .load_create_client(actor.tenant_scope(), &attachment.client_id)
+            .await
+            .map_err(map_profile_port_error)?
+            .ok_or(ProfileOperationError::NotFound)?;
+        let assignment = ProfileClientAssignment::assign(
+            actor.tenant_scope().tenant_id(),
+            attachment.assignment_id,
+            write.profile().profile_id().clone(),
+            &client,
+            actor.actor_id().clone(),
+            write.evidence().now(),
+            PROFILE_CREATE_ASSIGNMENT_REASON,
+        )
+        .map_err(|_| ProfileOperationError::Conflict)?;
+        write = write.with_assignment(assignment);
+    }
     match port.create_profile(actor, &write).await {
         Ok(()) => Ok(ProfileMutationOutcome {
             result_code: "created".to_owned(),
             resource_id: write.profile().profile_id().as_str().to_owned(),
-            aggregate_version: AggregateVersion::INITIAL,
+            aggregate_version: result_version,
             replayed: false,
         }),
         Err(error) if error.class() == ProfilePortErrorClass::Conflict => {
@@ -206,7 +265,7 @@ pub async fn execute_create_profile<P: ProfileApplicationPort>(
                 .map_err(map_profile_port_error)?
             {
                 ProfileReplayDecision::Replay(receipt) => {
-                    Ok(replay_outcome(write.profile(), &receipt))
+                    Ok(replay_outcome(write.profile(), &receipt, result_version))
                 }
                 ProfileReplayDecision::Miss | ProfileReplayDecision::Conflict => {
                     Err(ProfileOperationError::Conflict)
@@ -304,6 +363,7 @@ pub async fn get_visible_profile<P: ProfileApplicationPort>(
 fn replay_outcome(
     profile: &BrowserProfile,
     receipt: &ProfileReplayReceipt,
+    version: AggregateVersion,
 ) -> ProfileMutationOutcome {
     ProfileMutationOutcome {
         result_code: receipt.result_code().to_owned(),
@@ -311,7 +371,7 @@ fn replay_outcome(
             .result_reference()
             .unwrap_or(profile.profile_id().as_str())
             .to_owned(),
-        aggregate_version: AggregateVersion::INITIAL,
+        aggregate_version: version,
         replayed: true,
     }
 }
@@ -409,15 +469,17 @@ pub fn decide_open_profile(
 #[cfg(test)]
 mod tests {
     use super::{
-        ExecuteCreateProfileCommand, OpenProfileCommand, authorize_profile_create,
-        decide_open_profile, execute_create_profile, get_visible_profile,
+        CreateProfileAttachment, ExecuteCreateProfileCommand, OpenProfileCommand,
+        authorize_profile_create, decide_open_profile, execute_create_profile, get_visible_profile,
     };
     use crate::error::ApplicationError;
     use application_ports::CommandExecutionEvidence;
     use application_ports::profiles::{
-        ProfileApplicationPort, ProfileCreateWrite, ProfilePortError, ProfilePortErrorClass,
-        ProfileReadModel, ProfileRenameWrite, ProfileReplayDecision, ProfileReplayReceipt,
+        ProfileApplicationPort, ProfileCreateClientContextPort, ProfileCreateWrite,
+        ProfilePortError, ProfilePortErrorClass, ProfileReadModel, ProfileRenameWrite,
+        ProfileReplayDecision, ProfileReplayReceipt,
     };
+    use client_domain::{ClientKind, ClientRecord, ClientStatus};
     use contracts::ProblemCode;
     use identity_access_domain::{
         Membership, MembershipRole, MembershipStatus, ProfileGrant, ProfileGrantRole,
@@ -426,9 +488,9 @@ mod tests {
         BrowserProfile, GenerationVerification, ProfileGeneration, ProfileName, ProfileStatus,
     };
     use profile_platform_primitives::{
-        ActorContext, ActorId, AggregateVersion, AuditEventId, ClientId, CorrelationId, DeviceId,
-        GenerationId, IdempotencyKey, OutboxEventId, PayloadFingerprint, ProfileId, TenantId,
-        TenantScope, UnixMillis,
+        ActorContext, ActorId, AggregateVersion, AssignmentId, AuditEventId, ClientId,
+        CorrelationId, DeviceId, GenerationId, IdempotencyKey, OutboxEventId, PayloadFingerprint,
+        ProfileId, TenantId, TenantScope, UnixMillis,
     };
     use std::cell::{Cell, RefCell};
     use std::future::Future;
@@ -452,6 +514,9 @@ mod tests {
         create_error: Cell<Option<ProfilePortErrorClass>>,
         create_calls: Cell<u32>,
         visible: RefCell<Option<ProfileReadModel>>,
+        create_client: RefCell<Option<ClientRecord>>,
+        client_reads: Cell<u32>,
+        observed_assignment: RefCell<Option<(ClientId, AssignmentId)>>,
     }
 
     impl FakeProfilePort {
@@ -462,6 +527,9 @@ mod tests {
                 create_error: Cell::new(None),
                 create_calls: Cell::new(0),
                 visible: RefCell::new(None),
+                create_client: RefCell::new(None),
+                client_reads: Cell::new(0),
+                observed_assignment: RefCell::new(None),
             }
         }
 
@@ -489,9 +557,16 @@ mod tests {
         async fn create_profile(
             &self,
             _actor: &ActorContext,
-            _write: &ProfileCreateWrite,
+            write: &ProfileCreateWrite,
         ) -> Result<(), ProfilePortError> {
             self.create_calls.set(self.create_calls.get() + 1);
+            self.observed_assignment
+                .replace(write.assignment().map(|assignment| {
+                    (
+                        assignment.client_id().clone(),
+                        assignment.assignment_id().clone(),
+                    )
+                }));
             match self.create_error.get() {
                 Some(class) => Err(ProfilePortError::new(class)),
                 None => Ok(()),
@@ -514,6 +589,17 @@ mod tests {
             _profile_id: &ProfileId,
         ) -> Result<Option<ProfileReadModel>, ProfilePortError> {
             Ok(self.visible.borrow().clone())
+        }
+    }
+
+    impl ProfileCreateClientContextPort for FakeProfilePort {
+        async fn load_create_client(
+            &self,
+            _scope: &TenantScope,
+            _client_id: &ClientId,
+        ) -> Result<Option<ClientRecord>, ProfilePortError> {
+            self.client_reads.set(self.client_reads.get() + 1);
+            Ok(self.create_client.borrow().clone())
         }
     }
 
@@ -544,6 +630,34 @@ mod tests {
         ))
     }
 
+    fn create_and_attach_command() -> Result<ExecuteCreateProfileCommand, Box<dyn std::error::Error>>
+    {
+        Ok(
+            create_command()?.with_attachment(CreateProfileAttachment::new(
+                ClientId::parse("client_01JPROFILEAPP")?,
+                AssignmentId::parse("assignment_01JPROFILEAPP")?,
+            )),
+        )
+    }
+
+    fn create_client(
+        status: ClientStatus,
+        same_tenant: bool,
+    ) -> Result<ClientRecord, Box<dyn std::error::Error>> {
+        Ok(ClientRecord::restore(
+            TenantId::parse(if same_tenant {
+                "tenant_01JPROFILEAPP"
+            } else {
+                "tenant_01JOTHERAPP"
+            })?,
+            ClientId::parse("client_01JPROFILEAPP")?,
+            AggregateVersion::INITIAL,
+            ClientKind::Person,
+            "Test client",
+            status,
+        )?)
+    }
+
     #[test]
     fn create_authorization_accepts_owner_and_member_roles() {
         assert_eq!(
@@ -567,6 +681,134 @@ mod tests {
         assert_eq!(outcome.aggregate_version(), AggregateVersion::INITIAL);
         assert_eq!(port.replay_calls.get(), 1);
         assert_eq!(port.create_calls.get(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn owner_create_and_attach_is_one_typed_write_with_metadata_version_two()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let port = FakeProfilePort::new(vec![ProfileReplayDecision::Miss]);
+        port.create_client
+            .replace(Some(create_client(ClientStatus::Active, true)?));
+        let outcome = block_on(execute_create_profile(
+            &actor()?,
+            MembershipRole::TenantOwner,
+            &port,
+            create_and_attach_command()?,
+        ))?;
+        assert_eq!(outcome.aggregate_version(), AggregateVersion::new(2)?);
+        assert_eq!(outcome.result_code(), "created");
+        assert_eq!(port.create_calls.get(), 1);
+        assert_eq!(port.client_reads.get(), 1);
+        assert_eq!(
+            port.observed_assignment.borrow().as_ref(),
+            Some(&(
+                ClientId::parse("client_01JPROFILEAPP")?,
+                AssignmentId::parse("assignment_01JPROFILEAPP")?,
+            ))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn exact_create_and_attach_replay_never_rechecks_client_or_writes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let port = FakeProfilePort::new(vec![ProfileReplayDecision::Replay(
+            ProfileReplayReceipt::new("created", Some("profile_01JPROFILEAPP".to_owned())),
+        )]);
+        // Client may have been archived since the original successful command.
+        port.create_client
+            .replace(Some(create_client(ClientStatus::Archived, true)?));
+        let outcome = block_on(execute_create_profile(
+            &actor()?,
+            MembershipRole::TenantOwner,
+            &port,
+            create_and_attach_command()?,
+        ))?;
+        assert!(outcome.replayed());
+        assert_eq!(outcome.aggregate_version(), AggregateVersion::new(2)?);
+        assert_eq!(port.client_reads.get(), 0);
+        assert_eq!(port.create_calls.get(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_duplicate_create_and_attach_recovers_exact_replay_at_version_two()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let port = FakeProfilePort::new(vec![
+            ProfileReplayDecision::Miss,
+            ProfileReplayDecision::Replay(ProfileReplayReceipt::new(
+                "created",
+                Some("profile_01JPROFILEAPP".to_owned()),
+            )),
+        ]);
+        port.create_client
+            .replace(Some(create_client(ClientStatus::Active, true)?));
+        port.create_error.set(Some(ProfilePortErrorClass::Conflict));
+        let outcome = block_on(execute_create_profile(
+            &actor()?,
+            MembershipRole::TenantOwner,
+            &port,
+            create_and_attach_command()?,
+        ))?;
+        assert!(outcome.replayed());
+        assert_eq!(outcome.aggregate_version(), AggregateVersion::new(2)?);
+        assert_eq!(port.replay_calls.get(), 2);
+        assert_eq!(port.create_calls.get(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn member_cannot_create_and_attach_but_can_create_unlinked()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let port = FakeProfilePort::new(vec![ProfileReplayDecision::Miss]);
+        let result = block_on(execute_create_profile(
+            &actor()?,
+            MembershipRole::Member,
+            &port,
+            create_and_attach_command()?,
+        ));
+        assert_eq!(result, Err(super::ProfileOperationError::NotFound));
+        assert_eq!(port.replay_calls.get(), 0);
+        assert_eq!(port.create_calls.get(), 0);
+        assert_eq!(port.client_reads.get(), 0);
+        let ordinary = block_on(execute_create_profile(
+            &actor()?,
+            MembershipRole::Member,
+            &port,
+            create_command()?,
+        ))?;
+        assert_eq!(ordinary.aggregate_version(), AggregateVersion::INITIAL);
+        assert_eq!(port.create_calls.get(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn inactive_missing_or_cross_tenant_client_never_creates_a_profile()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for (client, expected_error) in [
+            (None, super::ProfileOperationError::NotFound),
+            (
+                Some(create_client(ClientStatus::Archived, true)?),
+                super::ProfileOperationError::Conflict,
+            ),
+            (
+                Some(create_client(ClientStatus::Active, false)?),
+                super::ProfileOperationError::Conflict,
+            ),
+        ] {
+            let port = FakeProfilePort::new(vec![ProfileReplayDecision::Miss]);
+            port.create_client.replace(client);
+            let result = block_on(execute_create_profile(
+                &actor()?,
+                MembershipRole::TenantOwner,
+                &port,
+                create_and_attach_command()?,
+            ));
+            assert_eq!(result, Err(expected_error));
+            assert_eq!(port.create_calls.get(), 0);
+            assert_eq!(port.client_reads.get(), 1);
+        }
         Ok(())
     }
 

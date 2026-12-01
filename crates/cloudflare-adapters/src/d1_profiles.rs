@@ -77,16 +77,30 @@ impl ProfileApplicationPort for D1ProfileApplicationRepository {
             display_name: write.display_name().as_str(),
             envelope: mutation_envelope(evidence, write.event_payload_json()),
         };
-        self.governed
-            .create_profile(
-                actor,
-                mutation,
-                map_profile_grant_role(write.creator_grant_role()),
-                write.creator_grant_reason(),
-            )
-            .await
-            .map(|_| ())
-            .map_err(map_write_error)
+        let persisted = match write.assignment() {
+            Some(assignment) => {
+                self.governed
+                    .create_and_attach_profile(
+                        actor,
+                        mutation,
+                        assignment,
+                        map_profile_grant_role(write.creator_grant_role()),
+                        write.creator_grant_reason(),
+                    )
+                    .await
+            }
+            None => {
+                self.governed
+                    .create_profile(
+                        actor,
+                        mutation,
+                        map_profile_grant_role(write.creator_grant_role()),
+                        write.creator_grant_reason(),
+                    )
+                    .await
+            }
+        };
+        persisted.map(|_| ()).map_err(map_write_error)
     }
 
     async fn rename_profile(
@@ -346,6 +360,8 @@ fn classify_write_failure(message: &str) -> ProfilePortErrorClass {
     }
     if message.contains("profile_create_membership_not_active")
         || message.contains("profile_grant_membership_not_active")
+        || message.contains("profile_assignment_owner_required")
+        || message.contains("profile_assignment_client_not_active")
     {
         return ProfilePortErrorClass::Conflict;
     }
@@ -486,6 +502,14 @@ mod tests {
         );
         assert_eq!(
             classify_write_failure("profile_grant_membership_not_active"),
+            ProfilePortErrorClass::Conflict
+        );
+        assert_eq!(
+            classify_write_failure("profile_assignment_client_not_active"),
+            ProfilePortErrorClass::Conflict
+        );
+        assert_eq!(
+            classify_write_failure("profile_assignment_owner_required"),
             ProfilePortErrorClass::Conflict
         );
         assert_eq!(

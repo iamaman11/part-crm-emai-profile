@@ -4,6 +4,7 @@ use crate::d1_identity_acl::{
     MutationEnvelope, OwnerTransferMutation, ProfileAssignmentMutation, ProfileGrantMutation,
     ProfileGrantValue, ProfileRenameMutation,
 };
+use client_domain::ProfileClientAssignment;
 use profile_platform_primitives::{ActorContext, AggregateVersion};
 use worker::d1::{D1Database, D1Result};
 use worker::{Error, Result, query};
@@ -320,6 +321,44 @@ impl D1GovernedCommandRepository {
         creator_grant_role: ProfileGrantValue,
         creator_grant_reason: &str,
     ) -> Result<Vec<D1Result>> {
+        self.create_profile_transaction(
+            actor,
+            mutation,
+            None,
+            creator_grant_role,
+            creator_grant_reason,
+        )
+        .await
+    }
+
+    /// One governed command: a Client archive or assignment rejection rolls
+    /// back the new Profile, creator grant and every evidence row together.
+    pub async fn create_and_attach_profile(
+        &self,
+        actor: &ActorContext,
+        mutation: CreateProfileMutation<'_>,
+        assignment: &ProfileClientAssignment,
+        creator_grant_role: ProfileGrantValue,
+        creator_grant_reason: &str,
+    ) -> Result<Vec<D1Result>> {
+        self.create_profile_transaction(
+            actor,
+            mutation,
+            Some(assignment),
+            creator_grant_role,
+            creator_grant_reason,
+        )
+        .await
+    }
+
+    async fn create_profile_transaction(
+        &self,
+        actor: &ActorContext,
+        mutation: CreateProfileMutation<'_>,
+        assignment: Option<&ProfileClientAssignment>,
+        creator_grant_role: ProfileGrantValue,
+        creator_grant_reason: &str,
+    ) -> Result<Vec<D1Result>> {
         let tenant_id = actor.tenant_scope().tenant_id().as_str();
         let actor_id = actor.actor_id().as_str();
         let command_id = command_journal_id(
@@ -330,7 +369,7 @@ impl D1GovernedCommandRepository {
         let now = sqlite_integer(mutation.envelope.now.value())?;
         let expires_at = sqlite_integer(mutation.envelope.idempotency_expires_at.value())?;
         let resource_id = mutation.profile_id.as_str();
-        let statements = vec![
+        let mut statements = vec![
             query!(
                 &self.database,
                 PROFILE_CREATE_COMMAND,
@@ -352,6 +391,29 @@ impl D1GovernedCommandRepository {
                 creator_grant_reason,
                 now
             )?,
+        ];
+        if let Some(assignment) = assignment {
+            statements.push(query!(
+                &self.database,
+                PROFILE_ASSIGNMENT_COMMAND,
+                tenant_id,
+                command_id.as_str(),
+                actor_id,
+                assignment.assignment_id().as_str(),
+                resource_id,
+                assignment.client_id().as_str(),
+                "ASSIGN",
+                sqlite_version(AggregateVersion::INITIAL)?,
+                assignment.reason(),
+                now,
+            )?);
+        }
+        let (aggregate_type, aggregate_version, event_type) = if assignment.is_some() {
+            ("profile_metadata", 2, "profile.created_and_assigned.v1")
+        } else {
+            ("profile", 1, "profile.created.v1")
+        };
+        statements.extend([
             idempotency_statement(
                 &self.database,
                 tenant_id,
@@ -378,14 +440,14 @@ impl D1GovernedCommandRepository {
             outbox_statement(
                 &self.database,
                 tenant_id,
-                "profile",
+                aggregate_type,
                 resource_id,
-                1,
-                "profile.created.v1",
+                aggregate_version,
+                event_type,
                 &mutation.envelope,
                 now,
             )?,
-        ];
+        ]);
         self.database.batch(statements).await
     }
 
