@@ -153,6 +153,7 @@ fn ordinary_installer_updates_pending_or_healthy_installation_without_resetting_
             &candidate,
             &bridge,
             &runtime,
+            None,
             &mut MemoryArchiveReader::for_release("second"),
         )?;
         state.stage(&candidate)?;
@@ -209,6 +210,7 @@ fn completed_recovery_admits_only_a_newer_verified_installation() -> TestResult 
         &new_candidate,
         &bridge,
         &runtime,
+        None,
         &mut MemoryArchiveReader::for_release("third"),
     )?;
     let new_executable = new_stage

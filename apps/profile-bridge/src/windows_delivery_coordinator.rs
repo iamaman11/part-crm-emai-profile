@@ -144,6 +144,7 @@ impl<'a> WindowsDeliveryCoordinator<'a> {
             &candidate,
             artifacts.profile_bridge(),
             artifacts.runtime_bundle(),
+            self.state_store.state().active(),
             archive_reader,
         )
         .map_err(WindowsDeliveryCoordinatorError::Staging)?;

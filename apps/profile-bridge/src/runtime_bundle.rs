@@ -99,10 +99,10 @@ impl std::error::Error for RuntimeBundleApprovalError {}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-struct PackagedFileIdentity {
-    path: String,
-    sha256: String,
-    size_bytes: u64,
+pub(crate) struct PackagedFileIdentity {
+    pub(crate) path: String,
+    pub(crate) sha256: String,
+    pub(crate) size_bytes: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -470,9 +470,9 @@ impl RuntimeFile {
     }
 }
 
-fn read_packaged_manifest(
+fn read_packaged_manifest_bytes(
     runtime_root: &Path,
-) -> Result<PackagedRuntimeManifest, RuntimeBundleSelectionError> {
+) -> Result<Vec<u8>, RuntimeBundleSelectionError> {
     let path = runtime_root.join(SHIPPING_COMPONENT_MANIFEST);
     let metadata =
         fs::symlink_metadata(&path).map_err(|_| RuntimeBundleSelectionError::MissingRuntimeFile)?;
@@ -483,9 +483,20 @@ fn read_packaged_manifest(
     {
         return Err(RuntimeBundleSelectionError::InvalidRuntime);
     }
-    let bytes = fs::read(&path).map_err(|_| RuntimeBundleSelectionError::MissingRuntimeFile)?;
+    fs::read(&path).map_err(|_| RuntimeBundleSelectionError::MissingRuntimeFile)
+}
+
+fn read_packaged_manifest(
+    runtime_root: &Path,
+) -> Result<PackagedRuntimeManifest, RuntimeBundleSelectionError> {
+    parse_packaged_manifest(&read_packaged_manifest_bytes(runtime_root)?)
+}
+
+fn parse_packaged_manifest(
+    bytes: &[u8],
+) -> Result<PackagedRuntimeManifest, RuntimeBundleSelectionError> {
     let manifest: PackagedRuntimeManifest =
-        serde_json::from_slice(&bytes).map_err(|_| RuntimeBundleSelectionError::InvalidRuntime)?;
+        serde_json::from_slice(bytes).map_err(|_| RuntimeBundleSelectionError::InvalidRuntime)?;
     // V3 identity belongs to canonical source inputs; installed file inventory is verified below.
     let expected_release_id = format!(
         "{SHIPPING_COMPONENT_RELEASE_PREFIX}{}",
@@ -495,6 +506,36 @@ fn read_packaged_manifest(
         return Err(RuntimeBundleSelectionError::InvalidRuntime);
     }
     Ok(manifest)
+}
+
+/// The new signed delivery owns the expected digest, never the old stage marker.
+/// A nonmatching manifest is not a reusable input; a matching one must pass the
+/// same typed v3 inventory validation used by ordinary runtime admission.
+pub(crate) fn signed_runtime_inventory(
+    runtime_root: &Path,
+    expected_release_id: &str,
+    expected_manifest_sha256: &str,
+) -> Result<Option<Vec<PackagedFileIdentity>>, RuntimeBundleSelectionError> {
+    let bytes = match read_packaged_manifest_bytes(runtime_root) {
+        Ok(bytes) => bytes,
+        Err(RuntimeBundleSelectionError::MissingRuntimeFile) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if sha256_hex(&bytes) != expected_manifest_sha256 {
+        return Ok(None);
+    }
+    let manifest = parse_packaged_manifest(&bytes)?;
+    validate_packaged_manifest(&manifest)?;
+    if manifest.release_id != expected_release_id {
+        return Err(RuntimeBundleSelectionError::InvalidRuntime);
+    }
+    let mut files = manifest.files.files;
+    files.push(PackagedFileIdentity {
+        path: SHIPPING_COMPONENT_MANIFEST.to_owned(),
+        sha256: expected_manifest_sha256.to_owned(),
+        size_bytes: bytes.len() as u64,
+    });
+    Ok(Some(files))
 }
 
 fn validate_packaged_manifest(

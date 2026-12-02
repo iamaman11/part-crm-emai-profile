@@ -1032,6 +1032,7 @@ mod tests {
             &first_candidate,
             &first_bridge,
             &first_runtime,
+            None,
             &mut first_reader,
         )?;
         let mut second_reader = MemoryArchiveReader::for_release("second");
@@ -1040,6 +1041,7 @@ mod tests {
             &second_candidate,
             &second_bridge,
             &second_runtime,
+            None,
             &mut second_reader,
         )?;
         let first = first_candidate.identity();
@@ -1089,7 +1091,7 @@ mod tests {
         let materialization = MaterializationRoot::open_or_create(directory.0.join("profiles"))?;
         let (candidate, bridge, runtime) = candidate(&directory.0, 1, '1')?;
         let mut reader = MemoryArchiveReader::for_release("first");
-        let stage = stage_verified_delivery(&staging, &candidate, &bridge, &runtime, &mut reader)?;
+        let stage = stage_verified_delivery(&staging, &candidate, &bridge, &runtime, None, &mut reader)?;
         let identity = candidate.identity();
         let executable =
             fs::canonicalize(stage.profile_bridge_root().join(PROFILE_BRIDGE_EXECUTABLE))?;
