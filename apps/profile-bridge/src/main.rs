@@ -55,6 +55,16 @@ fn main() -> ExitCode {
     match run(env::args()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
+            let argument = env::args_os().nth(1);
+            if rejected_native_open(argument.as_deref().and_then(|arg| arg.to_str()), error) {
+                report::record_current(
+                    Stage::OpenRequested,
+                    Outcome::Failed,
+                    Cloud::Unknown,
+                    Cause::RuntimeContract,
+                    0,
+                );
+            }
             if matches!(
                 error,
                 BridgeCliError::LaunchFailed(ShippingCompositionError::LocalDelete(
@@ -83,6 +93,16 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+// Parsing precedes normal operation reporting. Preserve a redacted witness
+// of a rejected native Open without logging its URI or starting a browser.
+fn rejected_native_open(argument: Option<&str>, error: BridgeCliError) -> bool {
+    argument.is_some_and(|value| value.starts_with("profilebridge://open/"))
+        && matches!(
+            error,
+            BridgeCliError::InvalidClaimUri | BridgeCliError::UnexpectedArgument
+        )
 }
 
 fn run<I>(arguments: I) -> Result<(), BridgeCliError>
@@ -471,12 +491,36 @@ impl std::error::Error for BridgeCliError {}
 #[cfg(test)]
 mod tests {
     use super::FIRST_INSTALL_ARGUMENT;
-    use super::{BridgeCliError, BridgeCommand, diagnostic_cause, parse_command};
+    use super::{
+        BridgeCliError, BridgeCommand, diagnostic_cause, parse_command, rejected_native_open,
+    };
     use profile_bridge::shipping_composition::ShippingCompositionError;
     use profile_bridge::user_diagnostics::report::Cause;
     use profile_bridge::windows_delivery_handoff::{
         HANDOFF_ACTIVATE_ARGUMENT, HANDOFF_ARRIVAL_ARGUMENT,
     };
+
+    #[test]
+    fn rejected_open_is_observable_before_normal_command_reporting() {
+        let uri = "profilebridge://open/v2/invalid";
+        assert!(rejected_native_open(
+            Some(uri),
+            BridgeCliError::InvalidClaimUri
+        ));
+        assert!(rejected_native_open(
+            Some(uri),
+            BridgeCliError::UnexpectedArgument
+        ));
+        assert!(!rejected_native_open(
+            Some("profilebridge://diagnostics/copy"),
+            BridgeCliError::InvalidClaimUri,
+        ));
+        assert!(!rejected_native_open(
+            Some(uri),
+            BridgeCliError::LaunchFailed(ShippingCompositionError::Configuration),
+        ));
+        assert!(!rejected_native_open(None, BridgeCliError::InvalidClaimUri));
+    }
 
     #[test]
     fn diagnostic_projection_does_not_fabricate_a_profile_busy_failure() {

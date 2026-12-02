@@ -568,6 +568,10 @@ export function ProfilesWorkspace({
         {profile && <>
           <ProfileOpenAction key={`${tenantId}:${profile.profileId}:${activeTenant?.actorId ?? ''}`}
             compact buttonLabel="Open browser" blockedReason={openBlockedReason}
+            manualCheck={{ disabled: lookup.isPending, onClick: () => {
+              void cache.invalidateQueries({ queryKey: ['operator-query', tenantId, 'profiles'] });
+              void observation.check();
+            } }}
             tenantId={tenantId} actorId={activeTenant?.actorId ?? null} profile={profile}
             observation={observation} dispatchOpen={dispatchBrowserProfileOpen} onError={setOpenFeedback} />
           <StatusMessage state={openFeedback} />
@@ -577,10 +581,6 @@ export function ProfilesWorkspace({
             <p className="muted">Browser launch, latest server observation and cloud Save are separate facts. A request alone does not mean Saved.</p>
             <p className="muted">Last checked: {observation.lastCheckedAt === null ? 'Not checked' : new Date(observation.lastCheckedAt).toLocaleTimeString()}</p>
             <div className="action-row">
-              <button className="secondary" type="button" disabled={lookup.isPending || observation.checking} onClick={() => {
-                void cache.invalidateQueries({ queryKey: ['operator-query', tenantId, 'profiles'] });
-                void observation.check();
-              }}>Check status</button>
               <button className="secondary" type="button" onClick={invokeProfileBridgeDiagnostics}>Copy diagnostics</button>
             </div>
           </details>

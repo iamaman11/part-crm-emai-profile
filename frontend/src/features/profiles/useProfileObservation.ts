@@ -86,7 +86,9 @@ export function useProfileObservation({ tenantId, profile, onRead }: Observation
     enabled: activeWindow !== null,
     retry: false,
     refetchOnWindowFocus: false,
-    refetchIntervalInBackground: false,
+    // Only the explicitly opened profile is observed, for the existing bounded window.
+    // Native browsing must not require keeping the CRM tab visible.
+    refetchIntervalInBackground: true,
     refetchInterval: (read) => {
       if (!activeWindow) return false;
       const error = read.state.error;
@@ -97,7 +99,6 @@ export function useProfileObservation({ tenantId, profile, onRead }: Observation
         || (current.activeGenerationId !== null
           && current.activeGenerationId !== activeWindow.baselineGenerationId)
       )) return false;
-      if (globalThis.document.visibilityState !== 'visible') return false;
       const elapsed = Date.now() - activeWindow.startedAt;
       if (elapsed >= PAUSE_AFTER_MS) return false;
       return elapsed < SLOW_AFTER_MS ? FIRST_INTERVAL_MS : LATER_INTERVAL_MS;

@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use crate::runtime_bundle::signed_runtime_inventory;
 use crate::windows_delivery::{
     DeliveryIdentity, VerifiedDeliveryCandidate, WindowsDeliveryComponent,
 };
@@ -202,9 +203,16 @@ struct PlannedFile {
 }
 
 #[derive(Clone, Debug)]
+enum ComponentSource {
+    Archive(PathBuf),
+    Installed(PathBuf),
+    Readback,
+}
+
+#[derive(Clone, Debug)]
 struct ComponentPlan {
     kind: DeliveryComponentKind,
-    artifact_path: PathBuf,
+    source: ComponentSource,
     release_id: String,
     artifact_sha256: String,
     artifact_size_bytes: u64,
@@ -245,6 +253,7 @@ pub fn stage_verified_delivery<R: DeliveryArchiveReader>(
     candidate: &VerifiedDeliveryCandidate,
     profile_bridge_artifact: impl AsRef<Path>,
     runtime_artifact: impl AsRef<Path>,
+    active: Option<&DeliveryIdentity>,
     reader: &mut R,
 ) -> Result<StagedDelivery, DeliveryStagingError> {
     validate_directory_path(root.path())?;
@@ -257,12 +266,28 @@ pub fn stage_verified_delivery<R: DeliveryArchiveReader>(
         &manifest.components.profile_bridge,
         reader,
     )?;
-    let runtime_plan = build_component_plan(
-        DeliveryComponentKind::RuntimeBundle,
+    let runtime_plan = match reusable_runtime_plan(
+        root,
+        active,
         runtime_artifact.as_ref(),
         &manifest.components.runtime_bundle,
-        reader,
-    )?;
+    )? {
+        Some(plan) => plan,
+        None => build_component_plan(
+            DeliveryComponentKind::RuntimeBundle,
+            runtime_artifact.as_ref(),
+            &manifest.components.runtime_bundle,
+            reader,
+        )?,
+    };
+    #[cfg(windows)]
+    println!(
+        "PROFILE_BRIDGE_RUNTIME_SOURCE_V1={}",
+        match &runtime_plan.source {
+            ComponentSource::Installed(_) => "SIGNED_INSTALLED",
+            _ => "VERIFIED_ARCHIVE",
+        }
+    );
     #[cfg(windows)]
     println!(
         "PROFILE_BRIDGE_INSTALL_TIMING_V1=ARCHIVE_PLAN;elapsed_ms={}",
@@ -444,6 +469,66 @@ fn build_component_plan<R: DeliveryArchiveReader>(
     let entries = reader
         .entries(kind, artifact_path)
         .map_err(|_| DeliveryStagingError::ArchiveDecode)?;
+    plan_component(
+        kind,
+        ComponentSource::Archive(artifact_path.to_path_buf()),
+        expected,
+        entries,
+    )
+}
+
+fn reusable_runtime_plan(
+    root: &DeliveryStagingRoot,
+    active: Option<&DeliveryIdentity>,
+    artifact_path: &Path,
+    expected: &WindowsDeliveryComponent,
+) -> Result<Option<ComponentPlan>, DeliveryStagingError> {
+    let Some(active) =
+        active.filter(|active| active.runtime_bundle_release_id == expected.release_id)
+    else {
+        return Ok(None);
+    };
+    let release = root
+        .path()
+        .join(release_directory_name_for_identity(active)?);
+    if !safe_directory_exists(&release)? {
+        return Ok(None);
+    }
+    let runtime = release.join(RUNTIME_DIRECTORY);
+    if !safe_directory_exists(&runtime)? {
+        return Ok(None);
+    }
+    let Some(files) = signed_runtime_inventory(
+        &runtime,
+        &expected.release_id,
+        &expected.component_manifest_sha256,
+    )
+    .map_err(|_| DeliveryStagingError::CorruptStage)?
+    else {
+        return Ok(None);
+    };
+    // Retain the independent compressed artifact identity check. Only its
+    // decompression and entry-hashing pass are unnecessary for this source.
+    verify_artifact(artifact_path, expected)?;
+    let entries = files
+        .into_iter()
+        .map(|file| DeliveryArchiveEntry::regular_file(file.path, file.size_bytes, file.sha256))
+        .collect();
+    plan_component(
+        DeliveryComponentKind::RuntimeBundle,
+        ComponentSource::Installed(runtime),
+        expected,
+        entries,
+    )
+    .map(Some)
+}
+
+fn plan_component(
+    kind: DeliveryComponentKind,
+    source: ComponentSource,
+    expected: &WindowsDeliveryComponent,
+    entries: Vec<DeliveryArchiveEntry>,
+) -> Result<ComponentPlan, DeliveryStagingError> {
     if entries.len() > MAX_STAGE_FILES {
         return Err(DeliveryStagingError::StageLimitExceeded);
     }
@@ -479,7 +564,7 @@ fn build_component_plan<R: DeliveryArchiveReader>(
     validate_file_tree(&files)?;
     Ok(ComponentPlan {
         kind,
-        artifact_path: artifact_path.to_path_buf(),
+        source,
         release_id: expected.release_id.clone(),
         artifact_sha256: expected.artifact_sha256.clone(),
         artifact_size_bytes: expected.artifact_size_bytes,
@@ -533,7 +618,7 @@ fn component_plan_from_marker(
     validate_file_tree(&files).map_err(|_| DeliveryStagingError::CorruptStage)?;
     Ok(ComponentPlan {
         kind,
-        artifact_path: PathBuf::new(),
+        source: ComponentSource::Readback,
         release_id: marker.release_id.clone(),
         artifact_sha256: marker.artifact_sha256.clone(),
         artifact_size_bytes: marker.artifact_size_bytes,
@@ -622,14 +707,15 @@ fn materialize_stage<R: DeliveryArchiveReader>(
                 .open(&target)
                 .map_err(|_| DeliveryStagingError::Io)?;
             let mut hashing = HashingWriter::new(output);
-            reader
-                .copy_regular_file(
-                    plan.kind,
-                    &plan.artifact_path,
-                    file.source_index,
-                    &mut hashing,
-                )
-                .map_err(|_| DeliveryStagingError::ArchiveDecode)?;
+            match &plan.source {
+                ComponentSource::Archive(artifact_path) => reader
+                    .copy_regular_file(plan.kind, artifact_path, file.source_index, &mut hashing)
+                    .map_err(|_| DeliveryStagingError::ArchiveDecode)?,
+                ComponentSource::Installed(runtime) => {
+                    copy_installed_file(runtime, file, &mut hashing)?;
+                }
+                ComponentSource::Readback => return Err(DeliveryStagingError::CorruptStage),
+            }
             let (output, bytes_written, digest) = hashing.finish();
             output.sync_all().map_err(|_| DeliveryStagingError::Io)?;
             if bytes_written != file.size_bytes || digest != file.sha256 {
@@ -653,6 +739,36 @@ fn materialize_stage<R: DeliveryArchiveReader>(
     marker
         .write_all(marker_bytes)
         .and_then(|()| marker.sync_all())
+        .map_err(|_| DeliveryStagingError::Io)?;
+    Ok(())
+}
+
+/// Copy into the same exclusive new stage; never share mutable file handles
+/// or hard links between releases. The existing HashingWriter checks the bytes.
+fn copy_installed_file(
+    runtime: &Path,
+    file: &PlannedFile,
+    writer: &mut dyn Write,
+) -> Result<(), DeliveryStagingError> {
+    validate_directory_path(runtime)?;
+    let relative = path_from_relative(&file.relative_path)?;
+    let mut path = runtime.to_path_buf();
+    if let Some(parent) = relative.parent() {
+        for component in parent.components() {
+            path.push(component);
+            validate_directory_path(&path)?;
+        }
+    }
+    path = runtime.join(relative);
+    let metadata = fs::symlink_metadata(&path).map_err(|_| DeliveryStagingError::CorruptStage)?;
+    if metadata_is_link_or_reparse(&metadata) || !metadata.is_file() {
+        return Err(DeliveryStagingError::UnsafeFilesystem);
+    }
+    if metadata.len() != file.size_bytes {
+        return Err(DeliveryStagingError::ExtractedFileMismatch);
+    }
+    let source = File::open(&path).map_err(|_| DeliveryStagingError::Io)?;
+    io::copy(&mut source.take(file.size_bytes + 1), writer)
         .map_err(|_| DeliveryStagingError::Io)?;
     Ok(())
 }
@@ -1253,6 +1369,18 @@ mod tests {
         runtime_bytes: &[u8],
         sequence: u64,
     ) -> Result<VerifiedDeliveryCandidate, Box<dyn std::error::Error>> {
+        candidate_with_runtime(
+            bridge_bytes,
+            component(runtime_bytes, "runtime-bundle-v3-sha256-"),
+            sequence,
+        )
+    }
+
+    fn candidate_with_runtime(
+        bridge_bytes: &[u8],
+        runtime: WindowsDeliveryComponent,
+        sequence: u64,
+    ) -> Result<VerifiedDeliveryCandidate, Box<dyn std::error::Error>> {
         let manifest = WindowsDeliveryManifest {
             schema_version: 1,
             kind: "WINDOWS_PROFILE_BRIDGE_DELIVERY".to_owned(),
@@ -1261,7 +1389,7 @@ mod tests {
             source_commit_sha: "1".repeat(40),
             components: WindowsDeliveryComponents {
                 profile_bridge: component(bridge_bytes, "profile-bridge-v2-sha256-"),
-                runtime_bundle: component(runtime_bytes, "runtime-bundle-v3-sha256-"),
+                runtime_bundle: runtime,
             },
             evidence: WindowsDeliveryEvidence {
                 sbom_sha256: "e".repeat(64),
@@ -1324,6 +1452,7 @@ mod tests {
             &candidate,
             &bridge_artifact,
             &runtime_artifact,
+            None,
             &mut reader,
         )?;
         let replay = stage_verified_delivery(
@@ -1331,6 +1460,7 @@ mod tests {
             &candidate,
             &bridge_artifact,
             &runtime_artifact,
+            None,
             &mut reader,
         )?;
         assert_eq!(first, replay);
@@ -1384,6 +1514,7 @@ mod tests {
             &candidate,
             &bridge_artifact,
             &runtime_artifact,
+            None,
             &mut reader,
         )?;
         let identity = candidate.identity();
@@ -1471,6 +1602,7 @@ mod tests {
             &candidate,
             &bridge_artifact,
             &runtime_artifact,
+            None,
             &mut reader,
         )?;
         let marker_path = staged.path().join(MARKER_NAME);
@@ -1503,6 +1635,7 @@ mod tests {
                 &candidate,
                 &bridge_artifact,
                 &runtime_artifact,
+                None,
                 &mut reader,
             ),
             Err(DeliveryStagingError::ArtifactSizeMismatch)
@@ -1537,6 +1670,7 @@ mod tests {
                     &candidate,
                     &bridge_artifact,
                     &runtime_artifact,
+                    None,
                     &mut reader,
                 ),
                 Err(DeliveryStagingError::UnsafeEntry)
@@ -1551,6 +1685,7 @@ mod tests {
                 &candidate,
                 &bridge_artifact,
                 &runtime_artifact,
+                None,
                 &mut special,
             ),
             Err(DeliveryStagingError::UnsupportedArchiveEntry)
@@ -1585,6 +1720,7 @@ mod tests {
             &candidate,
             &bridge_artifact,
             &runtime_artifact,
+            None,
             &mut reader,
         )?;
         let name = staged
@@ -1604,6 +1740,7 @@ mod tests {
             &candidate,
             &bridge_artifact,
             &runtime_artifact,
+            None,
             &mut reader,
         )?;
         assert!(recovered.path().is_dir());
@@ -1639,6 +1776,7 @@ mod tests {
             &first_candidate,
             &bridge_artifact,
             &runtime_artifact,
+            None,
             &mut good,
         )?;
         let first_marker = fs::read(first.path().join(MARKER_NAME))?;
@@ -1651,12 +1789,142 @@ mod tests {
                 &second_candidate,
                 &bridge_artifact,
                 &runtime_artifact,
+                None,
                 &mut bad,
             ),
             Err(DeliveryStagingError::UnsafeEntry)
         );
         assert_eq!(fs::read(first.path().join(MARKER_NAME))?, first_marker);
         assert!(first.path().is_dir());
+        Ok(())
+    }
+
+    #[test]
+    fn unchanged_signed_runtime_is_copied_without_decoding_the_archive() -> TestResult {
+        let directory = TestDirectory::create("signed-runtime-reuse")?;
+        let root = DeliveryStagingRoot::open_or_create(directory.0.join("releases"))?;
+        let bridge_artifact = directory.0.join("bridge.zip");
+        let runtime_artifact = directory.0.join("runtime.tar.gz");
+        let bridge_bytes = b"bridge-archive";
+        let runtime_bytes = b"runtime-archive";
+        artifact(&bridge_artifact, bridge_bytes)?;
+        artifact(&runtime_artifact, runtime_bytes)?;
+
+        let files = serde_json::json!([{
+            "path": "browser/camoufox.exe",
+            "sha256": sha256_hex(b"browser"),
+            "size_bytes": 7,
+        }]);
+        let source = serde_json::json!([{
+            "path": "runtime/camouhost/runtime-lock.json",
+            "sha256": "a".repeat(64),
+            "size_bytes": 1,
+        }]);
+        let source_sha = sha256_hex(&serde_json::to_vec(&source)?);
+        let release_id = format!("runtime-bundle-v3-sha256-{source_sha}");
+        let manifest = serde_json::to_vec(&serde_json::json!({
+            "schema_version": 3,
+            "kind": "CAMOUFOX_WINDOWS_RUNTIME_COMPONENT",
+            "platform": "windows-x86_64",
+            "source_inputs": {"sha256": source_sha, "files": source},
+            "files": {"sha256": sha256_hex(&serde_json::to_vec(&files)?), "files": files},
+            "entrypoints": {
+                "browser": "browser/camoufox.exe",
+                "camouhost": "camouhost/real.py",
+                "python": "python/python.exe",
+                "runtime_lock": "camouhost/runtime-lock.json",
+            },
+            "release_id": release_id,
+        }))?;
+        let runtime_component = WindowsDeliveryComponent {
+            release_id,
+            component_manifest_sha256: sha256_hex(&manifest),
+            ..component(runtime_bytes, "runtime-bundle-v3-sha256-")
+        };
+        let first = candidate_with_runtime(bridge_bytes, runtime_component.clone(), 20)?;
+        let second = candidate_with_runtime(bridge_bytes, runtime_component.clone(), 21)?;
+        let mut initial_reader = FakeArchiveReader::default();
+        initial_reader.insert_file(
+            DeliveryComponentKind::ProfileBridge,
+            "profile-bridge.exe",
+            b"bridge",
+        );
+        initial_reader.insert_file(
+            DeliveryComponentKind::RuntimeBundle,
+            "runtime-manifest.json",
+            &manifest,
+        );
+        initial_reader.insert_file(
+            DeliveryComponentKind::RuntimeBundle,
+            "browser/camoufox.exe",
+            b"browser",
+        );
+        let installed = stage_verified_delivery(
+            &root,
+            &first,
+            &bridge_artifact,
+            &runtime_artifact,
+            None,
+            &mut initial_reader,
+        )?;
+        let mut reuse_reader = FakeArchiveReader::default();
+        reuse_reader.insert_file(
+            DeliveryComponentKind::ProfileBridge,
+            "profile-bridge.exe",
+            b"bridge",
+        );
+        // If the runtime archive is decoded instead of reused, this fails.
+        reuse_reader.insert_special(DeliveryComponentKind::RuntimeBundle, "forbidden");
+        let updated = stage_verified_delivery(
+            &root,
+            &second,
+            &bridge_artifact,
+            &runtime_artifact,
+            Some(installed.identity()),
+            &mut reuse_reader,
+        )?;
+        let copied = updated.runtime_root().join("browser/camoufox.exe");
+        let original = installed.runtime_root().join("browser/camoufox.exe");
+        assert_eq!(fs::read(&copied)?, b"browser");
+        assert_eq!(reopen_staged_delivery(&root, updated.identity())?, updated);
+        fs::write(&original, b"tamper!")?;
+        assert_eq!(fs::read(&copied)?, b"browser");
+
+        let third = candidate_with_runtime(bridge_bytes, runtime_component.clone(), 22)?;
+        assert_eq!(
+            stage_verified_delivery(
+                &root,
+                &third,
+                &bridge_artifact,
+                &runtime_artifact,
+                Some(installed.identity()),
+                &mut reuse_reader,
+            ),
+            Err(DeliveryStagingError::ExtractedFileMismatch),
+        );
+        assert!(reopen_staged_delivery(&root, updated.identity()).is_ok());
+
+        // Wrong signed manifest identity selects the normal archive path
+        // before any materialization; never trust a previous stage marker.
+        let fourth = candidate_with_runtime(
+            bridge_bytes,
+            WindowsDeliveryComponent {
+                component_manifest_sha256: "f".repeat(64),
+                ..runtime_component
+            },
+            23,
+        )?;
+        assert_eq!(
+            stage_verified_delivery(
+                &root,
+                &fourth,
+                &bridge_artifact,
+                &runtime_artifact,
+                Some(installed.identity()),
+                &mut reuse_reader,
+            ),
+            Err(DeliveryStagingError::UnsupportedArchiveEntry),
+        );
         Ok(())
     }
 }

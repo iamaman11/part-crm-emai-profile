@@ -1,7 +1,8 @@
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { focusManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getProfile } from './api';
+import { ProfileOpenAction } from './ProfileOpenAction';
 import { useProfileObservation } from './useProfileObservation';
 
 vi.mock('./api', () => ({ getProfile: vi.fn() }));
@@ -24,6 +25,8 @@ function ObservationHarness() {
 
 describe('Bounded profile status observation', () => {
   afterEach(() => {
+    focusManager.setFocused(undefined);
+    vi.restoreAllMocks();
     vi.useRealTimers();
     vi.resetAllMocks();
   });
@@ -77,5 +80,52 @@ describe('Bounded profile status observation', () => {
 
     await act(async () => { await vi.advanceTimersByTimeAsync(5_100); });
     expect(vi.mocked(getProfile).mock.calls.length).toBeGreaterThan(pausedReads + 1);
+  });
+
+  it('reads the new CURRENT during the bounded observation even while CRM is hidden', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-01T12:00:00Z'));
+    vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+    focusManager.setFocused(false);
+    const before = { ...profile, displayName: 'Status test', linkedClientId: null, canOperate: true };
+    vi.mocked(getProfile).mockResolvedValue(before);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(<QueryClientProvider client={client}><ObservationHarness /></QueryClientProvider>);
+    expect(getProfile).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Open request' }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(getProfile).toHaveBeenCalledTimes(1);
+    vi.mocked(getProfile).mockResolvedValue({ ...before, version: 4, activeGenerationId: 'generation_after' });
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_100); });
+    expect(screen.getByText('Active cloud copy updated. This does not confirm which browser session saved it.')).toBeTruthy();
+    const readsAtCommit = vi.mocked(getProfile).mock.calls.length;
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(getProfile).toHaveBeenCalledTimes(readsAtCommit);
+  });
+
+  it('exposes a manual status read when a compact row pauses without replaying Open', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-01T13:00:00Z'));
+    const current = { ...profile, displayName: 'Status test', linkedClientId: null, canOperate: true };
+    vi.mocked(getProfile).mockResolvedValue(current);
+    const dispatchOpen = vi.fn();
+    function CompactAction() {
+      const observation = useProfileObservation({ tenantId: 'tenant_test', profile: current });
+      return <ProfileOpenAction compact tenantId="tenant_test" actorId="actor_test"
+        profile={current} observation={observation} dispatchOpen={dispatchOpen} onError={vi.fn()} />;
+    }
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(<QueryClientProvider client={client}><CompactAction /></QueryClientProvider>);
+    expect(screen.queryByRole('button', { name: 'Check status for Status test' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Open browser for Status test' }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(180_001); });
+    expect(screen.getByText('Automatic checks paused. Use Check status to continue.')).toBeTruthy();
+    expect(screen.queryByText(/Open requested/)).toBeNull();
+    const reads = vi.mocked(getProfile).mock.calls.length;
+    fireEvent.click(screen.getByRole('button', { name: 'Check status for Status test' }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(getProfile).toHaveBeenCalledTimes(reads + 1);
+    expect(dispatchOpen).toHaveBeenCalledTimes(1);
   });
 });

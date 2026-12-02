@@ -444,6 +444,7 @@ mod tests {
             &first_candidate.0,
             &first_candidate.1,
             &first_candidate.2,
+            None,
             &mut first_reader,
         )?;
         let mut second_reader = MemoryArchiveReader::for_release("second");
@@ -452,6 +453,7 @@ mod tests {
             &second_candidate.0,
             &second_candidate.1,
             &second_candidate.2,
+            None,
             &mut second_reader,
         )?;
 
@@ -561,6 +563,7 @@ mod tests {
             &first_candidate.0,
             &first_candidate.1,
             &first_candidate.2,
+            None,
             &mut reader,
         )?;
         let mut state = DeliveryState::default();
@@ -701,6 +704,7 @@ mod tests {
             &first_candidate.0,
             &first_candidate.1,
             &first_candidate.2,
+            None,
             &mut reader,
         )?;
         let mut state = DeliveryState::default();
