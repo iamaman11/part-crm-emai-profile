@@ -99,6 +99,8 @@ const
   DownloadFailurePrefix = 'PROFILE_BRIDGE_DOWNLOAD_FAILURE_V1=';
   InstallStagePrefix = 'PROFILE_BRIDGE_INSTALL_STAGE_V1=';
   RescueStatusPrefix = 'PROFILE_BRIDGE_RESCUE_STATUS_V1=';
+  InstallTimingPrefix = 'PROFILE_BRIDGE_INSTALL_TIMING_V1=';
+  RuntimeSourcePrefix = 'PROFILE_BRIDGE_RUNTIME_SOURCE_V1=';
 var
   BridgeOutputError: Boolean;
   BridgeLastLine: String;
@@ -266,9 +268,27 @@ begin
     BridgeOwnerVerdict := Candidate;
 end;
 
+{ Keep only closed phase names and decimal durations in the existing Setup log. }
+procedure CaptureInstallTiming(const Line: String);
+var
+  Phase, Duration: String;
+  Separator: Integer;
+begin
+  if Length(Line) > 80 then exit;
+  Separator := Pos(';elapsed_ms=', Line);
+  if Separator = 0 then exit;
+  Phase := Copy(Line, 1, Separator - 1);
+  Duration := Copy(Line, Separator + Length(';elapsed_ms='), Length(Line));
+  if not DecimalBytes(Duration) then exit;
+  if (Phase = 'RESCUE_VERIFY') or (Phase = 'DOWNLOAD_VERIFY') or
+     (Phase = 'ARCHIVE_PLAN') or (Phase = 'MATERIALIZE') or
+     (Phase = 'PENDING_VERIFY') or (Phase = 'FINAL_VERIFY') then
+    Log(InstallTimingPrefix + Phase + ';elapsed_ms=' + Duration);
+end;
+
 procedure CaptureBridgeOutput(const S: String; const Error, FirstLine: Boolean);
 var
-  Directory, RescueStatus: String;
+  Directory, RescueStatus, RuntimeSource: String;
 begin
   { Only bounded allowlisted download frames reach user-facing UI. Never
     display raw HTTP exceptions, URLs, proxy credentials or request payloads. }
@@ -282,6 +302,16 @@ begin
   end;
   if not Error and (Pos(InstallStagePrefix, S) = 1) then begin
     DisplayInstallStage(Copy(S, Length(InstallStagePrefix) + 1, Length(S)));
+    exit;
+  end;
+  if not Error and (Pos(InstallTimingPrefix, S) = 1) then begin
+    CaptureInstallTiming(Copy(S, Length(InstallTimingPrefix) + 1, Length(S)));
+    exit;
+  end;
+  if not Error and (Pos(RuntimeSourcePrefix, S) = 1) then begin
+    RuntimeSource := Copy(S, Length(RuntimeSourcePrefix) + 1, Length(S));
+    if (RuntimeSource = 'SIGNED_INSTALLED') or (RuntimeSource = 'VERIFIED_ARCHIVE') then
+      Log(RuntimeSourcePrefix + RuntimeSource);
     exit;
   end;
   if not Error and (Pos(RescueStatusPrefix, S) = 1) then begin

@@ -1091,7 +1091,8 @@ mod tests {
         let materialization = MaterializationRoot::open_or_create(directory.0.join("profiles"))?;
         let (candidate, bridge, runtime) = candidate(&directory.0, 1, '1')?;
         let mut reader = MemoryArchiveReader::for_release("first");
-        let stage = stage_verified_delivery(&staging, &candidate, &bridge, &runtime, None, &mut reader)?;
+        let stage =
+            stage_verified_delivery(&staging, &candidate, &bridge, &runtime, None, &mut reader)?;
         let identity = candidate.identity();
         let executable =
             fs::canonicalize(stage.profile_bridge_root().join(PROFILE_BRIDGE_EXECUTABLE))?;

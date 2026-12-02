@@ -483,11 +483,14 @@ fn reusable_runtime_plan(
     artifact_path: &Path,
     expected: &WindowsDeliveryComponent,
 ) -> Result<Option<ComponentPlan>, DeliveryStagingError> {
-    let Some(active) = active.filter(|active| active.runtime_bundle_release_id == expected.release_id)
+    let Some(active) =
+        active.filter(|active| active.runtime_bundle_release_id == expected.release_id)
     else {
         return Ok(None);
     };
-    let release = root.path().join(release_directory_name_for_identity(active)?);
+    let release = root
+        .path()
+        .join(release_directory_name_for_identity(active)?);
     if !safe_directory_exists(&release)? {
         return Ok(None);
     }
