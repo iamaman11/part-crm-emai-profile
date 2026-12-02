@@ -21,6 +21,7 @@ export function ProfileOpenAction({
   compact = false,
   blockedReason = null,
   buttonLabel,
+  manualCheck,
 }: {
   tenantId: string;
   actorId: string | null;
@@ -31,6 +32,7 @@ export function ProfileOpenAction({
   compact?: boolean;
   blockedReason?: string | null;
   buttonLabel?: string;
+  manualCheck?: { onClick: () => void; disabled: boolean };
 }) {
   const reasonId = useId();
   const [openRequested, setOpenRequested] = useState(false);
@@ -68,12 +70,12 @@ export function ProfileOpenAction({
       >
         Open browser
       </button>
-      {!compact && <button
+      {(!compact || manualCheck || observation.requiresDiagnostics) && <button
         type="button"
         className="secondary"
-        aria-label={`Check status for ${profile.displayName}`}
-        disabled={observation.checking}
-        onClick={() => { void observation.check(); }}
+        aria-label={manualCheck ? 'Check status' : `Check status for ${profile.displayName}`}
+        disabled={observation.checking || manualCheck?.disabled}
+        onClick={manualCheck?.onClick ?? (() => { void observation.check(); })}
       >
         Check status
       </button>}
@@ -88,7 +90,7 @@ export function ProfileOpenAction({
           Copy diagnostics
         </button>
       </details>}
-      {openRequested && (
+      {openRequested && (observation.polling || !observation.feedback) && (
         <small className="profile-open-reason" role="status">
           {PROFILE_OPEN_REQUESTED}
         </small>
