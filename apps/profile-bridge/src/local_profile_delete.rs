@@ -1,8 +1,6 @@
 //! Exact, machine-confirmed terminal Profile cleanup in the existing local file owner.
 //! A browser URI is a request, never authorization to erase local native data.
-use crate::local_profile::{
-    DeliveryActivationGuard, LocalProfileError, MaterializationRoot, ReadyLocalCopyEvictionGuard,
-};
+use crate::local_profile::{LocalProfileError, MaterializationRoot, ProfileCurrentRemovalGuard};
 use crate::shipping_control_plane::{MachineHttpMethod, MachineHttpPort};
 use bridge_domain::BridgePortError;
 use control_plane_contract::profile_generation_api::{
@@ -163,7 +161,7 @@ pub fn cleanup_clean_ready_current(
     // Exclude the selected Profile's Open/Sync, inherited native launch and
     // Firefox writer without blocking an unrelated live Camoufox window.
     // Hold the OS admissions through the actual filesystem removal.
-    let _guard = ReadyLocalCopyEvictionGuard::acquire(&initial)
+    let _guard = ProfileCurrentRemovalGuard::acquire(&initial)
         .map_err(|_| TerminalDeleteError::LocalBusy)?;
     // Sync may have advanced CURRENT between the optimistic path lookup and
     // obtaining our per-profile admissions. Read the live marker again UNDER
@@ -235,24 +233,35 @@ pub fn confirm_terminal_delete<T: MachineHttpPort>(
 }
 
 /// Existing MaterializationRoot remains the sole owner of native files.
-/// The existing *exclusive* root OS admission fences all concurrent Bridge
-/// Opens/Syncs and the native Firefox lock check before removing exact CURRENT.
+/// Exact profile/generation OS admissions fence the selected writer and Sync,
+/// while the shared root excludes installer activation. A different Profile's
+/// live Firefox must not prevent deletion of this already-DELETED Profile.
 /// This method never cleans historical or unrelated folders by prefix.
 pub fn cleanup_confirmed_current(
     root: &MaterializationRoot,
     intent: &TerminalProfileDelete,
 ) -> Result<(), TerminalDeleteError> {
-    let _guard =
-        DeliveryActivationGuard::acquire(root).map_err(|_| TerminalDeleteError::LocalBusy)?;
-    let workspace = match root.open_profile_current(&intent.tenant_id, &intent.profile_id) {
+    let initial = match root.open_profile_current(&intent.tenant_id, &intent.profile_id) {
         Ok(value) => value,
         Err(LocalProfileError::Io(std::io::ErrorKind::NotFound)) => return Ok(()),
         Err(_) => return Err(TerminalDeleteError::LocalFilesystem),
     };
+    // A live/unknown native writer of the selected CURRENT must fail closed;
+    // other profiles retain their independent admission and browser windows.
+    let _guard = ProfileCurrentRemovalGuard::acquire(&initial)
+        .map_err(|_| TerminalDeleteError::LocalBusy)?;
+    // CURRENT can change before the per-profile locks are acquired. Never
+    // authorize removal using the optimistic path read above.
+    let workspace = root
+        .open_profile_current(&intent.tenant_id, &intent.profile_id)
+        .map_err(|_| TerminalDeleteError::LocalBusy)?;
+    if workspace.path() != initial.path() {
+        return Err(TerminalDeleteError::LocalBusy);
+    }
     // The existing machine-authenticated caller has proved terminal DELETED.
     // Dirty bytes and an unfinished successor belong to the explicitly discarded
-    // Profile. Do not require saving them before irrevocable deletion. Root-wide
-    // OS admission above still rejects any live/unknown Bridge or Firefox writer.
+    // Profile. Do not require saving them before irrevocable deletion. Selected
+    // profile admission above still rejects any live/unknown Bridge or Firefox writer.
     // Metadata traversal rejects links/reparse points and unexpected special
     // files without reading user cookies, IndexedDB or the huge browser cache.
     workspace
@@ -745,6 +754,132 @@ mod tests {
             fs::read(other_workspace.path().join("keep.txt"))?,
             b"unrelated"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_delete_of_a_allows_live_b_but_never_removes_b()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = MaterializationRoot::open_or_create(directory.path())?;
+        let target = intent()?;
+        let generation = GenerationId::parse("generation_terminal_a_01")?;
+        let other = ProfileId::parse("profile_terminal_active_b_01")?;
+        let device = DeviceId::parse("device_terminal_a_b")?;
+        let a =
+            root.create_profile_current(&target.tenant_id, &target.profile_id, &generation, 4)?;
+        let b = root.create_profile_current(&target.tenant_id, &other, &generation, 4)?;
+        fs::create_dir(a.path().join("user_data"))?;
+        fs::write(a.path().join("user_data/cookies.sqlite"), b"terminal A")?;
+        fs::write(a.path().join(".local-unsynced"), b"discard after DELETED")?;
+        fs::write(b.path().join("keep.txt"), b"live B retained")?;
+
+        // Modern A has per-generation admission, so unrelated B is independent.
+        BridgeWorkspaceLock::acquire(&a, &device, 1)?.release()?;
+        let b_writer = BridgeWorkspaceLock::acquire(&b, &device, 2)?;
+        let b_sync = ClosedSyncAdmission::try_acquire(&b)?
+            .ok_or("B must be able to Sync independently of A")?;
+        cleanup_confirmed_current(&root, &target)?;
+        assert!(!a.path().exists());
+        assert_eq!(fs::read(b.path().join("keep.txt"))?, b"live B retained");
+        drop(b_sync);
+        b_writer.release()?;
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_delete_of_a_refuses_its_own_writer_sync_and_installer()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = MaterializationRoot::open_or_create(directory.path())?;
+        let target = intent()?;
+        let generation = GenerationId::parse("generation_terminal_busy_a")?;
+        let device = DeviceId::parse("device_terminal_busy_a")?;
+        let a =
+            root.create_profile_current(&target.tenant_id, &target.profile_id, &generation, 4)?;
+        fs::create_dir(a.path().join("user_data"))?;
+        let cookie = a.path().join("user_data/cookies.sqlite");
+        fs::write(&cookie, b"must survive active writer")?;
+
+        let writer = BridgeWorkspaceLock::acquire(&a, &device, 1)?;
+        assert_eq!(
+            cleanup_confirmed_current(&root, &target),
+            Err(TerminalDeleteError::LocalBusy)
+        );
+        assert_eq!(fs::read(&cookie)?, b"must survive active writer");
+        writer.release()?;
+
+        let sync = ClosedSyncAdmission::try_acquire(&a)?
+            .ok_or("first A Sync admission unexpectedly unavailable")?;
+        assert_eq!(
+            cleanup_confirmed_current(&root, &target),
+            Err(TerminalDeleteError::LocalBusy)
+        );
+        drop(sync);
+
+        let installer = crate::local_profile::DeliveryActivationGuard::acquire(&root)?;
+        assert_eq!(
+            cleanup_confirmed_current(&root, &target),
+            Err(TerminalDeleteError::LocalBusy)
+        );
+        drop(installer);
+        assert_eq!(fs::read(&cookie)?, b"must survive active writer");
+        cleanup_confirmed_current(&root, &target)?;
+        assert!(!a.path().exists());
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_delete_of_unadmitted_legacy_a_requires_root_exclusivity()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = MaterializationRoot::open_or_create(directory.path())?;
+        let target = intent()?;
+        let generation = GenerationId::parse("generation_terminal_legacy_a")?;
+        let other = ProfileId::parse("profile_terminal_legacy_b")?;
+        let device = DeviceId::parse("device_terminal_legacy")?;
+        let a =
+            root.create_profile_current(&target.tenant_id, &target.profile_id, &generation, 4)?;
+        let b = root.create_profile_current(&target.tenant_id, &other, &generation, 4)?;
+        let b_writer = BridgeWorkspaceLock::acquire(&b, &device, 1)?;
+        assert_eq!(
+            cleanup_confirmed_current(&root, &target),
+            Err(TerminalDeleteError::LocalBusy)
+        );
+        assert!(a.path().exists());
+        b_writer.release()?;
+        cleanup_confirmed_current(&root, &target)?;
+        assert!(!a.path().exists());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn terminal_delete_allows_a_when_unrelated_b_holds_native_firefox_lock()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let directory = tempfile::tempdir()?;
+        let root = MaterializationRoot::open_or_create(directory.path())?;
+        let target = intent()?;
+        let generation = GenerationId::parse("generation_terminal_foreign_a")?;
+        let other = ProfileId::parse("profile_terminal_native_b")?;
+        let device = DeviceId::parse("device_terminal_foreign_b")?;
+        let a =
+            root.create_profile_current(&target.tenant_id, &target.profile_id, &generation, 4)?;
+        let b = root.create_profile_current(&target.tenant_id, &other, &generation, 4)?;
+        BridgeWorkspaceLock::acquire(&a, &device, 1)?.release()?;
+        fs::create_dir(b.path().join("user_data"))?;
+        let native_lock = b.path().join("user_data/parent.lock");
+        fs::write(&native_lock, b"live B")?;
+        let handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&native_lock)?;
+        cleanup_confirmed_current(&root, &target)?;
+        assert!(!a.path().exists());
+        assert!(b.path().exists());
+        drop(handle);
+        assert_eq!(fs::read(&native_lock)?, b"live B");
         Ok(())
     }
 
