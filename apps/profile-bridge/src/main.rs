@@ -491,7 +491,9 @@ impl std::error::Error for BridgeCliError {}
 #[cfg(test)]
 mod tests {
     use super::FIRST_INSTALL_ARGUMENT;
-    use super::{BridgeCliError, BridgeCommand, diagnostic_cause, parse_command, rejected_native_open};
+    use super::{
+        BridgeCliError, BridgeCommand, diagnostic_cause, parse_command, rejected_native_open,
+    };
     use profile_bridge::shipping_composition::ShippingCompositionError;
     use profile_bridge::user_diagnostics::report::Cause;
     use profile_bridge::windows_delivery_handoff::{
