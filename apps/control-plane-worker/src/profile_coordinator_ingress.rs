@@ -44,6 +44,7 @@ use worker::{Env, Error, Method, Request, Response, Result};
 enum BridgeCommandPolicy {
     Claim,
     ActiveSession,
+    Release,
 }
 
 pub async fn dispatch(
@@ -429,6 +430,14 @@ async fn execute_authorized(
         _ => return neutral_not_found(actor.correlation_id().as_str()),
     };
 
+    let application = if bridge_policy == Some(BridgeCommandPolicy::Release) {
+        application.with_machine_release(
+            actor,
+            bridge_device.ok_or_else(|| Error::RustError("Missing machine".to_owned()))?,
+        )
+    } else {
+        application
+    };
     let clock = CloudflareCoordinatorClock;
     if bridge_policy == Some(BridgeCommandPolicy::ActiveSession) {
         let snapshot = match execute_prepared_coordinator_ingress(
@@ -480,8 +489,8 @@ fn bridge_command_policy(
             ..
         } if claimed_device == device_id.as_str() => Ok(BridgeCommandPolicy::Claim),
         CoordinatorCommandDto::Heartbeat { .. }
-        | CoordinatorCommandDto::RenewLease { .. }
-        | CoordinatorCommandDto::Release { .. } => Ok(BridgeCommandPolicy::ActiveSession),
+        | CoordinatorCommandDto::RenewLease { .. } => Ok(BridgeCommandPolicy::ActiveSession),
+        CoordinatorCommandDto::Release { .. } => Ok(BridgeCommandPolicy::Release),
         CoordinatorCommandDto::IssueLaunchIntent { .. }
         | CoordinatorCommandDto::Claim { .. }
         | CoordinatorCommandDto::BeginDrain

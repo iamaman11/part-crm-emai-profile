@@ -32,11 +32,12 @@ use cloudflare_adapters::profile_generation_successor_runtime::{
 };
 use control_plane_contract::D1_CATALOG_BINDING;
 use profile_platform_primitives::{
-    DeviceId, FencingToken, ProfileId, SessionId, TenantId, UnixMillis,
+    ActorId, DeviceId, FencingToken, ProfileId, SessionId, TenantId, UnixMillis,
 };
 use serde::{Deserialize, Serialize};
 use session_domain::coordinator::{
-    CoordinatorConfig, CoordinatorOutcome, CoordinatorStatus, ProfileCoordinatorState,
+    CoordinatorCommand, CoordinatorConfig, CoordinatorOutcome, CoordinatorStatus,
+    ProfileCoordinatorState,
 };
 use worker::{
     Date, DateInit, DurableObject, Env, Error, Method, Request, Response, Result, ScheduledTime,
@@ -143,6 +144,16 @@ impl ProfileCoordinator {
         let tenant_id = TenantId::parse(body.tenant_id).map_err(identifier_error)?;
         let profile_id = ProfileId::parse(body.profile_id).map_err(identifier_error)?;
         let mut document = self.load_document(&tenant_id, &profile_id).await?;
+        if let Some(binding) = body.machine_release {
+            let actor = ActorId::parse(binding.actor_id).map_err(identifier_error)?;
+            let device = DeviceId::parse(binding.device_id).map_err(identifier_error)?;
+            let command = body.envelope.to_domain().map_err(adapter_error)?;
+            match command.command() {
+                CoordinatorCommand::Release { session_id, .. }
+                    if document.last_claim_session_matches(&actor, &device, session_id) => {}
+                _ => return Response::error("Not Found", 404),
+            }
+        }
         let applied = match document.apply(body.envelope) {
             Ok(value) => value,
             Err(error) => return coordinator_conflict(error),
@@ -671,6 +682,13 @@ struct CoordinatorInternalCommandOwned {
     tenant_id: String,
     profile_id: String,
     envelope: StoredCoordinatorEnvelope,
+    machine_release: Option<MachineReleaseBinding>,
+}
+
+#[derive(Deserialize)]
+struct MachineReleaseBinding {
+    actor_id: String,
+    device_id: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

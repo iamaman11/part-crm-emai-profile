@@ -63,6 +63,7 @@ pub struct CloudflareCoordinatorIngressApplication<'a> {
     env: &'a Env,
     d1_binding: &'a str,
     coordinator_binding: &'a str,
+    machine_release: Option<(&'a ActorContext, &'a profile_platform_primitives::DeviceId)>,
 }
 
 impl<'a> CloudflareCoordinatorIngressApplication<'a> {
@@ -72,7 +73,18 @@ impl<'a> CloudflareCoordinatorIngressApplication<'a> {
             env,
             d1_binding,
             coordinator_binding,
+            machine_release: None,
         }
+    }
+
+    #[must_use]
+    pub const fn with_machine_release(
+        mut self,
+        actor: &'a ActorContext,
+        device: &'a profile_platform_primitives::DeviceId,
+    ) -> Self {
+        self.machine_release = Some((actor, device));
+        self
     }
 
     async fn runtime_request(
@@ -103,6 +115,12 @@ impl<'a> CloudflareCoordinatorIngressApplication<'a> {
                 &CoordinatorInternalCommandRequest {
                     tenant_id: scope.tenant_id().as_str(),
                     profile_id: profile_id.as_str(),
+                    machine_release: self.machine_release.map(|(actor, device)| {
+                        MachineReleaseBinding {
+                            actor_id: actor.actor_id().as_str(),
+                            device_id: device.as_str(),
+                        }
+                    }),
                     envelope: StoredCoordinatorEnvelope::new(
                         envelope.idempotency_key().as_str().to_owned(),
                         envelope.sequence(),
@@ -787,6 +805,14 @@ struct CoordinatorInternalCommandRequest<'a> {
     tenant_id: &'a str,
     profile_id: &'a str,
     envelope: StoredCoordinatorEnvelope,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    machine_release: Option<MachineReleaseBinding<'a>>,
+}
+
+#[derive(Serialize)]
+struct MachineReleaseBinding<'a> {
+    actor_id: &'a str,
+    device_id: &'a str,
 }
 
 #[derive(Deserialize)]

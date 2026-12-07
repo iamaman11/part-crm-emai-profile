@@ -388,6 +388,18 @@ impl StoredCoordinatorDocument {
             return Ok(false);
         }
 
+        Ok(self.last_claim_session_matches(actor_id, device_id, session_id))
+    }
+
+    /// The original claim must still be the last one, even when its Release
+    /// already committed. A foreign or later session cannot replay it.
+    #[must_use]
+    pub fn last_claim_session_matches(
+        &self,
+        actor_id: &ActorId,
+        device_id: &DeviceId,
+        session_id: &SessionId,
+    ) -> bool {
         for envelope in self.journal.iter().rev() {
             if let StoredCoordinatorCommand::Claim {
                 actor_id: stored_actor,
@@ -395,20 +407,20 @@ impl StoredCoordinatorDocument {
                 session_id: stored_session,
                 ..
             } = &envelope.command
-                && stored_session == session_id.as_str()
             {
-                return Ok(stored_actor == actor_id.as_str() && stored_device == device_id.as_str());
+                return stored_actor == actor_id.as_str()
+                    && stored_device == device_id.as_str()
+                    && stored_session == session_id.as_str();
             }
         }
-        Ok(self
-            .checkpoint
+        self.checkpoint
             .as_ref()
             .and_then(|cp| cp.last_claim.as_ref())
             .is_some_and(|last| {
                 last.actor_id == actor_id.as_str()
                     && last.device_id == device_id.as_str()
                     && last.session_id == session_id.as_str()
-            }))
+            })
     }
 
     #[must_use]
