@@ -394,7 +394,9 @@ describe('ProfilesWorkspace generation refresh (#802 F06)', () => {
       profileId: 'profile_test', displayName: 'profile_test', status: 'READY', version: 8, metadataVersion: 7,
       linkedClientId: null, canOperate: true, activeGenerationId: 'generation_confirmed',
     });
-    coordinatorLookup.mockResolvedValueOnce({
+    // Both the already started observation and the explicit fresh read may
+    // see this same server state. Do not tie an idle owner to one HTTP call.
+    coordinatorLookup.mockResolvedValue({
       outcome: 'snapshot', version: 3, sequence: 2, replayed: false,
       fencing_token: null, epoch: null,
       projection: {

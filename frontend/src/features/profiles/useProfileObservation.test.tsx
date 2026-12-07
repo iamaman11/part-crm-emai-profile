@@ -67,6 +67,15 @@ describe('Bounded profile status observation', () => {
     expect(screen.getByText('Cloud ownership available at last check')).toBeTruthy();
     expect(screen.queryByText('device_test')).toBeNull();
     expect(getProfile).not.toHaveBeenCalled();
+    // A different device can acquire the profile while the card stays open.
+    vi.mocked(getCoordinator).mockResolvedValue(coordinator('active', 3));
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_100); });
+    expect(screen.getByText('device_test')).toBeTruthy();
+    vi.mocked(getCoordinator).mockRejectedValue(new Error('offline'));
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_100); });
+    expect(screen.getByText('Cloud ownership not confirmed')).toBeTruthy();
+    expect(screen.queryByText('device_test')).toBeNull();
+    expect(getProfile).not.toHaveBeenCalled();
   });
 
   it('lets an operator inspect unsaved changes without launching the browser', () => {

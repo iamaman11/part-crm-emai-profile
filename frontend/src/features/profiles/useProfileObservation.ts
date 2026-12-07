@@ -136,17 +136,6 @@ export function useProfileObservation({ tenantId, profile, observeSelected = fal
   const activeWindow = window?.targetRevision === target.current.revision
     && window.tenantId === tenantId && window.profileId === profile.profileId ? window : null;
 
-  // The card already has its authorized profile metadata. Do not fetch it
-  // twice just to read ownership. Only this selected card makes this read;
-  // the catalog and other rows do not fan out into N Durable Object calls.
-  const selectedOwner = useQuery({
-    queryKey: ['operator-query', tenantId, 'profile-owner', profile.profileId],
-    queryFn: () => observeOwner(tenantId, profile.profileId),
-    enabled: observeSelected && activeWindow === null && profile.version > 0 && liveProfile(profile.status),
-    retry: false,
-    refetchOnWindowFocus: 'always',
-    refetchInterval: (read) => read.state.data?.ownership === 'held' ? LATER_INTERVAL_MS : false,
-  });
   const query = useQuery({
     queryKey: ['operator-query', tenantId, 'profile-observation', profile.profileId],
     queryFn: () => observeProfile(tenantId, profile.profileId),
@@ -176,12 +165,7 @@ export function useProfileObservation({ tenantId, profile, observeSelected = fal
     },
   });
   const latest = safeReadback(query.data?.profile, profile);
-  const selectedIsNewer = activeWindow === null && observeSelected
-    && selectedOwner.dataUpdatedAt > query.dataUpdatedAt;
-  const owner = selectedIsNewer
-    ? selectedOwner.data ?? unknownOwner
-    : latest && !query.error ? query.data ?? unknownOwner : unknownOwner;
-  const ownership = owner.ownership;
+  const pairedOwner = latest && !query.error ? query.data ?? unknownOwner : unknownOwner;
   const status = latest?.status ?? profile.status;
   // Null is an authoritative absence of CURRENT, not an absent field.
   const generationId = latest ? latest.activeGenerationId : profile.activeGenerationId;
@@ -192,7 +176,26 @@ export function useProfileObservation({ tenantId, profile, observeSelected = fal
   const terminal = ['SUSPENDED', 'QUARANTINED', 'DELETING', 'DELETED'].includes(status);
   // A new CURRENT may be an intermediate Save of an already reopened
   // profile. The observation only settles when ownership is also available.
-  const settled = hasNewPointer && ownership === 'free';
+  const settled = hasNewPointer && pairedOwner.ownership === 'free';
+  // The card already has its authorized profile metadata. Do not fetch it
+  // twice just to read ownership. Only this selected card makes this read;
+  // the catalog and other rows do not fan out into N Durable Object calls.
+  const selectedOwner = useQuery({
+    queryKey: ['operator-query', tenantId, 'profile-owner', profile.profileId],
+    queryFn: () => observeOwner(tenantId, profile.profileId),
+    enabled: observeSelected && !accessLost && (!activeWindow || settled) && profile.version > 0 && liveProfile(status),
+    retry: false,
+    refetchOnWindowFocus: 'always',
+    // Only the currently visible selected card, never every catalog row.
+    refetchInterval: LATER_INTERVAL_MS,
+  });
+  // A historical Save observation must not hide a new remote owner.
+  // Refresh current ownership independently of the already completed Save.
+  const selectedIsNewer = observeSelected && (!activeWindow || settled)
+    && selectedOwner.dataUpdatedAt >= query.dataUpdatedAt && selectedOwner.data !== undefined;
+  const owner = accessLost ? unknownOwner : selectedIsNewer
+    ? selectedOwner.data ?? unknownOwner : pairedOwner;
+  const ownership = owner.ownership;
   const paused = activeWindow !== null && expiredWindow === activeWindow && !settled && ownership !== 'held';
   const polling = activeWindow !== null && !accessLost && !settled && !paused && !terminal;
 
@@ -209,12 +212,12 @@ export function useProfileObservation({ tenantId, profile, observeSelected = fal
   }, [latest]);
 
   useEffect(() => {
-    if (!activeWindow || accessLost || terminal || (settled && !observeSelected)) return;
+    if (!activeWindow || accessLost || terminal || settled) return;
     const refresh = () => {
       if (globalThis.document.visibilityState !== 'visible') return;
       // Focus and visibilitychange often arrive together. React Query owns
       // the same-key in-flight read; cancelRefetch:false joins rather than repeats.
-      if (!settled && Date.now() - activeWindow.startedAt >= PAUSE_AFTER_MS) {
+      if (Date.now() - activeWindow.startedAt >= PAUSE_AFTER_MS) {
         setWindow((current) => current === activeWindow
           ? { ...current, startedAt: Date.now() } : current);
       }
@@ -226,7 +229,7 @@ export function useProfileObservation({ tenantId, profile, observeSelected = fal
       globalThis.removeEventListener('focus', refresh);
       globalThis.document.removeEventListener('visibilitychange', refresh);
     };
-  }, [activeWindow, accessLost, settled, terminal, observeSelected, query.refetch]);
+  }, [activeWindow, accessLost, settled, terminal, query.refetch]);
 
   const start = () => {
     const baseline = latest ? latest.activeGenerationId : profile.activeGenerationId;
@@ -273,14 +276,15 @@ export function useProfileObservation({ tenantId, profile, observeSelected = fal
     latestProfile: latest,
     accessLost,
     statusLabel: statusLabel(status),
-    cloudCopyLabel: status === 'DELETED' || status === 'DELETING'
-      ? 'No available cloud copy'
-      : generationId ? 'Cloud copy available' : 'Cloud copy not confirmed',
-    ownershipLabel: !terminal && (observeSelected || latest) ? ownershipLabel(ownership) : null,
+    cloudCopyLabel: accessLost ? 'Profile access unavailable'
+      : status === 'DELETED' || status === 'DELETING'
+        ? 'No available cloud copy'
+        : generationId ? 'Cloud copy available' : 'Cloud copy not confirmed',
+    ownershipLabel: !terminal && !accessLost && (observeSelected || latest) ? ownershipLabel(ownership) : null,
     activeDeviceId: !terminal && !accessLost ? owner.activeDeviceId : null,
     lastCheckedAt: selectedIsNewer ? selectedOwner.dataUpdatedAt : latest ? query.dataUpdatedAt : null,
     feedback,
-    checking: query.isFetching,
+    checking: query.isFetching || selectedOwner.isFetching,
     problem: query.error ? 'Status unavailable' : null,
     polling,
     cloudCopyUpdated: hasNewPointer,
