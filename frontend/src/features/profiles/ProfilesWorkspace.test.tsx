@@ -50,8 +50,9 @@ const activation = vi.mocked(changeGenerationActivation);
 const localOpen = vi.mocked(dispatchBrowserProfileOpen);
 const localDelete = vi.mocked(dispatchBrowserProfileDelete);
 const readyLocalEviction = vi.mocked(dispatchReadyLocalCopyEviction);
-const terminalDeletedText =
-  'Cloud deletion confirmed. To discard the local browser copy, close Camoufox and click Remove local copy. Local removal has not been verified.';
+const terminalDeletedText = 'Cloud deletion confirmed.';
+const localRemovalRequestedText =
+  'Local removal requested. Check Profile Bridge diagnostics for the result.';
 
 describe('Profile card client relationship (#870)', () => {
   beforeEach(() => {
@@ -84,6 +85,7 @@ describe('Profile card client relationship (#870)', () => {
     expect(readyLocalEviction).not.toHaveBeenCalled();
     fireEvent.click(confirm);
     expect(readyLocalEviction).toHaveBeenCalledWith('tenant_test', 'actor_test', 'profile_clean_ready', 7);
+    expect(screen.getByText(localRemovalRequestedText)).toBeTruthy();
     expect(localDelete).not.toHaveBeenCalled();
   });
 
@@ -526,13 +528,18 @@ describe('ProfilesWorkspace generation refresh (#802 F06)', () => {
       </QueryClientProvider>,
     );
     await screen.findByRole('button', { name: 'Delete profile' });
+    expect(screen.getByText('Cloud copy available')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Delete profile' }));
     fireEvent.click(screen.getByRole('button', { name: 'Confirm Delete profile' }));
     await screen.findByText(/Deletion is pending; the server resumes automatically/i);
+    expect(screen.queryByText('Cloud copy available')).toBeNull();
+    expect(screen.getByText('No available cloud copy')).toBeTruthy();
     current = { ...current!, status: 'DELETED', version: 4 };
     fireEvent.click(screen.getByRole('button', { name: 'Check status' }));
     await screen.findByText(terminalDeletedText);
     expect(screen.queryByText(/Deletion is pending/)).toBeNull();
+    expect(screen.queryByText('Cloud copy available')).toBeNull();
+    expect(screen.getByText('No available cloud copy')).toBeTruthy();
     expect((screen.getByRole('button', { name: 'Open browser' }) as HTMLButtonElement).disabled).toBe(true);
     expect(vi.mocked(deleteProfile)).toHaveBeenCalledTimes(1);
   });
@@ -570,6 +577,7 @@ describe('ProfilesWorkspace generation refresh (#802 F06)', () => {
     expect(localDelete).toHaveBeenCalledWith(
       'tenant_test', 'actor_test', 'profile_pending', 4,
     );
+    expect(screen.getByText(localRemovalRequestedText)).toBeTruthy();
   }, 12_000);
 
   it('never replaces a terminal DELETED projection with an older same-profile Refresh', async () => {
