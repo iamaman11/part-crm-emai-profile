@@ -998,11 +998,8 @@ mod initial_commit_renewal_tests {
         let device = DeviceId::parse("device_initial_gate_test")?;
         let session = SessionId::parse("session_initial_gate_test")?;
         let fence = FencingToken::parse("fence_initial_gate_test")?;
-        let mut document = StoredCoordinatorDocument::new(
-            &tenant,
-            &profile,
-            CoordinatorConfig::new(30, 100, 20)?,
-        );
+        let mut document =
+            StoredCoordinatorDocument::new(&tenant, &profile, CoordinatorConfig::new(30, 100, 20)?);
         document.apply(StoredCoordinatorEnvelope::new(
             "idem_initial_gate_issue",
             1,
