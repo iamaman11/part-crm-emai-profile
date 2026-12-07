@@ -239,7 +239,8 @@ function selfTest() {
   const missingSuccessor = structuredClone(authority); missingSuccessor.successor = {};
   if (transitionIdentityErrors(missingSuccessor).length === 0) throw new Error('missing successor policy negative fixture passed');
   for (const retired of [LEGACY_WORKFLOW, LEGACY_WRAPPER, LEGACY_CORE, HISTORICAL_CHECKER]) {
-    const errors = retiredAuthorityErrors((candidate) => candidate.endsWith(retired));
+    const restoredPath = path.join(ROOT, retired);
+    const errors = retiredAuthorityErrors((candidate) => candidate === restoredPath);
     if (errors.length === 0) throw new Error(`retired executable restoration negative fixture passed: ${retired}`);
   }
   if (promotionPolicyErrors(read(AR11_PROMOTION) + '\nCLOUDFLARE_RESOLVER_SECRETS_JSON\n').length === 0) throw new Error('superseded secret-bundle input negative fixture passed');
