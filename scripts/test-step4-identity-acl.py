@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sqlite3
 from pathlib import Path
@@ -139,6 +140,19 @@ def test_invitation_acceptance(connection: sqlite3.Connection) -> None:
         (TENANT, INVITATION, OWNER),
     )
     connection.commit()
+
+    source = (ROOT / "crates/cloudflare-adapters/src/d1_invitation_acceptance.rs").read_text(
+        encoding="utf-8"
+    )
+    guard = re.search(r'const MATCH_INVITATION_CONTACT: &str = r#"(.*?)"#;', source, re.DOTALL)
+    assert guard is not None
+    sql = guard.group(1)
+    proof = json.dumps(["contact_hmac_other", "contact_hmac_step4_valid"])
+    assert connection.execute(sql, (TENANT, INVITATION, proof)).fetchone() is not None
+    assert connection.execute(sql, (FOREIGN_TENANT, INVITATION, proof)).fetchone() is None
+    assert connection.execute(
+        sql, (TENANT, INVITATION, json.dumps(["contact_hmac_other"]))
+    ).fetchone() is None
 
     with connection:
         connection.execute(

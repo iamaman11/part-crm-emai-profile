@@ -47,6 +47,8 @@ pub struct MemberListItemDto {
     pub actor_id: String,
     pub role: String,
     pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -135,7 +137,8 @@ pub fn openapi_fragment() -> Value {
                     "properties": {
                         "actorId": {"type": "string", "minLength": 8, "maxLength": 96},
                         "role": schema_ref("OperatorMembershipRole"),
-                        "status": schema_ref("OperatorMembershipStatus")
+                        "status": schema_ref("OperatorMembershipStatus"),
+                        "version": {"type": "integer", "minimum": 1}
                     }
                 },
                 "MemberListPageDto": {
@@ -225,6 +228,12 @@ fn list_operation(
         parameters.push(json!({
             "name": "status", "in": "query", "required": false,
             "schema": schema_ref("OperatorProfileDirectoryFilter")
+        }));
+    }
+    if operation_id == "listMembers" {
+        parameters.push(json!({
+            "name": "includeVersion", "in": "query", "required": false,
+            "schema": {"type": "boolean"}
         }));
     }
     json!({

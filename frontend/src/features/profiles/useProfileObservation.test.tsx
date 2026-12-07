@@ -2,10 +2,12 @@ import { focusManager, QueryClient, QueryClientProvider } from '@tanstack/react-
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getProfile } from './api';
+import { openProfileSaveStatus } from './launchBridge';
 import { ProfileOpenAction } from './ProfileOpenAction';
 import { useProfileObservation } from './useProfileObservation';
 
 vi.mock('./api', () => ({ getProfile: vi.fn() }));
+vi.mock('./launchBridge', () => ({ openProfileSaveStatus: vi.fn() }));
 
 const profile = {
   profileId: 'profile_observation_test', status: 'READY' as const,
@@ -29,6 +31,24 @@ describe('Bounded profile status observation', () => {
     vi.restoreAllMocks();
     vi.useRealTimers();
     vi.resetAllMocks();
+  });
+
+  it('lets an operator inspect unsaved changes without launching the browser', () => {
+    const pending = { ...profile, status: 'DIRTY_LOCAL' as const, displayName: 'Status test', canOperate: true };
+    const dispatchOpen = vi.fn();
+    function PendingSaveAction() {
+      const observation = useProfileObservation({ tenantId: 'tenant_test', profile: pending });
+      return <ProfileOpenAction compact showSaveStatus tenantId="tenant_test" actorId="actor_test"
+        profile={pending} observation={observation} dispatchOpen={dispatchOpen} onError={vi.fn()} />;
+    }
+
+    render(<QueryClientProvider client={new QueryClient()}><PendingSaveAction /></QueryClientProvider>);
+    fireEvent.click(screen.getByRole('button', { name: 'Save status for Status test on this computer' }));
+    expect(openProfileSaveStatus).toHaveBeenCalledExactlyOnceWith(
+      'tenant_test', 'actor_test', profile.profileId, profile.version, 'READY',
+    );
+    expect(dispatchOpen).not.toHaveBeenCalled();
+    expect(getProfile).not.toHaveBeenCalled();
   });
 
   it('pauses checks after three minutes and resumes on focus without any native Open replay', async () => {
@@ -118,10 +138,14 @@ describe('Bounded profile status observation', () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(<QueryClientProvider client={client}><CompactAction /></QueryClientProvider>);
     expect(screen.queryByRole('button', { name: 'Check status for Status test' })).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: 'Open browser for Status test' }));
+    const open = screen.getByRole('button', { name: 'Open browser for Status test' });
+    fireEvent.click(open);
+    fireEvent.click(open);
+    expect(dispatchOpen).toHaveBeenCalledTimes(1);
     await act(async () => { await vi.advanceTimersByTimeAsync(180_001); });
     expect(screen.getByText('Automatic checks paused. Use Check status to continue.')).toBeTruthy();
     expect(screen.queryByText(/Open requested/)).toBeNull();
+    expect((screen.getByRole('button', { name: 'Retry opening Status test' }) as HTMLButtonElement).disabled).toBe(false);
     const reads = vi.mocked(getProfile).mock.calls.length;
     fireEvent.click(screen.getByRole('button', { name: 'Check status for Status test' }));
     await act(async () => { await vi.advanceTimersByTimeAsync(1); });

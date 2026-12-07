@@ -7,6 +7,7 @@ use crate::composition::{
     client_persistence_application, client_registry_projection,
 };
 use application_ports::client_registry::{
+    CLIENT_DIRECTORY_PAGE_SIZE, ClientDirectoryRequest,
     ClientRegistryActivityProjection as DomainActivityProjection,
     ClientRegistryAssignmentProjection as DomainAssignmentProjection,
     ClientRegistryContactProjection as DomainContactProjection,
@@ -139,11 +140,40 @@ async fn list_clients(request: &Request, env: &Env, tenant_id: &str) -> Result<R
     let Some(actor) = resolve_active_request_actor(request, env, Some(tenant_id)).await? else {
         return neutral_not_found(&correlation_hint(request));
     };
+    let mut page = ClientDirectoryRequest::default();
+    let mut seen = std::collections::BTreeSet::new();
+    for (key, value) in request.url()?.query_pairs() {
+        if !seen.insert(key.clone()) {
+            return invalid_request(actor.actor().correlation_id().as_str());
+        }
+        match key.as_ref() {
+            "cursor" => {
+                let Ok(id) = ClientId::parse(value.into_owned()) else {
+                    return invalid_request(actor.actor().correlation_id().as_str());
+                };
+                page.after = Some(id);
+            }
+            "search" if value.chars().count() <= 200 => page.search = value.trim().to_owned(),
+            "status" if value == "ACTIVE" || value == "ALL" => page.active_only = value == "ACTIVE",
+            _ => return invalid_request(actor.actor().correlation_id().as_str()),
+        }
+    }
     let projection = client_registry_projection(env)?;
-    match list_visible_clients(actor.actor(), membership_role(&actor), &projection).await {
-        Ok(clients) => Response::from_json(&ClientListProjection {
-            clients: clients.iter().map(client_list_projection).collect(),
-        }),
+    match list_visible_clients(actor.actor(), membership_role(&actor), &projection, &page).await {
+        Ok(mut clients) => {
+            let next_cursor = if clients.len() > CLIENT_DIRECTORY_PAGE_SIZE {
+                clients.truncate(CLIENT_DIRECTORY_PAGE_SIZE);
+                clients
+                    .last()
+                    .map(|row| row.client_id().as_str().to_owned())
+            } else {
+                None
+            };
+            Response::from_json(&ClientListProjection {
+                clients: clients.iter().map(client_list_projection).collect(),
+                next_cursor,
+            })
+        }
         Err(error) => registry_failure(actor.actor().correlation_id().as_str(), error),
     }
 }

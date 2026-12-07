@@ -1,10 +1,13 @@
-import { useId, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { invokeProfileBridgeDiagnostics } from '../../shared/bridgeDiagnostics';
 import type { dispatchBrowserProfileOpen, ProfileProjection } from './api';
+import { openProfileSaveStatus } from './launchBridge';
 import type { useProfileObservation } from './useProfileObservation';
 import { ProfileObservationStatus } from './ProfileObservationStatus';
 
-type OpenableProfile = Pick<ProfileProjection, 'profileId' | 'displayName' | 'status' | 'version' | 'canOperate'>;
+type OpenableProfile = Pick<
+  ProfileProjection, 'profileId' | 'displayName' | 'status' | 'version' | 'canOperate' | 'activeGenerationId'
+>;
 
 export const PROFILE_OPEN_REQUESTED = 'Open requested. The first launch can take more than a minute.';
 
@@ -22,6 +25,7 @@ export function ProfileOpenAction({
   blockedReason = null,
   buttonLabel,
   manualCheck,
+  showSaveStatus = false,
 }: {
   tenantId: string;
   actorId: string | null;
@@ -33,27 +37,48 @@ export function ProfileOpenAction({
   blockedReason?: string | null;
   buttonLabel?: string;
   manualCheck?: { onClick: () => void; disabled: boolean };
+  showSaveStatus?: boolean;
 }) {
   const reasonId = useId();
-  const [openRequested, setOpenRequested] = useState(false);
+  const [request, setRequest] = useState<'idle' | 'waiting'>('idle');
+  const openInProgress = useRef(false);
+  const openable = profile.status === 'DRAFT' || profile.status === 'READY';
+  const canCheckSave = openable || ['IN_USE', 'DIRTY_LOCAL', 'SYNCING'].includes(profile.status);
   const unavailable = observation.accessLost ? 'Profile access is no longer available.'
     : !actorId ? 'Organization access is unavailable.'
     : !profile.canOperate ? 'Operator permission is required.'
-      : profile.status !== 'DRAFT' && profile.status !== 'READY'
+      : !openable
         ? `Cannot open a ${profile.status} profile.` : blockedReason;
+  const unresolved = request === 'waiting' && unavailable === null && !observation.cloudCopyUpdated;
+  // A paused read window is not a native launch failure. Only an explicit user
+  // retry is offered; the installed Bridge still owns exclusive launch admission.
+  const retry = unresolved && observation.requiresDiagnostics && !observation.polling;
+  const pending = unresolved && !retry;
+
+  useEffect(() => {
+    if (unavailable !== null || observation.cloudCopyUpdated) {
+      openInProgress.current = false;
+      setRequest('idle');
+    } else if (retry) {
+      openInProgress.current = false;
+    }
+  }, [unavailable, observation.cloudCopyUpdated, retry]);
 
   const open = () => {
     // No asynchronous preflight: the protocol dispatch remains in the actual
     // click and must use this exact row's tenant, actor and profile version.
-    if (unavailable !== null || !actorId || (profile.status !== 'DRAFT' && profile.status !== 'READY')) return;
+    if (openInProgress.current || unavailable !== null || !actorId
+      || (profile.status !== 'DRAFT' && profile.status !== 'READY')) return;
+    openInProgress.current = true;
     onError(null);
-    setOpenRequested(false);
     try {
       dispatchOpen(tenantId, actorId, profile.profileId, profile.version, profile.status);
       // Protocol handoff is not a witness of BrowserReady, Close or cloud Saved.
-      setOpenRequested(true);
+      setRequest('waiting');
       observation.start();
     } catch {
+      openInProgress.current = false;
+      setRequest('idle');
       onError(new Error(`Could not hand off ${profile.displayName} to the installed Profile Bridge. Check the installation and try again.`));
     }
   };
@@ -62,13 +87,13 @@ export function ProfileOpenAction({
     <div className={compact ? 'profile-open-control compact' : 'profile-open-control'}>
       <button
         type="button"
-        aria-label={buttonLabel ?? `Open browser for ${profile.displayName}`}
-        disabled={unavailable !== null}
+        aria-label={retry ? `Retry opening ${profile.displayName}` : buttonLabel ?? `Open browser for ${profile.displayName}`}
+        disabled={unavailable !== null || pending}
         aria-describedby={unavailable ? reasonId : undefined}
         title={unavailable ?? 'Open with installed Profile Bridge'}
         onClick={open}
       >
-        Open browser
+        {retry ? 'Retry opening' : 'Open browser'}
       </button>
       {(!compact || manualCheck || observation.requiresDiagnostics) && <button
         type="button"
@@ -79,6 +104,22 @@ export function ProfileOpenAction({
       >
         Check status
       </button>}
+      {showSaveStatus && actorId && profile.canOperate && canCheckSave && !observation.accessLost && (
+        <button type="button" className="secondary"
+          aria-label={compact && manualCheck ? 'Save status on this computer' : `Save status for ${profile.displayName} on this computer`}
+          onClick={() => {
+            const intentStatus = profile.status === 'READY'
+              || (profile.status !== 'DRAFT' && profile.activeGenerationId !== null) ? 'READY' : 'DRAFT';
+            onError(null);
+            try {
+              openProfileSaveStatus(tenantId, actorId, profile.profileId, profile.version, intentStatus);
+            } catch {
+              onError(new Error('Could not open Save status in the installed Profile Bridge.'));
+            }
+          }}>
+          Save status on this computer
+        </button>
+      )}
       {!compact && <details className="profile-row-tools">
         <summary className="inline-summary" aria-label={`More actions for ${profile.displayName}`}>More</summary>
         <button
@@ -90,11 +131,12 @@ export function ProfileOpenAction({
           Copy diagnostics
         </button>
       </details>}
-      {openRequested && (observation.polling || !observation.feedback) && (
+      {pending && (
         <small className="profile-open-reason" role="status">
-          {PROFILE_OPEN_REQUESTED}
+          {profile.status === 'DRAFT' ? PROFILE_OPEN_REQUESTED : 'Open requested. Look for the browser window.'}
         </small>
       )}
+      {retry && <small className="profile-open-reason" role="status">Previous launch outcome is unknown. Check the browser before retrying.</small>}
       <ProfileObservationStatus observation={observation} compact={compact} />
       {unavailable && <small className="profile-open-reason" id={reasonId}>{unavailable}</small>}
     </div>

@@ -32,6 +32,24 @@ describe('ClientsWorkspace new client flow', () => {
     mockedList.mockResolvedValue({ clients: [] });
   });
 
+  it('loads the next server page and restarts the cursor when searching', async () => {
+    const row = (id: string) => ({
+      clientId: id, displayName: id, kind: 'PERSON' as const, status: 'ACTIVE' as const, version: 1,
+    });
+    mockedList.mockImplementation(async (_tenant, _signal, cursor, search) => {
+      if (search === 'outside') return { clients: [row('outside result')] };
+      if (cursor === 'next') return { clients: [row('second page')] };
+      return { clients: [row('first page')], nextCursor: 'next' };
+    });
+    renderWorkspace();
+    fireEvent.click(await screen.findByRole('button', { name: 'Load more clients' }));
+    expect(await screen.findByText('second page')).toBeTruthy();
+    fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'outside' } });
+    expect(await screen.findByText('outside result')).toBeTruthy();
+    expect(mockedList).toHaveBeenLastCalledWith('tenant_ui', expect.anything(), null, 'outside', 'ACTIVE');
+    expect(screen.queryByText('first page')).toBeNull();
+  });
+
   it('creates from a name with a generated immutable ID', async () => {
     mockedCreate.mockResolvedValue({ resultCode: 'created', resourceId: 'client_created', aggregateVersion: 1 });
     const selected = renderWorkspace();

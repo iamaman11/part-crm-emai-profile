@@ -17,17 +17,18 @@ const MAX_SIGNED_UPLOAD_HEADERS: usize = 16;
 const MAX_SIGNED_UPLOAD_HEADER_NAME_BYTES: usize = 128;
 const MAX_SIGNED_UPLOAD_HEADER_VALUE_BYTES: usize = 1_024;
 const MAX_PUT_RESPONSE_BYTES: usize = 1_024;
-const MAX_PUT_SECONDS: u32 = 240;
+// Preserve the original four-minute allowance for small objects. Larger objects
+// budget 20 Mbit/s of useful throughput plus 30 seconds for setup and response.
+pub(crate) fn generation_transfer_budget(bytes: u64) -> Duration {
+    let transfer_seconds = bytes.div_ceil(2_500_000);
+    Duration::from_secs((30 + transfer_seconds).max(240))
+}
 
-fn put_timeout(expires_seconds: u32) -> Result<Duration, BridgePortError> {
+fn put_timeout(expires_seconds: u32, bytes: u64) -> Result<Duration, BridgePortError> {
     if expires_seconds == 0 {
         return Err(BridgePortError::InvalidResponse);
     }
-    // Large profile uploads can outlast 120 seconds. Respect shorter capabilities and
-    // keep a local upper bound below the server's five-minute signing window.
-    Ok(Duration::from_secs(u64::from(
-        expires_seconds.min(MAX_PUT_SECONDS),
-    )))
+    Ok(generation_transfer_budget(bytes).min(Duration::from_secs(u64::from(expires_seconds))))
 }
 
 /// Effect-only Windows adapter for one server-issued immutable generation PUT capability.
@@ -70,7 +71,7 @@ impl WindowsSignedGenerationObjectPut {
         let mut request = crate::native_transport::shared()?
             .client
             .put(url)
-            .timeout(put_timeout(capability.expires_seconds())?)
+            .timeout(put_timeout(capability.expires_seconds(), expected)?)
             .body(body);
         for (name, value) in headers {
             if !valid_header_name(name) || !valid_header_value(value) || !names.insert(name) {
@@ -310,14 +311,22 @@ mod tests {
     #[test]
     fn put_budget_allows_large_uploads_without_outliving_short_capabilities() {
         assert_eq!(
-            put_timeout(300).map(|duration| duration.as_secs()).ok(),
+            put_timeout(300, 1).map(|duration| duration.as_secs()).ok(),
             Some(240)
         );
         assert_eq!(
-            put_timeout(45).map(|duration| duration.as_secs()).ok(),
+            put_timeout(45, super::MAX_STREAM_CONTAINER_BYTES)
+                .map(|duration| duration.as_secs())
+                .ok(),
             Some(45)
         );
-        assert!(put_timeout(0).is_err());
+        assert_eq!(
+            put_timeout(300, super::MAX_STREAM_CONTAINER_BYTES)
+                .map(|d| d.as_secs())
+                .ok(),
+            Some(286)
+        );
+        assert!(put_timeout(0, 1).is_err());
     }
 
     #[test]

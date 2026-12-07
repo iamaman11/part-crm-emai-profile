@@ -56,13 +56,21 @@ def begin(connection: sqlite3.Connection, profile: str, version: int, at_ms: int
 
 
 def finish(connection: sqlite3.Connection, profile: str, version: int,
-           at_ms: int) -> None:
+           at_ms: int, actor: str | None = None) -> None:
     connection.execute(
         "INSERT INTO profile_delete_completion_commands "
         "(tenant_id,profile_id,command_actor_id,expected_profile_version,completed_at_ms) "
         "VALUES (?,?,?,?,?)",
-        (BASE["TENANT_A"], profile, BASE["OWNER_A"], version, at_ms),
+        (BASE["TENANT_A"], profile, actor or BASE["OWNER_A"], version, at_ms),
     )
+
+def due_delete_query() -> str:
+    source = (ROOT / "crates/cloudflare-adapters/src/d1_profile_deletion.rs").read_text(
+        encoding="utf-8"
+    )
+    match = re.search(r'const DUE_FROZEN_DELETES: &str = r#"(.*?)"#;', source, re.DOTALL)
+    assert match is not None
+    return match.group(1)
 
 
 def test_draft_direct_exact_deletion() -> None:
@@ -214,19 +222,11 @@ def test_ready_profile_requires_all_exact_object_receipts() -> None:
         begin(connection, profile, 2, 60)
         # Prove the production scheduled D1 query selects only expired,
         # already-frozen commands, not new Delete authorizations.
-        d1_source = (
-            ROOT / "crates/cloudflare-adapters/src/d1_profile_deletion.rs"
-        ).read_text(encoding="utf-8")
-        due_match = re.search(
-            r'const DUE_FROZEN_DELETES: &str = r#"(.*?)"#;',
-            d1_source, re.DOTALL,
-        )
-        assert due_match is not None
-        due_sql = due_match.group(1)
+        due_sql = due_delete_query()
         assert connection.execute(due_sql, (360057,)).fetchall() == []
         due = connection.execute(due_sql, (360058,)).fetchall()
         assert len(due) == 1
-        assert tuple(due[0]) == (tenant, profile, owner, 2)
+        assert tuple(due[0]) == (tenant, profile, owner, 2, 360058)
         expect_denied(lambda: connection.execute(
             "UPDATE profile_generation_upload_reservations "
             "SET issued_at_ms=70,expires_at_ms=360070 "
@@ -529,6 +529,35 @@ def test_old_launch_claim_cannot_block_owner_delete_or_spawn_new_claim() -> None
         connection.close()
 
 
+def test_frozen_delete_completes_after_owner_transfer() -> None:
+    connection = make_database()
+    try:
+        tenant, origin, successor = BASE["TENANT_A"], BASE["OWNER_A"], BASE["MEMBER_A"]
+        profile = BASE["PROFILE_A"]
+        begin(connection, profile, 1, 40)
+        connection.execute(
+            "INSERT INTO owner_transfer_commands "
+            "(tenant_id,command_id,current_owner_actor_id,next_owner_actor_id,"
+            "current_owner_version,next_owner_version,executed_at_ms) VALUES (?,?,?,?,1,1,45)",
+            (tenant, "command_delete_owner_transfer", origin, successor),
+        )
+        due = connection.execute(due_delete_query(), (50,)).fetchall()
+        assert [tuple(row) for row in due] == [(tenant, profile, successor, 1, 40)]
+        expect_denied(lambda: finish(connection, profile, 2, 50, origin))
+        finish(connection, profile, 2, 50, successor)
+        assert connection.execute(
+            "SELECT status FROM browser_profiles WHERE tenant_id=? AND profile_id=?",
+            (tenant, profile),
+        ).fetchone()[0] == "DELETED"
+        assert connection.execute(
+            "SELECT command_actor_id FROM profile_delete_commands WHERE tenant_id=? AND profile_id=?",
+            (tenant, profile),
+        ).fetchone()[0] == origin
+        assert connection.execute(due_delete_query(), (55,)).fetchall() == []
+    finally:
+        connection.close()
+
+
 def main() -> int:
     test_draft_direct_exact_deletion()
     test_empty_draft_delete_completes_without_synthetic_360_second_wait()
@@ -537,6 +566,7 @@ def main() -> int:
     test_completed_delete_reconciles_old_assignment_history()
     test_owner_delete_revokes_stale_lease_without_resetting_coordinator()
     test_old_launch_claim_cannot_block_owner_delete_or_spawn_new_claim()
+    test_frozen_delete_completes_after_owner_transfer()
     print("profile DELETE D1 frozen object inventory, exact receipts, terminal status PASS")
     return 0
 

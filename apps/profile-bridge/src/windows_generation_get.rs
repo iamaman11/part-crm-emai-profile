@@ -6,7 +6,7 @@
 // bounded writer owned by generation_reopen, which independently checks
 // HTTP 200, exact authoritative length, SHA-256 and fsync before use.
 use crate::generation_reopen::SignedGenerationObjectStreamGetPort;
-use crate::windows_generation_put::valid_signed_r2_url;
+use crate::windows_generation_put::{generation_transfer_budget, valid_signed_r2_url};
 use bridge_domain::BridgePortError;
 use encrypted_generation_domain::MAX_STREAM_CONTAINER_BYTES;
 use std::io::Write;
@@ -46,7 +46,7 @@ impl SignedGenerationObjectStreamGetPort for WindowsSignedGenerationObjectGet {
             let mut response = transport
                 .client
                 .get(signed_url)
-                .timeout(std::time::Duration::from_secs(240))
+                .timeout(generation_transfer_budget(max_bytes))
                 .send()
                 .await
                 .map_err(|e| failure(HttpOperation::GenerationGet, None, &e, started))?;

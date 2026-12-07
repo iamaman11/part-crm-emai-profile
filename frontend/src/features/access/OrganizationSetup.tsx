@@ -19,7 +19,6 @@ export function OrganizationSetup() {
         <h2>Organization access required</h2>
         <p>Your sign-in succeeded. An organization owner must grant you access before you can continue.</p>
         <button type="button" onClick={retry}>Check access again</button>
-        <p><a href="/cdn-cgi/access/logout">Sign out to use another account</a></p>
       </section>
     );
   }

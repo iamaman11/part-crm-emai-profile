@@ -129,6 +129,30 @@ pub(super) fn show_report_copied() {
     }
 }
 
+pub(super) fn show_profile_save_status(message: &'static str, offer_retry: bool) -> bool {
+    const MB_OK_ICONINFORMATION: u32 = 0x0040;
+    const MB_YESNO_ICONWARNING_DEFAULT_NO: u32 = 0x0004 | 0x0030 | 0x0100;
+    const IDYES: i32 = 6;
+    // SAFETY: StdError is borrowed; GetFileType also accepts invalid handles.
+    if super::redirected_file_type(unsafe { GetFileType(GetStdHandle(STD_ERROR_HANDLE)) }) {
+        return false;
+    }
+    let title: Vec<u16> = "Profile Bridge - Save status"
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let message: Vec<u16> = message.encode_utf16().chain([0]).collect();
+    let options = if offer_retry {
+        MB_YESNO_ICONWARNING_DEFAULT_NO
+    } else {
+        MB_OK_ICONINFORMATION
+    };
+    // SAFETY: The bounded application text and title are NUL-terminated buffers
+    // that stay live for the duration of this synchronous desktop call.
+    let answer = unsafe { MessageBoxW(ptr::null_mut(), message.as_ptr(), title.as_ptr(), options) };
+    offer_retry && answer == IDYES
+}
+
 pub(super) fn confirm_ready_local_copy_removal() -> bool {
     const MB_YESNO_ICONWARNING_DEFAULT_NO: u32 = 0x0004 | 0x0030 | 0x0100;
     const IDYES: i32 = 6;

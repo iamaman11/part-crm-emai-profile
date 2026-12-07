@@ -49,6 +49,20 @@ pub fn show_report_copied() {
     }
 }
 
+/// Display the status the caller observed. Only an interactive, default-No
+/// Retry prompt can return consent for a new attempt.
+pub fn show_profile_save_status(message: &'static str, offer_retry: bool) -> bool {
+    #[cfg(windows)]
+    {
+        windows::show_profile_save_status(message, offer_retry)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (message, offer_retry);
+        false
+    }
+}
+
 /// A URI can be invoked outside the CRM origin. An explicit, default-NO
 /// native decision is required before discarding a READY local working copy.
 /// Headless/non-Windows callers are never allowed to imply consent.

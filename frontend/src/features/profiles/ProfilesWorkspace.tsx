@@ -1,6 +1,6 @@
 import { dispatchBrowserProfileDelete, dispatchBrowserProfileOpen, dispatchReadyLocalCopyEviction } from './api';
 import { newIdempotencyKey } from '../../shared/api/idempotency';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { useTenant } from '../../app/TenantContext';
 import {
@@ -25,7 +25,7 @@ import { ConfirmAction } from '../../shared/ui/ConfirmAction';
 import { StatusMessage } from '../../shared/ui/StatusMessage';
 import { StatusBadge } from '../../shared/ui/StatusBadge';
 import { invokeProfileBridgeDiagnostics } from '../../shared/bridgeDiagnostics';
-import { getClient, listClients } from '../../shared/api/generated/operations';
+import { getClient, listClients, type ClientListProjection } from '../../shared/api/generated/operations';
 import { ApiProblem } from '../../shared/api/openapi-runtime';
 import { ProfileOpenAction } from './ProfileOpenAction';
 import { useProfileObservation } from './useProfileObservation';
@@ -124,17 +124,19 @@ export function ProfilesWorkspace({
     : linkedClient.isPending ? 'Checking client…'
       : linkedClient.error instanceof ApiProblem && [403, 404].includes(linkedClient.error.status)
         ? 'Restricted client' : 'Client name unavailable');
-  const clientRegistry = useQuery({
-    queryKey: ['client-registry', tenantId],
-    queryFn: ({ signal }) => listClients({ tenantId, signal }),
+  const clientRegistry = useInfiniteQuery({
+    queryKey: ['client-registry', tenantId, 'active-options'],
+    initialPageParam: null as string | null,
+    getNextPageParam: (page: ClientListProjection) => page.nextCursor ?? undefined,
+    queryFn: ({ signal, pageParam }) => listClients({ tenantId, signal, status: 'ACTIVE', ...(pageParam ? { cursor: pageParam } : {}) }),
     enabled: Boolean(activeTenant && profile?.profileId === profileId
       && owner && showClientAssociation),
   });
-  const visibleClients = clientRegistry.data?.clients ?? [];
+  const visibleClients = clientRegistry.data?.pages.flatMap(page => page.clients) ?? [];
   const activeClients = visibleClients.filter((client) => client.status === 'ACTIVE');
   const canSelectClient = !clientRegistry.isError && activeClients.some((client) =>
     client.clientId === clientIdDraft && client.clientId !== profile?.linkedClientId);
-  const [localDeleteError, setLocalDeleteError] = useState<Error | null>(null);
+  const [localRemovalFeedback, setLocalRemovalFeedback] = useState<Error | string | null>(null);
   const readyLocalEvictionTicket = useRef<ReadyLocalEvictionTicket | null>(null);
   const readyLocalEvictionArm = useRef(0);
   const observation = useProfileObservation({
@@ -156,12 +158,12 @@ export function ProfilesWorkspace({
     if (!owner || !activeTenant || terminal.status !== 'DELETED'
       || terminal.profileId !== profileId) return;
     try {
-      setLocalDeleteError(null);
       dispatchBrowserProfileDelete(
         tenantId, activeTenant.actorId, terminal.profileId, terminal.version,
       );
+      setLocalRemovalFeedback('Local removal requested. Check Profile Bridge diagnostics for the result.');
     } catch {
-      setLocalDeleteError(new Error('Installed Profile Bridge did not accept local cleanup.'));
+      setLocalRemovalFeedback(new Error('Could not hand off local removal to Profile Bridge.'));
     }
   };
   const armReadyLocalEviction = async (ready: ProfileProjection): Promise<boolean> => {
@@ -172,7 +174,7 @@ export function ProfilesWorkspace({
     if (!owner || !activeTenant || ready.status !== 'READY'
       || ready.profileId !== profileId || generationRefreshUnconfirmed || lookup.isPending) return false;
     const target = { tenantId, profileId, actorId: activeTenant.actorId };
-    setLocalDeleteError(null);
+    setLocalRemovalFeedback(null);
     try {
       const latest = await getProfile(target.tenantId, target.profileId);
       if (arm !== readyLocalEvictionArm.current
@@ -183,12 +185,12 @@ export function ProfilesWorkspace({
         || latest.version < ready.version || latest.metadataVersion < ready.metadataVersion
         || (visible?.profileId === target.profileId
           && (latest.version < visible.version || latest.metadataVersion < visible.metadataVersion))) {
-        setLocalDeleteError(new Error('The latest profile version could not be confirmed. Refresh status before retrying.'));
+        setLocalRemovalFeedback(new Error('The latest profile version could not be confirmed. Refresh status before retrying.'));
         return false;
       }
       setProfile((previous) => acceptProfileReadback(previous, latest));
       if (latest.status !== 'READY') {
-        setLocalDeleteError(new Error('This profile is no longer READY. Local removal was not requested.'));
+        setLocalRemovalFeedback(new Error('This profile is no longer READY. Local removal was not requested.'));
         return false;
       }
       readyLocalEvictionTicket.current = { ...target, version: latest.version, metadataVersion: latest.metadataVersion };
@@ -197,7 +199,7 @@ export function ProfilesWorkspace({
       if (arm === readyLocalEvictionArm.current
         && selected.current.tenantId === target.tenantId
         && selected.current.profileId === target.profileId) {
-        setLocalDeleteError(new Error('Could not confirm the current cloud profile version. Local removal was not requested.'));
+        setLocalRemovalFeedback(new Error('Could not confirm the current cloud profile version. Local removal was not requested.'));
       }
       return false;
     }
@@ -211,16 +213,16 @@ export function ProfilesWorkspace({
       || ticket.profileId !== profileId || profile.profileId !== profileId
       || ticket.version !== profile.version || ticket.metadataVersion !== profile.metadataVersion
       || generationRefreshUnconfirmed || lookup.isPending) {
-      setLocalDeleteError(new Error('The profile status changed. Check the latest status and confirm again.'));
+      setLocalRemovalFeedback(new Error('The profile status changed. Check the latest status and confirm again.'));
       return;
     }
     try {
-      setLocalDeleteError(null);
       dispatchReadyLocalCopyEviction(
         ticket.tenantId, ticket.actorId, ticket.profileId, ticket.version,
       );
+      setLocalRemovalFeedback('Local removal requested. Check Profile Bridge diagnostics for the result.');
     } catch {
-      setLocalDeleteError(new Error('Installed Profile Bridge did not accept the local copy request.'));
+      setLocalRemovalFeedback(new Error('Could not hand off local removal to Profile Bridge.'));
     }
   };
   const lookup = useMutation({
@@ -456,6 +458,7 @@ export function ProfilesWorkspace({
     setProfileNameUnconfirmed(false);
     profileNameReadback.current = null;
     setOpenFeedback(null);
+    setLocalRemovalFeedback(null);
     setShowClientAssociation(false);
     setClientIdDraft('');
     setRelationshipReason('');
@@ -527,7 +530,7 @@ export function ProfilesWorkspace({
   const deleteBelongsToSelection = deleteAction.variables?.targetTenant === tenantId
     && deleteAction.variables.targetProfile === profileId;
   const deletionStatus = !profile ? null
-    : profile.status === 'DELETED' ? 'Cloud deletion confirmed. To discard the local browser copy, close Camoufox and click Remove local copy. Local removal has not been verified.'
+    : profile.status === 'DELETED' ? 'Cloud deletion confirmed.'
     : profile.status === 'DELETING'
       ? 'Deletion is pending; the server resumes automatically after signed upload permissions expire.'
       : deleteBelongsToSelection && deleteAction.variables?.expectedVersion === profile.version
@@ -546,7 +549,7 @@ export function ProfilesWorkspace({
         {profile && <div className="profile-summary">
           <StatusBadge status={profile.status} />
           <span>{clientLabel}</span>
-          <span className="muted">{profile.activeGenerationId ? 'Cloud copy available' : 'Cloud copy not confirmed'}</span>
+          <span className="muted">{observation.cloudCopyLabel}</span>
         </div>}
         <details><summary>Find a profile by identifier</summary>
         <form
@@ -562,12 +565,18 @@ export function ProfilesWorkspace({
         </form>
         </details>
         <StatusMessage state={lookup.error ?? (lookup.isPending ? 'Loading profile…' : null)} />
+        {lookup.error && enabled && profileId && (
+          <button type="button" className="secondary"
+            onClick={() => lookup.mutate({ tenantId, profileId })}>
+            Retry loading profile
+          </button>
+        )}
         {selectedProfileId && !lookup.isPending && !profile && !lookup.error && (
           <p>The selected profile is not visible to the active actor.</p>
         )}
         {profile && <>
           <ProfileOpenAction key={`${tenantId}:${profile.profileId}:${activeTenant?.actorId ?? ''}`}
-            compact buttonLabel="Open browser" blockedReason={openBlockedReason}
+            compact showSaveStatus buttonLabel="Open browser" blockedReason={openBlockedReason}
             manualCheck={{ disabled: lookup.isPending, onClick: () => {
               void cache.invalidateQueries({ queryKey: ['operator-query', tenantId, 'profiles'] });
               void observation.check();
@@ -605,7 +614,7 @@ export function ProfilesWorkspace({
               {profile.status === 'DELETED' && (
                 <div>
                   <button type="button" className="danger" onClick={() => requestLocalDeletion(profile)}>Remove local copy</button>
-                  <p>Cloud deletion is confirmed. The installed Bridge must verify native browser locks before removing local files. No completion receipt is sent to the browser.</p>
+                  <p>Close Camoufox before requesting local removal. Profile Bridge checks the browser lock before removing files on this computer.</p>
                 </div>
               )}
               {profile.status === 'READY' && (
@@ -621,7 +630,7 @@ export function ProfilesWorkspace({
                   <p>Next Open will Restore the cloud copy; existing open tabs are not touched.</p>
                 </div>
               )}
-              <StatusMessage state={localDeleteError} />
+              <StatusMessage state={localRemovalFeedback} />
             </details>
           )}
         </>}
@@ -681,6 +690,7 @@ export function ProfilesWorkspace({
                     </option>
                   ))}
                 </select>
+                {clientRegistry.hasNextPage && <button type="button" disabled={clientRegistry.isFetchingNextPage} onClick={() => { void clientRegistry.fetchNextPage(); }}>Load more clients</button>}
                 <StatusMessage state={clientRegistry.error
                   ?? (clientRegistry.isPending ? 'Loading clients…' : activeClients.length === 0 ? 'No active clients available.' : null)} />
                 <label htmlFor="profile-client-association-reason">Reason</label>

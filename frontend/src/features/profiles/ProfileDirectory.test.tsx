@@ -1,11 +1,12 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { useState } from 'react';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { TenantProvider } from '../../app/TenantContext';
 import { dispatchBrowserProfileOpen, getProfile, listProfiles } from './api';
 import type { ProfileListPageDto } from './api';
 import { ApiProblem } from '../../shared/api/openapi-runtime';
-import { ProfileDirectory } from './ProfileDirectory';
+import { ProfileDirectory, type ProfileDirectoryFilters } from './ProfileDirectory';
 import { reconcileObservedProfile } from './useProfileObservation';
 
 vi.mock('./api', () => ({ listProfiles: vi.fn(), getProfile: vi.fn(), dispatchBrowserProfileOpen: vi.fn() }));
@@ -18,10 +19,14 @@ type TenantContextsLoader = NonNullable<Parameters<typeof TenantProvider>[0]['lo
 
 function renderDirectory(loadTenantContexts: TenantContextsLoader, onSelect = vi.fn()) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  function Directory() {
+    const [filters, setFilters] = useState<ProfileDirectoryFilters>({ search: '', status: 'ACTIVE' });
+    return <ProfileDirectory onSelect={onSelect} filters={filters} onFiltersChange={setFilters} />;
+  }
   return render(
     <QueryClientProvider client={client}>
       <TenantProvider loadTenantContexts={loadTenantContexts}>
-        <ProfileDirectory onSelect={onSelect} />
+        <Directory />
       </TenantProvider>
     </QueryClientProvider>,
   );
@@ -256,8 +261,10 @@ describe('ProfileDirectory tenant bootstrap boundary', () => {
     expect(mockedOpen).toHaveBeenNthCalledWith(1, 'tenant_01JAUTH', 'actor_01JAUTH', 'profile_draft_click', 4, 'DRAFT');
     fireEvent.click(screen.getByRole('button', { name: 'Open browser for Ready browser' }));
     expect(mockedOpen).toHaveBeenNthCalledWith(2, 'tenant_01JAUTH', 'actor_01JAUTH', 'profile_ready_click', 7, 'READY');
-    expect(screen.getAllByText(/Open requested. The first launch can take more than a minute/)).toHaveLength(2);
+    expect(screen.getByText('Open requested. The first launch can take more than a minute.')).toBeTruthy();
+    expect(screen.getByText('Open requested. Look for the browser window.')).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Copy diagnostics' })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Save status/ })).toBeNull();
     expect(mockedOpen).toHaveBeenCalledTimes(2);
     expect(mockedListProfiles).toHaveBeenCalledTimes(1);
     expect(onSelect).not.toHaveBeenCalled();
@@ -405,8 +412,8 @@ describe('ProfileDirectory tenant bootstrap boundary', () => {
 
     const open = await screen.findByRole('button', { name: 'Open browser for Restricted browser' }) as HTMLButtonElement;
     fireEvent.click(open);
-    await waitFor(() => expect(open.disabled).toBe(true));
-    expect(screen.getByText('Operator permission is required.')).toBeTruthy();
+    expect(await screen.findByText('Operator permission is required.')).toBeTruthy();
+    expect(open.disabled).toBe(true);
     fireEvent.click(open);
     expect(mockedOpen).toHaveBeenCalledTimes(1);
   });
@@ -425,12 +432,22 @@ describe('ProfileDirectory tenant bootstrap boundary', () => {
     }] }));
 
     const open = await screen.findByRole('button', { name: 'Open browser for Versioned browser' });
-    fireEvent.click(open);
-    await waitFor(() => expect(mockedGetProfile).toHaveBeenCalledTimes(1));
-    expect(screen.getByText('Draft')).toBeTruthy();
-    expect(screen.queryByText('Outdated browser')).toBeNull();
-    fireEvent.click(open);
-    expect(mockedOpen).toHaveBeenNthCalledWith(2, 'tenant_01JAUTH', 'actor_01JAUTH', 'profile_stale_read', 4, 'DRAFT');
+    vi.useFakeTimers();
+    try {
+      fireEvent.click(open);
+      await act(async () => { await vi.advanceTimersByTimeAsync(75_001); });
+      expect((open as HTMLButtonElement).disabled).toBe(true);
+      expect(screen.queryByRole('button', { name: 'Retry opening Versioned browser' })).toBeNull();
+      expect(mockedOpen).toHaveBeenCalledTimes(1);
+      await act(async () => { await vi.advanceTimersByTimeAsync(105_000); });
+      expect(mockedGetProfile.mock.calls.length).toBeGreaterThan(1);
+      expect(screen.getByText('Draft')).toBeTruthy();
+      expect(screen.queryByText('Outdated browser')).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name: 'Retry opening Versioned browser' }));
+      expect(mockedOpen).toHaveBeenNthCalledWith(2, 'tenant_01JAUTH', 'actor_01JAUTH', 'profile_stale_read', 4, 'DRAFT');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('stops automatic status reads on revoked access while retaining the last known state', async () => {

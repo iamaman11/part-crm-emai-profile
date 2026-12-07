@@ -9,6 +9,11 @@ import { StatusBadge } from '../../shared/ui/StatusBadge';
 
 type ListedProfile = ProfileListPageDto['profiles'][number];
 
+export interface ProfileDirectoryFilters {
+  search: string;
+  status: ProfileDirectoryStatus;
+}
+
 function ProfileDirectoryRow({ tenantId, actorId, profile, selected, onSelect, onOpenError }: {
   tenantId: string;
   actorId: string | null;
@@ -46,14 +51,17 @@ function ProfileDirectoryRow({ tenantId, actorId, profile, selected, onSelect, o
 export function ProfileDirectory({
   selectedProfileId,
   onSelect,
+  filters,
+  onFiltersChange,
 }: {
   selectedProfileId?: string | null;
   onSelect: (profileId: string) => void;
+  filters: ProfileDirectoryFilters;
+  onFiltersChange: (filters: ProfileDirectoryFilters) => void;
 }) {
   const { tenantId, contexts } = useTenant();
   const activeTenant = contexts.find((context) => context.tenantId === tenantId);
-  const [search, setSearch] = useState('');
-  const [statusFilter, setStatusFilter] = useState<ProfileDirectoryStatus>('ACTIVE');
+  const { search, status: statusFilter } = filters;
   const deferredSearch = useDeferredValue(search.trim());
   const searchExceedsServerBound = new TextEncoder().encode(deferredSearch).byteLength > 160;
   const query = useInfiniteQuery({
@@ -80,10 +88,10 @@ export function ProfileDirectory({
       </div>
       <div className="list-toolbar">
         <label className="search-field">Search profiles
-          <input type="search" maxLength={80} value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Profile name" />
+          <input type="search" maxLength={80} value={search} onChange={(event) => onFiltersChange({ ...filters, search: event.target.value })} placeholder="Profile name" />
         </label>
         <label>Status
-          <select aria-label="Filter profiles by status" value={statusFilter} onChange={(event) => setStatusFilter(event.target.value as ProfileDirectoryStatus)}>
+          <select aria-label="Filter profiles by status" value={statusFilter} onChange={(event) => onFiltersChange({ ...filters, status: event.target.value as ProfileDirectoryStatus })}>
             <option value="ACTIVE">Active profiles</option><option value="READY">Ready</option><option value="IN_USE">In use</option><option value="ATTENTION">Needs attention</option><option value="DELETED">Deleted</option><option value="ALL">All profiles</option>
           </select>
         </label>

@@ -1,4 +1,5 @@
 import { Link, Outlet, createRootRoute, createRoute, createRouter } from '@tanstack/react-router';
+import { Suspense } from 'react';
 import { CapabilityBoundary, useCapabilities } from './CapabilityContext';
 import { TenantChooser, useTenant } from './TenantContext';
 import { createAccessRoute, OrganizationSetup } from '../features/access';
@@ -6,7 +7,7 @@ import { createAuditRoute } from '../features/audit';
 import { createClientsRoutes } from '../features/clients';
 import { createDevicesRoute } from '../features/devices';
 import { createMailboxesRoute } from '../features/mailboxes';
-import { createProfilesRoutes } from '../features/profiles';
+import { createProfilesRoutes, ProfileDirectoryPreferences } from '../features/profiles';
 import { createSessionRoute, SessionPanel } from '../features/session';
 import { createSettingsRoute } from '../features/settings';
 import { NetworkStatusBanner } from '../shared/ui/NetworkStatusBanner';
@@ -24,7 +25,7 @@ function Shell() {
             <h1>Workspace</h1>
           </div>
         </div>
-        <div className="header-controls"><TenantChooser /><ThemeToggle /></div>
+        <div className="header-controls"><TenantChooser /><ThemeToggle /><a href="/cdn-cgi/access/logout">Sign out</a></div>
       </header>
       <NetworkStatusBanner />
       <nav className="primary-nav" aria-label="Primary navigation">
@@ -42,7 +43,11 @@ function Shell() {
           </>
         ) : null}
       </nav>
-      <main id="main-content"><Outlet /></main>
+      <main id="main-content">
+        <Suspense fallback={<p role="status">Loading page…</p>}>
+          <ProfileDirectoryPreferences><Outlet /></ProfileDirectoryPreferences>
+        </Suspense>
+      </main>
       <footer><span>Profile Operations · Secure workspace</span><span>Technical details are available in the relevant settings.</span></footer>
     </div>
   );

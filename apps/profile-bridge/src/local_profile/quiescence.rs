@@ -60,18 +60,18 @@ impl ClosedSyncAdmission {
     }
 }
 
-/// Exclusive removal admission for ONE clean READY local copy. Unlike installer
+/// Exclusive quiescence check for ONE selected local CURRENT. Unlike installer
 /// activation, another Profile's live browser/Sync must not veto this copy.
 /// The shared root still excludes installer activation; the target Sync and
 /// writer OS locks exclude cooperating mutations of the selected CURRENT.
 #[derive(Debug)]
-pub(crate) struct ReadyLocalCopyEvictionGuard {
+pub(crate) struct QuiescentProfileCurrentGuard {
     _root: File,
     _profile_sync: File,
     _generation: File,
 }
 
-impl ReadyLocalCopyEvictionGuard {
+impl QuiescentProfileCurrentGuard {
     pub(crate) fn acquire(workspace: &GenerationWorkspace) -> Result<Self, LocalProfileError> {
         #[cfg(windows)]
         if !native_launch_admission_absent(workspace.path())? {

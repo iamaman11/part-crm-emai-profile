@@ -1,6 +1,8 @@
 import { createRoute, type AnyRoute } from '@tanstack/react-router';
-import { MailboxDirectory } from './MailboxDirectory';
-import { MailboxesWorkspace } from './MailboxesWorkspace';
+import { lazy } from 'react';
+
+const MailboxDirectory = lazy(() => import('./MailboxDirectory').then(({ MailboxDirectory }) => ({ default: MailboxDirectory })));
+const MailboxesWorkspace = lazy(() => import('./MailboxesWorkspace').then(({ MailboxesWorkspace }) => ({ default: MailboxesWorkspace })));
 
 function MailboxesPage() {
   return (

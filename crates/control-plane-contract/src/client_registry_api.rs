@@ -49,6 +49,8 @@ impl std::error::Error for ClientRegistryOpenApiError {}
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ClientListProjection {
     pub clients: Vec<ClientProjection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -143,8 +145,12 @@ fn extend_openapi_in_place(document: &mut Value) -> Result<(), ClientRegistryOpe
         "/api/v1/tenants/{tenantId}/clients",
         "get",
         json!({
-            "operationId": "listClients", "parameters": [tenant_path_parameter()],
-            "responses": {"200": json_response("ClientListProjection"), "404": problem_response(), "500": problem_response(), "503": problem_response()}
+            "operationId": "listClients", "parameters": [tenant_path_parameter(),
+                {"name":"cursor","in":"query","required":false,"schema":{"type":"string","minLength":8,"maxLength":96}},
+                {"name":"search","in":"query","required":false,"schema":{"type":"string","maxLength":200}},
+                {"name":"status","in":"query","required":false,"schema":{"type":"string","enum":["ACTIVE","ALL"]}}
+            ],
+            "responses": {"400": problem_response(), "200": json_response("ClientListProjection"), "404": problem_response(), "500": problem_response(), "503": problem_response()}
         }),
     )?;
     insert_operation(
@@ -228,7 +234,8 @@ fn extend_openapi_in_place(document: &mut Value) -> Result<(), ClientRegistryOpe
         string_enum(&CLIENT_ASSIGNMENT_STATUSES),
     );
     schemas.insert("ClientListProjection".to_owned(), object_schema(&["clients"], json!({
-        "clients": {"type": "array", "maxItems": 500, "items": schema_ref("ClientProjection")}
+        "nextCursor": {"type":"string","minLength":8,"maxLength":96},
+        "clients": {"type": "array", "maxItems": 50, "items": schema_ref("ClientProjection")}
     })));
     schemas.insert(
         "ClientUpdateRequest".to_owned(),
@@ -471,6 +478,7 @@ mod tests {
     #[test]
     fn other_registry_request_models_are_constructible() {
         let _list = ClientListProjection {
+            next_cursor: None,
             clients: vec![ClientProjection {
                 client_id: "client_01JCONTRACT".to_owned(),
                 kind: "PERSON".to_owned(),

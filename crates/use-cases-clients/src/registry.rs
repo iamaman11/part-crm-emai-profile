@@ -1,6 +1,7 @@
 use application_ports::client_registry::{
-    ClientRegistryHistoryProjection, ClientRegistryListItem, ClientRegistryProjectionError,
-    ClientRegistryProjectionErrorClass, ClientRegistryProjectionPort,
+    ClientDirectoryRequest, ClientRegistryHistoryProjection, ClientRegistryListItem,
+    ClientRegistryProjectionError, ClientRegistryProjectionErrorClass,
+    ClientRegistryProjectionPort,
 };
 use core::fmt;
 use identity_access_domain::MembershipRole;
@@ -29,8 +30,9 @@ pub async fn list_visible_clients<P: ClientRegistryProjectionPort>(
     actor: &ActorContext,
     role: MembershipRole,
     port: &P,
+    page: &ClientDirectoryRequest,
 ) -> Result<Vec<ClientRegistryListItem>, ClientRegistryQueryError> {
-    port.list_visible_clients(actor.tenant_scope(), actor.actor_id(), role)
+    port.list_visible_clients(actor.tenant_scope(), actor.actor_id(), role, page)
         .await
         .map_err(map_projection_error)
 }
@@ -62,8 +64,9 @@ fn map_projection_error(error: ClientRegistryProjectionError) -> ClientRegistryQ
 mod tests {
     use super::{ClientRegistryQueryError, get_visible_client_history, list_visible_clients};
     use application_ports::client_registry::{
-        ClientRegistryHistoryProjection, ClientRegistryListItem, ClientRegistryProjectionError,
-        ClientRegistryProjectionErrorClass, ClientRegistryProjectionPort,
+        ClientDirectoryRequest, ClientRegistryHistoryProjection, ClientRegistryListItem,
+        ClientRegistryProjectionError, ClientRegistryProjectionErrorClass,
+        ClientRegistryProjectionPort,
     };
     use client_domain::{ClientKind, ClientStatus};
     use identity_access_domain::MembershipRole;
@@ -97,6 +100,7 @@ mod tests {
             _scope: &TenantScope,
             _actor_id: &ActorId,
             _role: MembershipRole,
+            _page: &ClientDirectoryRequest,
         ) -> Result<Vec<ClientRegistryListItem>, ClientRegistryProjectionError> {
             if let Some(class) = self.fail.get() {
                 return Err(ClientRegistryProjectionError::new(class));
@@ -171,6 +175,7 @@ mod tests {
             &actor()?,
             MembershipRole::Member,
             &port,
+            &ClientDirectoryRequest::default(),
         ))?;
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].client_id().as_str(), "client_01JREGISTRY");
@@ -189,6 +194,7 @@ mod tests {
                 &actor()?,
                 MembershipRole::TenantOwner,
                 &port,
+                &ClientDirectoryRequest::default(),
             )),
             Err(ClientRegistryQueryError::IntegrityFailure)
         );
@@ -200,6 +206,7 @@ mod tests {
                 &actor()?,
                 MembershipRole::TenantOwner,
                 &port,
+                &ClientDirectoryRequest::default(),
             )),
             Err(ClientRegistryQueryError::DependencyUnavailable)
         );

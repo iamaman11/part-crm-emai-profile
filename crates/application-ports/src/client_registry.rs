@@ -293,6 +293,15 @@ impl fmt::Display for ClientRegistryProjectionError {
 
 impl std::error::Error for ClientRegistryProjectionError {}
 
+#[derive(Clone, Debug, Default)]
+pub struct ClientDirectoryRequest {
+    pub after: Option<ClientId>,
+    pub search: String,
+    pub active_only: bool,
+}
+
+pub const CLIENT_DIRECTORY_PAGE_SIZE: usize = 50;
+
 #[allow(async_fn_in_trait)]
 pub trait ClientRegistryProjectionPort {
     async fn list_visible_clients(
@@ -300,6 +309,7 @@ pub trait ClientRegistryProjectionPort {
         scope: &TenantScope,
         actor_id: &ActorId,
         role: MembershipRole,
+        page: &ClientDirectoryRequest,
     ) -> Result<Vec<ClientRegistryListItem>, ClientRegistryProjectionError>;
 
     async fn load_visible_client_history(

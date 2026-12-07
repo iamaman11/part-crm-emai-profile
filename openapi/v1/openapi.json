@@ -1222,44 +1222,28 @@
         "additionalProperties": false,
         "required": [
           "invitationId",
-          "invitedContactHmac",
-          "expiresAtMs",
-          "expectedTenantVersion"
+          "invitedEmail",
+          "expiresAtMs"
         ],
         "properties": {
           "invitationId": {
             "$ref": "#/components/schemas/OpaqueId"
           },
-          "invitedContactHmac": {
+          "invitedEmail": {
             "type": "string",
-            "minLength": 16,
-            "maxLength": 256,
-            "pattern": "^[A-Za-z0-9_-]+$"
+            "minLength": 3,
+            "maxLength": 320
           },
           "expiresAtMs": {
             "type": "integer",
             "minimum": 0
-          },
-          "expectedTenantVersion": {
-            "$ref": "#/components/schemas/AggregateVersion"
           }
         }
       },
       "InvitationAcceptRequest": {
         "type": "object",
         "additionalProperties": false,
-        "required": [
-          "identityId",
-          "actorId"
-        ],
-        "properties": {
-          "identityId": {
-            "$ref": "#/components/schemas/OpaqueId"
-          },
-          "actorId": {
-            "$ref": "#/components/schemas/OpaqueId"
-          }
-        }
+        "properties": {}
       },
       "MembershipStatusRequest": {
         "type": "object",

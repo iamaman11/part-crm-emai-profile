@@ -50,8 +50,9 @@ const activation = vi.mocked(changeGenerationActivation);
 const localOpen = vi.mocked(dispatchBrowserProfileOpen);
 const localDelete = vi.mocked(dispatchBrowserProfileDelete);
 const readyLocalEviction = vi.mocked(dispatchReadyLocalCopyEviction);
-const terminalDeletedText =
-  'Cloud deletion confirmed. To discard the local browser copy, close Camoufox and click Remove local copy. Local removal has not been verified.';
+const terminalDeletedText = 'Cloud deletion confirmed.';
+const localRemovalRequestedText =
+  'Local removal requested. Check Profile Bridge diagnostics for the result.';
 
 describe('Profile card client relationship (#870)', () => {
   beforeEach(() => {
@@ -84,6 +85,7 @@ describe('Profile card client relationship (#870)', () => {
     expect(readyLocalEviction).not.toHaveBeenCalled();
     fireEvent.click(confirm);
     expect(readyLocalEviction).toHaveBeenCalledWith('tenant_test', 'actor_test', 'profile_clean_ready', 7);
+    expect(screen.getByText(localRemovalRequestedText)).toBeTruthy();
     expect(localDelete).not.toHaveBeenCalled();
   });
 
@@ -382,14 +384,45 @@ describe('ProfilesWorkspace generation refresh (#802 F06)', () => {
     expect(localOpen).toHaveBeenCalledWith(
       'tenant_test', 'actor_test', 'profile_test', 7, 'READY',
     );
-    expect(screen.getByText('Open requested. The first launch can take more than a minute.')).toBeTruthy();
+    expect(screen.getByText('Open requested. Look for the browser window.')).toBeTruthy();
     expect(screen.getByText('Cloud copy available')).toBeTruthy();
     expect(profileLookup).toHaveBeenCalledTimes(2); // initial projection + read-only observation after handoff
+    fireEvent.click(open);
+    expect(localOpen).toHaveBeenCalledTimes(1);
+
+    profileLookup.mockResolvedValue({
+      profileId: 'profile_test', displayName: 'profile_test', status: 'READY', version: 8, metadataVersion: 7,
+      linkedClientId: null, canOperate: true, activeGenerationId: 'generation_confirmed',
+    });
+    const check = screen.getByRole('button', { name: 'Check status' }) as HTMLButtonElement;
+    await waitFor(() => expect(check.disabled).toBe(false));
+    fireEvent.click(check);
+    await waitFor(() => expect(open.disabled).toBe(false));
 
     localOpen.mockImplementationOnce(() => { throw new Error('protocol unavailable'); });
     fireEvent.click(open);
     expect(screen.getByRole('alert').textContent).toContain('Could not hand off');
     expect(screen.queryByText(/Open requested/)).toBeNull();
+  });
+
+  it('lets the operator retry the first profile load after a temporary failure', async () => {
+    profileLookup.mockRejectedValueOnce(new Error('Service temporarily unavailable')).mockResolvedValue({
+      profileId: 'profile_test', displayName: 'Recovered profile', status: 'DRAFT', version: 1,
+      metadataVersion: 1, canOperate: true, activeGenerationId: null,
+    });
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <TenantProvider loadTenantContexts={async () => ({
+          tenants: [{ tenantId: 'tenant_test', displayName: 'Test tenant', actorId: 'actor_test', role: 'TENANT_OWNER' }],
+        })}>
+          <ProfilesWorkspace selectedProfileId="profile_test" onProfileSelected={() => undefined} />
+        </TenantProvider>
+      </QueryClientProvider>,
+    );
+    fireEvent.click(await screen.findByRole('button', { name: 'Retry loading profile' }));
+    expect(await screen.findByRole('heading', { name: 'Recovered profile' })).toBeTruthy();
+    expect(profileLookup).toHaveBeenCalledTimes(2);
+    expect(localOpen).not.toHaveBeenCalled();
   });
 
   beforeEach(() => {
@@ -526,13 +559,18 @@ describe('ProfilesWorkspace generation refresh (#802 F06)', () => {
       </QueryClientProvider>,
     );
     await screen.findByRole('button', { name: 'Delete profile' });
+    expect(screen.getByText('Cloud copy available')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Delete profile' }));
     fireEvent.click(screen.getByRole('button', { name: 'Confirm Delete profile' }));
     await screen.findByText(/Deletion is pending; the server resumes automatically/i);
+    expect(screen.queryByText('Cloud copy available')).toBeNull();
+    expect(screen.getByText('No available cloud copy')).toBeTruthy();
     current = { ...current!, status: 'DELETED', version: 4 };
     fireEvent.click(screen.getByRole('button', { name: 'Check status' }));
     await screen.findByText(terminalDeletedText);
     expect(screen.queryByText(/Deletion is pending/)).toBeNull();
+    expect(screen.queryByText('Cloud copy available')).toBeNull();
+    expect(screen.getByText('No available cloud copy')).toBeTruthy();
     expect((screen.getByRole('button', { name: 'Open browser' }) as HTMLButtonElement).disabled).toBe(true);
     expect(vi.mocked(deleteProfile)).toHaveBeenCalledTimes(1);
   });
@@ -570,6 +608,7 @@ describe('ProfilesWorkspace generation refresh (#802 F06)', () => {
     expect(localDelete).toHaveBeenCalledWith(
       'tenant_test', 'actor_test', 'profile_pending', 4,
     );
+    expect(screen.getByText(localRemovalRequestedText)).toBeTruthy();
   }, 12_000);
 
   it('never replaces a terminal DELETED projection with an older same-profile Refresh', async () => {

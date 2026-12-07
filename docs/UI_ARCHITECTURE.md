@@ -52,6 +52,11 @@ infrastructure/admin area rather than a primary business object.
   в раскрываемых формах, поиск существующего профиля использует тот же серверный каталог, а технические идентификаторы не входят в повседневный путь;
 - карточка профиля читает связанного клиента по его идентификатору через существующую авторизованную Client projection, не через первую страницу списка;
 - все три экрана используют один синхронный native Open action; состояние интерфейса не подтверждает BrowserReady или Save;
+- при возврате из карточки остаются поиск и фильтр списка текущей организации.
+  После ошибки первого чтения карточку можно загрузить повторно.
+- «Save status on this computer» открывает штатный диалог ProfileBridge.
+  Подтверждение повтора Sync доступно в диалоге только для свободной копии
+  с несохранёнными данными.
 - поиск имени использует штатный SQLite `lower`/`instr`: ASCII без учёта регистра, для остальных символов регистр значим до внедрения отдельного проверенного Unicode-решения;
 - client, assignee, lifecycle, cloud, certification, mailbox and runtime filters;
 - явные состояния `READY`, `IN_USE`, `DIRTY_LOCAL`, `SYNCING`, `QUARANTINED`;
@@ -105,6 +110,12 @@ read correspondence.
 
 - user/member search and filters are first-class for tenant administration;
 - invitation lifecycle and expiry;
+- владелец вводит email и получает ссылку для передачи получателю. Worker
+  сохраняет привязанное к организации и приглашению подтверждение, а при
+  принятии сверяет подтверждённый Cloudflare Access email. Получателю не нужны
+  Actor ID, Identity ID или версия организации. Старые приглашения без
+  серверного подтверждения выпускаются заново. Политика допуска Cloudflare
+  Access управляется отдельно;
 - единственный active owner и explicit owner-transfer ceremony;
 - grants grouped by user и resource;
 - revoke preview показывает affected active sessions;

@@ -46,3 +46,12 @@ Production promotion is blocked until the repository has evidence for:
 
 See `docs/THREAT_MODEL.md`, `docs/DATA_CLASSIFICATION.md` and
 `docs/TEST_EVIDENCE_INDEX.md`.
+
+## Public acceptance reports
+
+Publish the release, scenario, outcome, duration and an opaque incident reference.
+Keep full diagnostics in an access-controlled incident record. Before publication,
+remove personal email addresses, workstation names, account and resource
+identifiers, object paths, signed URLs and session details. For credential
+rotation, retain the provider's revocation confirmation and access review in
+the private incident record.
