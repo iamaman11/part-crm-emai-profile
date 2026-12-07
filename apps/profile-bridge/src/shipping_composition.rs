@@ -185,16 +185,16 @@ mod windows {
     use crate::dirty_generation::{GenerationWriteAdmissionPort, closed_current_candidate_id};
     use crate::generation_initialization::{
         ClosedSaveProgress, ClosedSnapshotBoundary, InitialProfileOpen, InitialProfileStatus,
-        OpenCurrentAuthority,
-        finish_pending_sync_under_writer, read_open_current, reauthorize_current_ready_generation,
-        request_draft_open, sync_closed_local_draft,
+        OpenCurrentAuthority, finish_pending_sync_under_writer, read_open_current,
+        reauthorize_current_ready_generation, request_draft_open, sync_closed_local_draft,
     };
     use crate::generation_reopen::{
         GenerationObjectDownloadError, GenerationReopenControlPort,
         VerifiedGenerationObjectStreamDownloader,
     };
     use crate::generation_snapshot::{
-        digest_closed_workspace_streaming, seal_closed_workspace_streaming,
+        ClosedProfileEncryptedStream, digest_closed_workspace_streaming,
+        seal_closed_workspace_streaming,
     };
     use crate::local_profile::{
         ClosedSyncAdmission, DeliveryActivationGuard, LocalProfileError, MaterializationRoot,
@@ -1012,10 +1012,8 @@ mod windows {
         SaveReopenGate::start(
             name,
             move || {
-                if !confirmed_lease_window(
-                    &auth_coordinator,
-                    auth_healthy.load(Ordering::Acquire),
-                ) {
+                if !confirmed_lease_window(&auth_coordinator, auth_healthy.load(Ordering::Acquire))
+                {
                     return None;
                 }
                 let authority = read_open_current(&auth_intent, &mut auth_transport).ok()?;
@@ -1532,15 +1530,49 @@ mod windows {
             ) {
                 return Err(ClosedReadySyncError::VersionConflict);
             }
-            // A confirmed original CURRENT is not permission to retry:
-            // the signed PUT spool was lost at process exit. The existing
-            // D1 observer must prove that this exact candidate was not applied.
+            // CURRENT still equals the original base. The exact retained
+            // BPGC can be retried under the existing fenced Save authority.
             let base = workspace
                 .base_generation_id()
                 .ok_or(ClosedReadySyncError::VersionConflict)?;
             if current.generation_id() != base {
                 return Err(ClosedReadySyncError::VersionConflict);
             }
+            if let Some(encrypted) =
+                ClosedProfileEncryptedStream::open_retained(&workspace, &pending, Some(base))
+                    .map_err(|_| ClosedReadySyncError::Unconfirmed)?
+            {
+                let mut transport = reader_app.transport();
+                let owned = if retained.is_none() {
+                    Some(ProfileSessionLease::acquire(
+                        intent,
+                        binding.device_id(),
+                        base,
+                        &mut transport,
+                    )?)
+                } else {
+                    None
+                };
+                let scope = retained
+                    .or(owned.as_ref())
+                    .ok_or(ClosedReadySyncError::Unconfirmed)?;
+                let progress = publish_prepared_ready_snapshot(
+                    intent,
+                    root,
+                    base,
+                    &pending,
+                    &encrypted,
+                    scope,
+                    &mut transport,
+                    reopen,
+                )?;
+                if let Some(owned) = owned {
+                    owned.finish(progress == ClosedSaveProgress::CurrentConfirmed)?;
+                }
+                return Ok(progress);
+            }
+            // Legacy missing spool: the existing affirmative D1 decision is
+            // still required before retiring a nonapplied pending marker.
             clear_prepared_pending_after_proven_nonapplication(
                 intent, binding, root, origin, base, &pending, retained,
             )?;
@@ -1766,10 +1798,9 @@ mod windows {
         if !scope.is_healthy() {
             return Err(ClosedReadySyncError::Unconfirmed);
         }
-        let lease = &scope.lease;
         let coordinator = &scope.coordinator;
         report::record_generation_phase(Stage::SyncAdmission, admission_started);
-        let outcome = (|| {
+        let prepared = (|| {
             let material_started = Instant::now();
             let mut sealer = coordinator.clone();
             let material = sealer
@@ -1824,82 +1855,103 @@ mod windows {
             let (encrypted, pending) = encrypted?;
             unlock?;
             report::record_generation_phase(Stage::SyncContainerWrite, seal_started);
-            if !scope.is_healthy() {
-                return Err(());
-            }
-            reopen.sealed();
+            Ok::<_, ClosedReadySyncError>((encrypted, pending))
+        })()?;
+        let (encrypted, pending) = prepared;
+        let progress = publish_prepared_ready_snapshot(
+            intent,
+            root,
+            &base,
+            &pending,
+            &encrypted,
+            scope,
+            &mut transport,
+            reopen,
+        )?;
+        if let Some(owned) = owned {
+            owned.finish(progress == ClosedSaveProgress::CurrentConfirmed)?;
+        }
+        Ok(progress)
+    }
+
+    /// One exact publication/receipt owner for a freshly sealed or recovered
+    /// READY pending object. No native reads are required for an exact retry.
+    #[allow(clippy::too_many_arguments)]
+    fn publish_prepared_ready_snapshot(
+        intent: &InitialProfileOpen,
+        root: &MaterializationRoot,
+        base: &GenerationId,
+        pending: &PendingSyncDescriptor,
+        encrypted: &ClosedProfileEncryptedStream,
+        scope: &ProfileSessionLease,
+        transport: &mut WindowsApplicationSessionHttp,
+        reopen: &mut SaveReopenGate,
+    ) -> Result<ClosedSaveProgress, ClosedReadySyncError> {
+        use crate::browser_execution::browser_writer_locks_absent;
+        use crate::local_profile::BridgeWorkspaceLock;
+
+        if !scope.is_healthy() {
+            return Err(ClosedReadySyncError::Unconfirmed);
+        }
+        let candidate = pending.candidate_generation_id();
+        let lease = &scope.lease;
+        reopen.sealed();
+        let outcome = (|| {
             let publish_started = Instant::now();
             let mut upload = WindowsSignedGenerationObjectPut::from_system().map_err(|_| ())?;
             #[cfg(test)]
             let publication = publish_with_scoped_test_ack_loss(
-                intent,
-                root,
-                &base,
-                &candidate,
-                &encrypted,
-                lease,
-                &mut transport,
-                &mut upload,
+                intent, root, base, candidate, encrypted, lease, transport, &mut upload,
             );
             #[cfg(not(test))]
             let publication = publish_closed_streamed_successor(
                 &intent.tenant_id,
                 &intent.profile_id,
-                &base,
-                &candidate,
-                &encrypted,
+                base,
+                candidate,
+                encrypted,
                 lease,
-                &mut transport,
+                transport,
                 &mut upload,
             );
             publication.map_err(|_| ())?;
             report::record_generation_phase(Stage::SyncPublish, publish_started);
             #[cfg(test)]
             test_only_abort_after_confirmed_commit(root, intent);
-            if !scope.is_healthy() {
-                return Err(());
-            }
-            Ok((candidate.clone(), pending))
+            Ok::<(), ClosedReadySyncError>(())
         })();
         // No local receipt, retry or lease transfer can race the accepted
         // native reopen. The network publication used only the sealed file.
         reopen
             .finish()
             .map_err(|_| ClosedReadySyncError::Unconfirmed)?;
-        let (committed, pending) = outcome?;
-        if &committed != pending.candidate_generation_id() {
+        outcome?;
+        if !scope.is_healthy() {
             return Err(ClosedReadySyncError::Unconfirmed);
         }
 
-        // The exact encrypted descriptor was durably checkpointed before
-        // upload/Commit. Reconcile it without replacing a reopened profile.
         let active = root
             .open_profile_current(&intent.tenant_id, &intent.profile_id)
             .map_err(|_| ())?;
         let guard = BridgeWorkspaceLock::acquire_or_recover_interrupted(
             &active,
-            device,
+            lease.device_id(),
             now().map_err(|_| ())?.value(),
         )
         .map_err(|_| ())?;
         let applied = (|| {
-            if active.base_generation_id() != Some(&base)
+            if active.base_generation_id() != Some(base)
                 || active.profile_version() != intent.expected_version
-                || active.pending_sync() != Some(&pending)
+                || active.pending_sync() != Some(pending)
                 || !matches!(browser_writer_locks_absent(&active), Ok(true))
             {
                 return Err(());
             }
-            finish_pending_sync_under_writer(root, &active, &pending).map_err(|_| ())
+            finish_pending_sync_under_writer(root, &active, pending).map_err(|_| ())
         })();
         let unlocked = guard.release().map_err(|_| ());
         let unchanged = applied?;
         unlocked?;
-        if let Some(owned) = owned {
-            // A standalone recovery must never transfer ownership when
-            // local edits still differ from the committed snapshot.
-            owned.finish(unchanged)?;
-        }
         Ok(ClosedSaveProgress::from_unchanged(unchanged))
     }
 
@@ -1980,14 +2032,16 @@ mod windows {
                         reopen.sealed();
                         Ok(())
                     }
-                    ClosedSnapshotBoundary::PublicationFinished => reopen
-                        .finish()
-                        .map_err(|_| crate::generation_initialization::InitialProfileError::SavedRecovery),
+                    ClosedSnapshotBoundary::PublicationFinished => reopen.finish().map_err(|_| {
+                        crate::generation_initialization::InitialProfileError::SavedRecovery
+                    }),
                 },
             );
             // A reopened browser without verified Close is terminal for
             // automatic Save; never enter cloud recovery or retry in this case.
-            reopen.finish().map_err(ShippingCompositionError::LocalOpen)?;
+            reopen
+                .finish()
+                .map_err(ShippingCompositionError::LocalOpen)?;
             let outcome = match initial {
                 Ok(progress) => Ok(progress),
                 Err(error) => {
@@ -2687,7 +2741,9 @@ mod windows {
             let mut reopen = start_reopen_gate(&effective, binding, root, retained);
             let outcome =
                 sync_after_native_close(&effective, binding, root, origin, retained, &mut reopen);
-            reopen.finish().map_err(ShippingCompositionError::LocalOpen)?;
+            reopen
+                .finish()
+                .map_err(ShippingCompositionError::LocalOpen)?;
             if matches!(outcome, Err(ShippingCompositionError::SyncLeaseConflict)) {
                 report::record_current(
                     Stage::RecoveryRequired,

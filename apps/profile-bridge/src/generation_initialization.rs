@@ -4,7 +4,8 @@ use crate::browser_execution::{persist_browser_identity, persist_materialization
 #[cfg(test)]
 use crate::generation_snapshot::encode_workspace_snapshot;
 use crate::generation_snapshot::{
-    digest_closed_workspace_streaming, seal_closed_workspace_streaming,
+    ClosedProfileEncryptedStream, digest_closed_workspace_streaming, retire_pending_object,
+    seal_closed_workspace_streaming,
 };
 use crate::local_profile::{
     BridgeWorkspaceLock, GenerationWorkspace, MaterializationRoot, PendingSyncDescriptor,
@@ -512,7 +513,7 @@ pub fn sync_closed_local_draft<T: MachineHttpPort, U: SignedGenerationObjectStre
     {
         return Err(InitialProfileError::Authorization);
     }
-    let mut workspace = root
+    let workspace = root
         .open_profile_current(&intent.tenant_id, &intent.profile_id)
         .map_err(|_| InitialProfileError::Snapshot)?;
     if workspace.base_generation_id().is_some()
@@ -529,15 +530,46 @@ pub fn sync_closed_local_draft<T: MachineHttpPort, U: SignedGenerationObjectStre
         intent.tenant_id.as_str(),
         intent.profile_id.as_str(),
     );
-    if let Some(pending) = workspace.pending_sync().cloned() {
-        if pending.is_committed() {
+    let stamp = || -> Result<u64, InitialProfileError> {
+        let since_epoch = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| InitialProfileError::Snapshot)?;
+        u64::try_from(since_epoch.as_millis()).map_err(|_| InitialProfileError::Snapshot)
+    };
+    let generation = workspace.generation_id().clone();
+    let (encrypted, pending) = if let Some(pending) = workspace.pending_sync().cloned() {
+        if pending.is_committed() || pending.candidate_generation_id() != &generation {
             return Err(InitialProfileError::SavedRecovery);
         }
+        // Reuse the exact object even if the native browser has changed since
+        // the first attempt. DRAFT has one fixed generation/object identity.
+        let encrypted = ClosedProfileEncryptedStream::open_retained(&workspace, &pending, None)
+            .map_err(|_| InitialProfileError::SavedRecovery)?
+            .ok_or(InitialProfileError::SavedRecovery)?;
+        (encrypted, pending)
+    } else {
+        let writer = BridgeWorkspaceLock::acquire_or_recover_interrupted(&workspace, device, stamp()?)
+            .map_err(|_| InitialProfileError::Snapshot)?;
+        let admission = (|| {
+            if !matches!(browser_writer_locks_absent(&workspace), Ok(true)) {
+                return Err(InitialProfileError::Snapshot);
+            }
+            let inventory = workspace
+                .inventory()
+                .map_err(|_| InitialProfileError::Snapshot)?;
+            let (plaintext_bytes, digest) = digest_closed_workspace_streaming(&workspace, &inventory)
+                .map_err(|_| InitialProfileError::Snapshot)?;
+            Ok((inventory, plaintext_bytes, digest))
+        })();
+        let released = writer.release().map_err(|_| InitialProfileError::Snapshot);
+        let (inventory, plaintext_bytes, digest) = admission?;
+        released?;
+
         let prepared: InitialGenerationPrepared = decode(post(
             transport,
             &path,
             &Request::Prepare {
-                generation_id: workspace.generation_id().as_str().to_owned(),
+                generation_id: generation.as_str().to_owned(),
                 expected_profile_version: intent.expected_version,
             },
         )?)?;
@@ -545,129 +577,58 @@ pub fn sync_closed_local_draft<T: MachineHttpPort, U: SignedGenerationObjectStre
             InitialGenerationPrepared::Initialize {
                 generation_id,
                 expected_profile_version,
-            } if generation_id == workspace.generation_id().as_str()
-                && expected_profile_version == intent.expected_version =>
-            {
-                let writer = BridgeWorkspaceLock::acquire_or_recover_interrupted(
-                    &workspace,
-                    device,
-                    SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map_err(|_| InitialProfileError::Snapshot)?
-                        .as_millis()
-                        .try_into()
-                        .map_err(|_| InitialProfileError::Snapshot)?,
-                )
-                .map_err(|_| InitialProfileError::Snapshot)?;
-                let cleared = (|| {
-                    if !matches!(browser_writer_locks_absent(&workspace), Ok(true)) {
-                        return Err(InitialProfileError::Snapshot);
-                    }
-                    let current = root
-                        .open_profile_current(&intent.tenant_id, &intent.profile_id)
-                        .map_err(|_| InitialProfileError::Snapshot)?;
-                    if current.pending_sync() != Some(&pending) {
-                        return Err(InitialProfileError::SavedRecovery);
-                    }
-                    root.clear_profile_current_pending_sync(&current)
-                        .map_err(|_| InitialProfileError::SavedRecovery)
-                })();
-                let released = writer.release().map_err(|_| InitialProfileError::Snapshot);
-                cleared?;
-                released?;
-                workspace = root
-                    .open_profile_current(&intent.tenant_id, &intent.profile_id)
-                    .map_err(|_| InitialProfileError::Snapshot)?;
+            } if generation_id == generation.as_str()
+                && expected_profile_version == intent.expected_version => {}
+            _ => return Err(InitialProfileError::Authorization),
+        }
+        let material = write_admission_from_response(post(
+            transport,
+            &path,
+            &Request::WriteAdmission {
+                writer: writer_authority.clone(),
+                generation_id: generation.as_str().to_owned(),
+                expected_profile_version: intent.expected_version,
+                plaintext_digest: hex(&digest),
+            },
+        )?)
+        .map_err(|_| InitialProfileError::ContainerWrite)?;
+
+        // Re-acquire only while sealing the exact ORIGINAL closed folder;
+        // network/Worker waits never hold the Firefox writer admission.
+        let writer = BridgeWorkspaceLock::acquire_or_recover_interrupted(&workspace, device, stamp()?)
+            .map_err(|_| InitialProfileError::Snapshot)?;
+        let encrypted = (|| {
+            if !matches!(browser_writer_locks_absent(&workspace), Ok(true)) {
+                return Err(InitialProfileError::Snapshot);
             }
-            _ => return Err(InitialProfileError::SavedRecovery),
-        }
-    }
-    let stamp = || -> Result<u64, InitialProfileError> {
-        let since_epoch = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
+            let encrypted = seal_closed_workspace_streaming(
+                &workspace,
+                &inventory,
+                &generation,
+                None,
+                material,
+                plaintext_bytes,
+                digest,
+            )
             .map_err(|_| InitialProfileError::Snapshot)?;
-        u64::try_from(since_epoch.as_millis()).map_err(|_| InitialProfileError::Snapshot)
+            let pending = PendingSyncDescriptor::new(
+                generation.clone(),
+                encrypted.metadata_digest(),
+                encrypted.container_digest(),
+                encrypted.container_bytes(),
+                digest,
+                plaintext_bytes,
+            )
+            .map_err(|_| InitialProfileError::Snapshot)?;
+            root.set_profile_current_pending_sync(&workspace, pending.clone())
+                .map_err(|_| InitialProfileError::Snapshot)?;
+            Ok((encrypted, pending))
+        })();
+        let released = writer.release().map_err(|_| InitialProfileError::Snapshot);
+        let (encrypted, pending) = encrypted?;
+        released?;
+        (encrypted, pending)
     };
-    let writer = BridgeWorkspaceLock::acquire_or_recover_interrupted(&workspace, device, stamp()?)
-        .map_err(|_| InitialProfileError::Snapshot)?;
-    let admission = (|| {
-        if !matches!(browser_writer_locks_absent(&workspace), Ok(true)) {
-            return Err(InitialProfileError::Snapshot);
-        }
-        let inventory = workspace
-            .inventory()
-            .map_err(|_| InitialProfileError::Snapshot)?;
-        let (plaintext_bytes, digest) = digest_closed_workspace_streaming(&workspace, &inventory)
-            .map_err(|_| InitialProfileError::Snapshot)?;
-        Ok((inventory, plaintext_bytes, digest))
-    })();
-    let released = writer.release().map_err(|_| InitialProfileError::Snapshot);
-    let (inventory, plaintext_bytes, digest) = admission?;
-    released?;
-
-    let generation = workspace.generation_id().clone();
-    let prepared: InitialGenerationPrepared = decode(post(
-        transport,
-        &path,
-        &Request::Prepare {
-            generation_id: generation.as_str().to_owned(),
-            expected_profile_version: intent.expected_version,
-        },
-    )?)?;
-    match prepared {
-        InitialGenerationPrepared::Initialize {
-            generation_id,
-            expected_profile_version,
-        } if generation_id == generation.as_str()
-            && expected_profile_version == intent.expected_version => {}
-        _ => return Err(InitialProfileError::Authorization),
-    }
-    let material = write_admission_from_response(post(
-        transport,
-        &path,
-        &Request::WriteAdmission {
-            writer: writer_authority.clone(),
-            generation_id: generation.as_str().to_owned(),
-            expected_profile_version: intent.expected_version,
-            plaintext_digest: hex(&digest),
-        },
-    )?)
-    .map_err(|_| InitialProfileError::ContainerWrite)?;
-
-    // Re-acquire only while sealing the exact ORIGINAL closed folder;
-    // network/Worker waits never hold the Firefox writer admission.
-    let writer = BridgeWorkspaceLock::acquire_or_recover_interrupted(&workspace, device, stamp()?)
-        .map_err(|_| InitialProfileError::Snapshot)?;
-    let encrypted = (|| {
-        if !matches!(browser_writer_locks_absent(&workspace), Ok(true)) {
-            return Err(InitialProfileError::Snapshot);
-        }
-        let encrypted = seal_closed_workspace_streaming(
-            &workspace,
-            &inventory,
-            &generation,
-            None,
-            material,
-            plaintext_bytes,
-            digest,
-        )
-        .map_err(|_| InitialProfileError::Snapshot)?;
-        let pending = PendingSyncDescriptor::new(
-            generation.clone(),
-            encrypted.metadata_digest(),
-            encrypted.container_digest(),
-            encrypted.container_bytes(),
-            digest,
-            plaintext_bytes,
-        )
-        .map_err(|_| InitialProfileError::Snapshot)?;
-        root.set_profile_current_pending_sync(&workspace, pending.clone())
-            .map_err(|_| InitialProfileError::Snapshot)?;
-        Ok((encrypted, pending))
-    })();
-    let released = writer.release().map_err(|_| InitialProfileError::Snapshot);
-    let (encrypted, pending) = encrypted?;
-    released?;
 
     handoff(ClosedSnapshotBoundary::Sealed)?;
     let publication = (|| {
@@ -795,6 +756,7 @@ pub(crate) fn finish_pending_sync_under_writer(
         Err(error) if unchanged && error.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => return Err(InitialProfileError::SavedRecovery),
     }
+    retire_pending_object(&committed, pending).map_err(|_| InitialProfileError::SavedRecovery)?;
     root.clear_profile_current_pending_sync(&committed)
         .map_err(|_| InitialProfileError::SavedRecovery)?;
     Ok(unchanged)

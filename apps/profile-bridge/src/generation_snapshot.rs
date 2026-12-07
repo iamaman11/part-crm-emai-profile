@@ -1,6 +1,6 @@
 use crate::local_profile::{
     GenerationInventory, GenerationWorkspace, LocalProfileError, MaterializationRoot,
-    QuiescentProfileCurrentGuard,
+    PendingSyncDescriptor, QuiescentProfileCurrentGuard,
 };
 use profile_platform_primitives::{GenerationId, ProfileId, TenantId};
 use sha2::{Digest, Sha256};
@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(crate) const WORKSPACE_SNAPSHOT_MAGIC: &[u8; 8] = b"BPGW0001";
@@ -148,44 +148,155 @@ pub(crate) fn encode_workspace_snapshot_streaming(
     })
 }
 
-/// The EXISTING BPGW reader supplies two authenticated passes of the same
-/// closed native CURRENT, without allocating the full plaintext snapshot.
-/// The resulting temporary file holds BPGC0002 object bytes and is deleted on
-/// scope exit; it is not a second Firefox workspace or durable profile state.
+/// One immutable BPGC object belonging to the existing pending descriptor.
+/// It is beside CURRENT, not another native browser workspace. Its exact bytes
+/// survive transport failure and process exit until confirmed local receipt.
 pub(crate) struct ClosedProfileEncryptedStream {
-    ciphertext: tempfile::NamedTempFile,
-    report: encrypted_generation_domain::StreamingGenerationReport,
+    path: PathBuf,
+    metadata: encrypted_generation_domain::GenerationMetadata,
+    metadata_digest: [u8; 32],
+    container_digest: [u8; 32],
+    container_bytes: u64,
+}
+
+fn pending_object_path(workspace: &GenerationWorkspace) -> Result<PathBuf, GenerationSnapshotError> {
+    Ok(workspace
+        .path()
+        .parent()
+        .ok_or(GenerationSnapshotError::UnsafePath)?
+        .join(".profile-platform.pending-object.bpgc"))
+}
+
+fn pending_object_exists(path: &Path) -> Result<bool, GenerationSnapshotError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if !metadata.is_file() || metadata.file_type().is_symlink() {
+                return Err(GenerationSnapshotError::UnsafePath);
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if metadata.file_attributes() & 0x0400 != 0 {
+                    return Err(GenerationSnapshotError::UnsafePath);
+                }
+            }
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(LocalProfileError::from(error).into()),
+    }
 }
 
 impl ClosedProfileEncryptedStream {
     #[cfg(windows)]
     pub(crate) fn metadata(&self) -> &encrypted_generation_domain::GenerationMetadata {
-        self.report.metadata()
+        &self.metadata
     }
+
     #[cfg(windows)]
     pub(crate) fn object_key(&self) -> String {
-        self.report.metadata().object_key()
+        self.metadata.object_key()
     }
+
     pub(crate) fn metadata_digest(&self) -> [u8; 32] {
-        self.report.metadata_digest().bytes()
+        self.metadata_digest
     }
+
     pub(crate) fn container_digest(&self) -> [u8; 32] {
-        self.report.container_digest().bytes()
+        self.container_digest
     }
+
     pub(crate) fn container_bytes(&self) -> u64 {
-        self.report.container_bytes()
+        self.container_bytes
     }
+
     pub(crate) fn verified_file(
         &self,
     ) -> Result<crate::generation_object_spool::VerifiedGenerationObjectFile, GenerationSnapshotError>
     {
+        if self
+            .metadata
+            .canonical_digest()
+            .map_err(|_| GenerationSnapshotError::InvalidFormat)?
+            .bytes()
+            != self.metadata_digest
+        {
+            return Err(GenerationSnapshotError::SourceChanged);
+        }
         crate::generation_object_spool::VerifiedGenerationObjectFile::open(
-            self.ciphertext.path(),
+            &self.path,
             self.container_bytes(),
             self.container_digest(),
         )
         .map_err(|_| GenerationSnapshotError::SourceChanged)
     }
+
+    /// The pending marker, not current Firefox bytes, identifies a retry.
+    /// Missing legacy spools can be distinguished from corruption; a changed
+    /// retained object is never replaced with a newly generated snapshot.
+    pub(crate) fn open_retained(
+        workspace: &GenerationWorkspace,
+        pending: &PendingSyncDescriptor,
+        base: Option<&GenerationId>,
+    ) -> Result<Option<Self>, GenerationSnapshotError> {
+        if workspace.pending_sync() != Some(pending) {
+            return Err(GenerationSnapshotError::SourceChanged);
+        }
+        let path = pending_object_path(workspace)?;
+        if !pending_object_exists(&path)? {
+            return Ok(None);
+        }
+        let mut verified = crate::generation_object_spool::VerifiedGenerationObjectFile::open(
+            &path,
+            pending.container_bytes(),
+            *pending.container_digest(),
+        )
+        .map_err(|_| GenerationSnapshotError::SourceChanged)?;
+        let prelude = verified
+            .read_descriptor_verified_metadata_prelude()
+            .map_err(|_| GenerationSnapshotError::SourceChanged)?;
+        let inspected = encrypted_generation_domain::inspect_generation_metadata_prelude(&prelude)
+            .map_err(|_| GenerationSnapshotError::InvalidFormat)?;
+        let metadata = inspected.metadata();
+        if metadata.tenant_id() != workspace.tenant_id()
+            || metadata.profile_id() != workspace.profile_id()
+            || metadata.generation_id() != pending.candidate_generation_id()
+            || metadata.base_generation_id() != base
+            || metadata.plaintext_bytes() != pending.plaintext_bytes()
+            || metadata.plaintext_digest().bytes() != *pending.plaintext_digest()
+            || inspected.metadata_digest().bytes() != *pending.metadata_digest()
+        {
+            return Err(GenerationSnapshotError::SourceChanged);
+        }
+        Ok(Some(Self {
+            path,
+            metadata: metadata.clone(),
+            metadata_digest: *pending.metadata_digest(),
+            container_digest: *pending.container_digest(),
+            container_bytes: pending.container_bytes(),
+        }))
+    }
+}
+
+/// Remove only the exact pending BPGC after its confirmed cloud Commit.
+/// Keep a committed marker on failure so a restart can complete cleanup.
+pub(crate) fn retire_pending_object(
+    workspace: &GenerationWorkspace,
+    pending: &PendingSyncDescriptor,
+) -> Result<(), GenerationSnapshotError> {
+    let path = pending_object_path(workspace)?;
+    if !pending_object_exists(&path)? {
+        return Ok(());
+    }
+    let verified = crate::generation_object_spool::VerifiedGenerationObjectFile::open(
+        &path,
+        pending.container_bytes(),
+        *pending.container_digest(),
+    )
+    .map_err(|_| GenerationSnapshotError::SourceChanged)?;
+    drop(verified);
+    fs::remove_file(path).map_err(LocalProfileError::from)?;
+    Ok(())
 }
 
 pub(crate) fn digest_closed_workspace_streaming(
@@ -236,13 +347,25 @@ pub(crate) fn seal_closed_workspace_streaming(
     if reader.expected_bytes() != plaintext_bytes {
         return Err(GenerationSnapshotError::SourceChanged);
     }
-    let mut file =
-        tempfile::NamedTempFile::new().map_err(|_| GenerationSnapshotError::SourceChanged)?;
-    let report = seal_generation_streaming(&metadata, &mut reader, file.as_file_mut())
+    // A prior process may have died before publishing its pending marker.
+    // The exact reserved sibling is not eligible for PUT without that marker.
+    // Only the existing native/Sync owner may replace this unreferenced file.
+    if workspace.pending_sync().is_some() {
+        return Err(GenerationSnapshotError::SourceChanged);
+    }
+    let path = pending_object_path(workspace)?;
+    if pending_object_exists(&path)? {
+        fs::remove_file(&path).map_err(LocalProfileError::from)?;
+    }
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(LocalProfileError::from)?;
+    let report = seal_generation_streaming(&metadata, &mut reader, &mut file)
         .map_err(|_| GenerationSnapshotError::SourceChanged)?;
-    file.as_file_mut()
-        .sync_all()
-        .map_err(|_| GenerationSnapshotError::SourceChanged)?;
+    file.sync_all().map_err(LocalProfileError::from)?;
     if workspace
         .inventory()
         .map_err(GenerationSnapshotError::Local)?
@@ -251,8 +374,11 @@ pub(crate) fn seal_closed_workspace_streaming(
         return Err(GenerationSnapshotError::SourceChanged);
     }
     Ok(ClosedProfileEncryptedStream {
-        ciphertext: file,
-        report,
+        path,
+        metadata,
+        metadata_digest: report.metadata_digest().bytes(),
+        container_digest: report.container_digest().bytes(),
+        container_bytes: report.container_bytes(),
     })
 }
 
