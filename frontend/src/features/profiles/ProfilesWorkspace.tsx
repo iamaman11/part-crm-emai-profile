@@ -1,6 +1,6 @@
 import { dispatchBrowserProfileDelete, dispatchBrowserProfileOpen, dispatchReadyLocalCopyEviction } from './api';
 import { newIdempotencyKey } from '../../shared/api/idempotency';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { useTenant } from '../../app/TenantContext';
 import {
@@ -25,7 +25,7 @@ import { ConfirmAction } from '../../shared/ui/ConfirmAction';
 import { StatusMessage } from '../../shared/ui/StatusMessage';
 import { StatusBadge } from '../../shared/ui/StatusBadge';
 import { invokeProfileBridgeDiagnostics } from '../../shared/bridgeDiagnostics';
-import { getClient, listClients } from '../../shared/api/generated/operations';
+import { getClient, listClients, type ClientListProjection } from '../../shared/api/generated/operations';
 import { ApiProblem } from '../../shared/api/openapi-runtime';
 import { ProfileOpenAction } from './ProfileOpenAction';
 import { useProfileObservation } from './useProfileObservation';
@@ -124,13 +124,15 @@ export function ProfilesWorkspace({
     : linkedClient.isPending ? 'Checking client…'
       : linkedClient.error instanceof ApiProblem && [403, 404].includes(linkedClient.error.status)
         ? 'Restricted client' : 'Client name unavailable');
-  const clientRegistry = useQuery({
-    queryKey: ['client-registry', tenantId],
-    queryFn: ({ signal }) => listClients({ tenantId, signal }),
+  const clientRegistry = useInfiniteQuery({
+    queryKey: ['client-registry', tenantId, 'active-options'],
+    initialPageParam: null as string | null,
+    getNextPageParam: (page: ClientListProjection) => page.nextCursor ?? undefined,
+    queryFn: ({ signal, pageParam }) => listClients({ tenantId, signal, status: 'ACTIVE', ...(pageParam ? { cursor: pageParam } : {}) }),
     enabled: Boolean(activeTenant && profile?.profileId === profileId
       && owner && showClientAssociation),
   });
-  const visibleClients = clientRegistry.data?.clients ?? [];
+  const visibleClients = clientRegistry.data?.pages.flatMap(page => page.clients) ?? [];
   const activeClients = visibleClients.filter((client) => client.status === 'ACTIVE');
   const canSelectClient = !clientRegistry.isError && activeClients.some((client) =>
     client.clientId === clientIdDraft && client.clientId !== profile?.linkedClientId);
@@ -682,6 +684,7 @@ export function ProfilesWorkspace({
                     </option>
                   ))}
                 </select>
+                {clientRegistry.hasNextPage && <button type="button" disabled={clientRegistry.isFetchingNextPage} onClick={() => { void clientRegistry.fetchNextPage(); }}>Load more clients</button>}
                 <StatusMessage state={clientRegistry.error
                   ?? (clientRegistry.isPending ? 'Loading clients…' : activeClients.length === 0 ? 'No active clients available.' : null)} />
                 <label htmlFor="profile-client-association-reason">Reason</label>

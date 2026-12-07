@@ -1,50 +1,40 @@
 import type { ClientProjection } from './api';
-import { useState } from 'react';
 import { StatusBadge } from '../../shared/ui/StatusBadge';
 
 export function ClientRegistryList({
   clients,
-  selectedClientId,
+  selectedClientId, search, showArchived, onSearch, onShowArchived, loadMore, loadingMore,
   onSelect,
   onCreate,
 }: {
   clients: ReadonlyArray<ClientProjection>;
   selectedClientId: string | null;
+  search: string;
+  showArchived: boolean;
+  onSearch: (value: string) => void;
+  onShowArchived: (value: boolean) => void;
+  loadMore?: (() => void) | undefined;
+  loadingMore?: boolean;
   onSelect: (clientId: string) => void;
   onCreate: (source: HTMLButtonElement) => void;
 }) {
-  const [search, setSearch] = useState('');
-  const [showArchived, setShowArchived] = useState(false);
-  const term = search.trim().toLocaleLowerCase();
-  const visible = clients
-    .filter((client) => client.clientId === selectedClientId || (
-      (showArchived || client.status === 'ACTIVE') && (
-        client.displayName.toLocaleLowerCase().includes(term)
-        || client.clientId.toLocaleLowerCase().includes(term)
-      )
-    ))
-    .sort((a, b) => a.displayName.localeCompare(b.displayName));
-  const archivedCount = clients.filter((client) => client.status !== 'ACTIVE').length;
-
   return (
     <section className="panel">
       <h2>Clients</h2>
       <div className="list-toolbar">
         <label className="search-field">Search clients
-          <input type="search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Name or ID" />
+          <input type="search" maxLength={200} value={search} onChange={(event) => onSearch(event.target.value)} placeholder="Name or ID" />
         </label>
       </div>
-      {archivedCount > 0 && <label className="muted">
-        <input type="checkbox" checked={showArchived} onChange={(event) => setShowArchived(event.target.checked)} />
-        Show archived ({archivedCount})
-      </label>}
+      <label className="muted">
+        <input type="checkbox" checked={showArchived} onChange={(event) => onShowArchived(event.target.checked)} />
+        Show archived
+      </label>
       {clients.length === 0 ? (
-        <p>No clients are available in this organization.</p>
-      ) : visible.length === 0 ? (
-        <p>No clients match this search or filter.</p>
+        <p>{search || !showArchived ? 'No clients match this search or filter.' : 'No clients are available in this organization.'}</p>
       ) : (
         <div className="client-registry-list">
-          {visible.map((client) => (
+          {clients.map((client) => (
             <button
               className="client-picker"
               key={client.clientId}
@@ -58,6 +48,7 @@ export function ClientRegistryList({
           ))}
         </div>
       )}
+      {loadMore && <button type="button" disabled={loadingMore} onClick={loadMore}>Load more clients</button>}
       <button type="button" className="secondary" onClick={(event) => onCreate(event.currentTarget)}>
         + Create client
       </button>

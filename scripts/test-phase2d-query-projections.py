@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import re
+import runpy
 import sqlite3
 from pathlib import Path
 
@@ -357,7 +358,44 @@ def assert_source_privacy_boundaries() -> None:
         raise AssertionError("global exact search must not become a contact scan")
 
 
+def assert_client_directory_pages() -> None:
+    helpers = runpy.run_path(str(ROOT / "scripts" / "test-step4-identity-acl.py"))
+    db = helpers["open_database"]()
+    try:
+        helpers["seed"](db)
+        owner, tenant = helpers["OWNER"], helpers["TENANT"]
+        source = (D1_QUERY.parent / "d1_client_registry.rs").read_text(encoding="utf-8")
+        sql = next(s for s in re.findall(r'r#"(.*?)"#', source, re.S)
+                   if "ORDER BY client.display_name, client.client_id" in s)
+        db.executemany(
+            """INSERT INTO clients(tenant_id,client_id,kind,display_name,status,version,
+               created_by_actor_id,updated_by_actor_id,created_at_ms,updated_at_ms)
+               VALUES (?,?,'PERSON',?, ?,1,?,?,20,20)""",
+            ((tenant, f"client_load_{i:05d}", "Оператор" if i == 9999 else "Duplicate",
+              "ARCHIVED" if i == 0 else "ACTIVE", owner, owner) for i in range(10_000)),
+        )
+        def page(after="", pattern="*", active=0, actor=owner, owner_role=1, limit=51):
+            return db.execute(sql, (tenant, active, pattern, pattern,
+                                    actor, owner_role, owner_role, after, after, limit)).fetchall()
+
+        first = page()
+        second = page(first[49]["client_id"])
+        assert len(first) == len(second) == 51 and first[50] == second[0]
+        assert set(row["client_id"] for row in first[:50]).isdisjoint(
+            row["client_id"] for row in second[:50])
+        assert len(page(pattern="*[оО]ператор*")) == 1
+        assert not page(pattern="*client_load_00000*", active=1)
+        assert not page(pattern="*client_load_*", actor=helpers["MEMBER"], owner_role=0)
+        assert not page(actor=helpers["FOREIGN_OWNER"])
+        assert not page(after="client_missing_01")
+        assert not page(after="client_load_00001", actor=helpers["MEMBER"], owner_role=0)
+        assert len(page(limit=500)) == 500
+    finally:
+        db.close()
+
+
 def main() -> int:
+    assert_client_directory_pages()
     assert_indexed_real_schema()
     assert_security_semantics()
     assert_source_privacy_boundaries()

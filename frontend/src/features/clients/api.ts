@@ -56,9 +56,11 @@ export type {
   ProfileListPageDto,
 };
 
-export function listClients(tenantId: string, signal?: AbortSignal): Promise<ClientListProjection> {
+export function listClients(tenantId: string, signal?: AbortSignal, cursor?: string | null, search = '', status: 'ACTIVE' | 'ALL' = 'ALL'): Promise<ClientListProjection> {
   return listClientsOperation({
-    tenantId,
+    tenantId, status,
+    ...(cursor ? { cursor } : {}),
+    ...(search ? { search } : {}),
     ...(signal === undefined ? {} : { signal }),
   });
 }

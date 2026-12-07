@@ -1,4 +1,5 @@
 use application_ports::client_registry::{
+    CLIENT_DIRECTORY_PAGE_SIZE, CLIENT_LIST_RESPONSE_LIMIT, ClientDirectoryRequest,
     ClientRegistryActivityProjection, ClientRegistryAssignmentProjection,
     ClientRegistryContactProjection, ClientRegistryHistoryProjection, ClientRegistryListItem,
     ClientRegistryProjectionError, ClientRegistryProjectionErrorClass,
@@ -25,20 +26,60 @@ impl D1ClientRegistryProjectionRepository {
     }
 }
 
+// SQLite lower() is ASCII-only. Express simple Unicode case pairs explicitly
+// and quote GLOB metacharacters so operator-entered names remain literal.
+fn literal_search_pattern(search: &str) -> String {
+    let mut pattern = String::from("*");
+    for ch in search.chars() {
+        match ch {
+            '*' => pattern.push_str("[*]"),
+            '?' => pattern.push_str("[?]"),
+            '[' => pattern.push_str("[[]"),
+            _ => {
+                let mut lower = ch.to_lowercase();
+                let mut upper = ch.to_uppercase();
+                let pair = lower.next().zip(upper.next());
+                if let Some((lo, hi)) = pair
+                    && lo != hi
+                    && lower.next().is_none()
+                    && upper.next().is_none()
+                {
+                    pattern.extend(['[', lo, hi, ch, ']']);
+                } else {
+                    pattern.push(ch);
+                }
+            }
+        }
+    }
+    pattern.push('*');
+    pattern
+}
+
 impl ClientRegistryProjectionPort for D1ClientRegistryProjectionRepository {
     async fn list_visible_clients(
         &self,
         scope: &TenantScope,
         actor_id: &ActorId,
         role: MembershipRole,
+        page: &ClientDirectoryRequest,
     ) -> Result<Vec<ClientRegistryListItem>, ClientRegistryProjectionError> {
         let owner = owner_flag(role);
+        let after_id = page.after.as_ref().map_or("", ClientId::as_str);
+        let search = literal_search_pattern(&page.search);
+        let fetch_limit = if page.paginated {
+            CLIENT_DIRECTORY_PAGE_SIZE + 1
+        } else {
+            CLIENT_LIST_RESPONSE_LIMIT
+        };
         let result = query!(
             &self.database,
             r#"
+            WITH visible_clients AS NOT MATERIALIZED (
             SELECT client.client_id, client.kind, client.display_name, client.status, client.version
             FROM clients AS client
             WHERE client.tenant_id = ?
+              AND (? = 0 OR client.status = 'ACTIVE')
+              AND (client.display_name GLOB ? OR client.client_id GLOB ?)
               AND EXISTS (
                   SELECT 1
                   FROM memberships AS membership
@@ -60,12 +101,27 @@ impl ClientRegistryProjectionPort for D1ClientRegistryProjectionRepository {
                         )
                     )
               )
+            )
+            SELECT client.client_id, client.kind, client.display_name, client.status, client.version
+            FROM visible_clients AS client
+            WHERE ? = '' OR (client.display_name, client.client_id) > (
+                SELECT anchor.display_name, anchor.client_id
+                FROM visible_clients AS anchor
+                WHERE anchor.client_id = ?
+            )
             ORDER BY client.display_name, client.client_id
+            LIMIT ?
             "#,
             scope.tenant_id().as_str(),
+            i32::from(page.active_only),
+            search.as_str(),
+            search.as_str(),
             actor_id.as_str(),
             owner,
             owner,
+            after_id,
+            after_id,
+            fetch_limit as u32,
         )
         .map_err(dependency_error)?
         .all()

@@ -1,8 +1,8 @@
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { useCapabilities } from '../../app/CapabilityContext';
 import { useTenant } from '../../app/TenantContext';
-import { createClient, getClient, getClientHistory, listClients } from './api';
+import { createClient, getClient, getClientHistory, listClients, type ClientListProjection } from './api';
 import { StatusMessage } from '../../shared/ui/StatusMessage';
 import { ClientGrantPanel } from './ClientGrantPanel';
 import { ClientHistoryPanel } from './ClientHistoryPanel';
@@ -46,9 +46,13 @@ export function ClientsWorkspace({
     createName.current?.focus();
   };
 
-  const list = useQuery({
-    queryKey: ['client-registry', tenantId],
-    queryFn: ({ signal }) => listClients(tenantId, signal),
+  const [search, setSearch] = useState('');
+  const [showArchived, setShowArchived] = useState(false);
+  const list = useInfiniteQuery({
+    queryKey: ['client-registry', tenantId, 'directory', search.trim(), showArchived],
+    initialPageParam: null as string | null,
+    getNextPageParam: (lastPage: ClientListProjection) => lastPage.nextCursor ?? undefined,
+    queryFn: ({ signal, pageParam }) => listClients(tenantId, signal, pageParam, search.trim(), showArchived ? 'ALL' : 'ACTIVE'),
     enabled: requireTenant,
   });
   const detail = useQuery({
@@ -87,6 +91,8 @@ export function ClientsWorkspace({
   useEffect(() => {
     // A previous tenant's failed or still-pending command must not block a
     // different tenant or leave its entered client name visible.
+    setSearch('');
+    setShowArchived(false);
     create.reset();
     createSubmitting.current = null;
     createForm.current?.reset();
@@ -113,13 +119,22 @@ export function ClientsWorkspace({
     await queryClient.invalidateQueries({ queryKey: ['client-registry', tenantId] });
   };
 
-  const clients = list.data?.clients ?? [];
-  const selectedClient = detail.data;
+  const clients = list.data?.pages.flatMap(page => page.clients) ?? [];
+  const selectedClient = detail.isError ? undefined : detail.data;
+  if (selectedClient && !clients.some(client => client.clientId === selectedClient.clientId)) {
+    clients.unshift(selectedClient);
+  }
 
   return (
     <div className="workspace-grid">
       <ClientRegistryList
         clients={clients}
+        search={search}
+        showArchived={showArchived}
+        onSearch={setSearch}
+        onShowArchived={setShowArchived}
+        loadMore={list.hasNextPage ? () => { void list.fetchNextPage(); } : undefined}
+        loadingMore={list.isFetchingNextPage}
         selectedClientId={selectedClientId}
         onSelect={onClientSelected}
         onCreate={(origin) => openCreate(origin)}
