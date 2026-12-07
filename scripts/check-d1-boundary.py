@@ -398,10 +398,11 @@ def check_operations_contract(root: Path) -> list[str]:
         STANDARD_OPERATOR_CONTRACT,
     )
     for script in operator_scripts:
-        command = f"python {script}"
+        workflow_path = script.as_posix()
+        command = f"python {workflow_path}"
         if command not in operator_workflow:
             errors.append(f"{STANDARD_OPERATOR}: missing exact operator script binding: {command}")
-        if operator_workflow.count(f"'{script}'") != 2:
+        if operator_workflow.count(f"'{workflow_path}'") != 2:
             errors.append(f"{STANDARD_OPERATOR}: operator script must trigger on PR and main: {script}")
     operator = operator_workflow + "\n" + "\n".join(
         read_text(root, script, errors) for script in operator_scripts
