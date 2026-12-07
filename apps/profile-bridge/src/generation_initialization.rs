@@ -834,6 +834,68 @@ fn seal_upload_commit_initial<T: MachineHttpPort, U: SignedGenerationObjectPutPo
 mod tests {
     use super::*;
     #[test]
+    fn open_readback_uses_authenticated_server_state_not_stale_uri()
+    -> Result<(), Box<dyn std::error::Error>> {
+        struct Reply(MachineHttpResponse);
+        impl MachineHttpPort for Reply {
+            type Error = ();
+            fn request(
+                &mut self,
+                method: MachineHttpMethod,
+                path: &str,
+                _: &CorrelationId,
+                body: Option<&[u8]>,
+            ) -> Result<MachineHttpResponse, ()> {
+                assert_eq!(method, MachineHttpMethod::Get);
+                assert_eq!(
+                    path,
+                    "/bridge/v1/tenants/tenant_draft_test/profiles/profile_draft_test/open-readback"
+                );
+                assert!(body.is_none());
+                Ok(self.0.clone())
+            }
+        }
+        let intent = InitialProfileOpen::parse(
+            "profilebridge://open/v2/tenant_draft_test/actor_draft_test/profile_draft_test/1/DRAFT",
+        )?;
+        let generation = GenerationId::parse("generation_open_current")?;
+        let mut reply = BridgeProfileOpenReadback {
+            profile_id: intent.profile_id.as_str().to_owned(),
+            profile_version: 4,
+            status: ProfileStatusDto::Ready,
+            generation_id: Some(generation.as_str().to_owned()),
+            device_authorized: false,
+        };
+        let observed = |reply: &BridgeProfileOpenReadback| {
+            read_open_current(
+                &intent,
+                &mut Reply(MachineHttpResponse::new(
+                    200,
+                    serde_json::to_vec(reply).unwrap(),
+                )),
+            )
+        };
+        assert_eq!(
+            observed(&reply)?,
+            OpenCurrentAuthority::Ready {
+                generation,
+                version: 4,
+                device_authorized: false,
+            }
+        );
+        reply.status = ProfileStatusDto::Draft;
+        assert!(observed(&reply).is_err());
+        reply.generation_id = None;
+        assert_eq!(observed(&reply)?, OpenCurrentAuthority::Draft { version: 4 });
+        reply.status = ProfileStatusDto::Deleted;
+        assert!(observed(&reply).is_err());
+        reply.status = ProfileStatusDto::Draft;
+        reply.profile_id = "profile_foreign".to_owned();
+        assert!(observed(&reply).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn closed_draft_sync_refuses_missing_or_false_dirty_evidence_before_network()
     -> Result<(), Box<dyn std::error::Error>> {
         use crate::shipping_control_plane::MachineHttpResponse;

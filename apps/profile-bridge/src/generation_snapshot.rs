@@ -1260,6 +1260,52 @@ mod tests {
     }
 
     #[test]
+    fn refresh_refuses_local_changes_after_verified_staging()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = Fixture::new()?;
+        let old_id = GenerationId::parse("generation_refresh_old")?;
+        let new_id = GenerationId::parse("generation_refresh_new")?;
+        let source_id = GenerationId::parse("generation_refresh_source")?;
+        let old = fixture.root.create_profile_current(
+            &fixture.tenant_id,
+            &fixture.profile_id,
+            &old_id,
+            3,
+        )?;
+        let old = fixture.root.update_profile_current_sync_base(&old, &old_id, 3)?;
+        fs::write(old.path().join("prefs.js"), b"original local")?;
+        let source = fixture.root.create_generation(
+            &fixture.tenant_id,
+            &fixture.profile_id,
+            &source_id,
+        )?;
+        fs::write(source.path().join("prefs.js"), b"new cloud")?;
+        let snapshot = encode_workspace_snapshot(&source, &source.inventory()?)?;
+        let attempt = super::materialize_profile_current_snapshot_streaming_with_pre_publish(
+            &fixture.root,
+            &fixture.tenant_id,
+            &fixture.profile_id,
+            &new_id,
+            4,
+            &mut snapshot.as_slice(),
+            verified_stream_proof(&snapshot),
+            Some(&old),
+            |_| {
+                fs::write(old.path().join(".local-unsynced"), b"local-unsynced-v2")
+                    .map_err(crate::local_profile::LocalProfileError::from)?;
+                Ok(())
+            },
+        );
+        assert!(attempt.is_err());
+        let current = fixture.root.open_profile_current(&fixture.tenant_id, &fixture.profile_id)?;
+        assert_eq!(current.base_generation_id(), Some(&old_id));
+        assert_eq!(fs::read(current.path().join("prefs.js"))?, b"original local");
+        assert!(current.path().join(".local-unsynced").is_file());
+        fixture.cleanup();
+        Ok(())
+    }
+
+    #[test]
     fn streamed_verified_restore_uses_same_stable_current_owner()
     -> Result<(), Box<dyn std::error::Error>> {
         let fixture = Fixture::new()?;

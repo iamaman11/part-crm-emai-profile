@@ -1269,6 +1269,68 @@ mod tests {
     }
 
     #[test]
+    fn refresh_current_replaces_only_a_confirmed_clean_older_cache()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = Fixture::new()?;
+        let old_id = GenerationId::parse("generation_old_clean_cache")?;
+        let old = fixture.root.create_profile_current(
+            &fixture.tenant_id,
+            &fixture.profile_id,
+            &old_id,
+            7,
+        )?;
+        let old = fixture.root.update_profile_current_sync_base(&old, &old_id, 7)?;
+        fs::write(old.path().join("prefs.js"), b"old local state")?;
+        let mut control = fixture.control();
+        let mut download = FakeStreamDownloader {
+            container: fixture.container.clone(),
+            calls: 0,
+        };
+        let device = DeviceId::parse("device_refresh_current")?;
+        let dirty = old.path().join(".local-unsynced");
+        fs::write(&dirty, b"local-unsynced-v2")?;
+        assert!(
+            super::refresh_authoritative_current(
+                &fixture.root,
+                &fixture.tenant_id,
+                &fixture.profile_id,
+                &fixture.generation_id,
+                9,
+                &device,
+                1,
+                &mut control,
+                &mut download,
+            )
+            .is_err()
+        );
+        assert_eq!(download.calls, 0);
+        assert_eq!(fs::read(old.path().join("prefs.js"))?, b"old local state");
+        fs::remove_file(dirty)?;
+        super::refresh_authoritative_current(
+            &fixture.root,
+            &fixture.tenant_id,
+            &fixture.profile_id,
+            &fixture.generation_id,
+            9,
+            &device,
+            2,
+            &mut control,
+            &mut download,
+        )?;
+        let current = fixture.root.open_profile_current(&fixture.tenant_id, &fixture.profile_id)?;
+        assert_eq!(download.calls, 1);
+        assert_eq!(current.path(), old.path());
+        assert_eq!(current.base_generation_id(), Some(&fixture.generation_id));
+        assert_eq!(current.profile_version(), 9);
+        assert_eq!(
+            fs::read(current.path().join("prefs.js"))?,
+            b"authoritative-prefs"
+        );
+        fixture.cleanup();
+        Ok(())
+    }
+
+    #[test]
     fn streamed_binding_repair_preserves_exact_native_files_without_vec()
     -> Result<(), Box<dyn std::error::Error>> {
         let fixture = Fixture::new()?;

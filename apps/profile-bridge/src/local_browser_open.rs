@@ -2964,6 +2964,53 @@ sys.stderr.flush()
     }
 
     #[test]
+    fn authoritative_open_gate_preserves_local_pending_and_rejects_foreign_current()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = crate::local_profile::MaterializationRoot::open_or_create(directory.path())?;
+        let intent = intent();
+        let generation = local_generation(&intent)?;
+        let workspace = root.create_profile_current(
+            &intent.tenant_id,
+            &intent.profile_id,
+            &generation,
+            11,
+        )?;
+        let workspace = root.update_profile_current_sync_base(&workspace, &generation, 11)?;
+        let authority = |generation, version| super::OpenCurrentAuthority::Ready {
+            generation,
+            version,
+            device_authorized: true,
+        };
+        let candidate = GenerationId::parse("generation_pending_open")?;
+        assert!(super::matches_open_current(
+            &workspace,
+            &authority(generation.clone(), 11)
+        ));
+        assert!(!super::matches_open_current(
+            &workspace,
+            &authority(candidate.clone(), 12)
+        ));
+        let pending = crate::local_profile::PendingSyncDescriptor::new(
+            candidate.clone(), [1; 32], [2; 32], 20, [3; 32], 10,
+        )?;
+        let workspace = root.set_profile_current_pending_sync(&workspace, pending)?;
+        assert!(super::matches_open_current(
+            &workspace,
+            &authority(candidate, 12)
+        ));
+        assert!(!super::matches_open_current(
+            &workspace,
+            &authority(GenerationId::parse("generation_foreign_open")?, 12),
+        ));
+        assert!(!super::matches_open_current(
+            &workspace,
+            &super::OpenCurrentAuthority::Draft { version: 11 },
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn recheck_uses_the_latest_local_marker_after_a_completed_sync() {
         let directory = tempfile::tempdir().unwrap();
         let root =
