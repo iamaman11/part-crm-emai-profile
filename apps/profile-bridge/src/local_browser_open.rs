@@ -2,7 +2,7 @@
 //! Shipping composition supplies confirmed CURRENT; this owner rechecks it under the native writer.
 #![forbid(unsafe_code)]
 
-use crate::generation_initialization::{InitialProfileOpen, InitialProfileStatus};
+use crate::generation_initialization::{InitialProfileOpen, InitialProfileStatus, OpenCurrentAuthority};
 use crate::local_profile::{BridgeWorkspaceLock, LocalProfileError, MaterializationRoot};
 use crate::user_diagnostics::report::{self, Cause, Cloud, Outcome, Stage};
 use profile_platform_primitives::{DeviceId, GenerationId};
@@ -116,12 +116,23 @@ fn local_generation(intent: &InitialProfileOpen) -> Result<GenerationId, LocalOp
 
 pub(crate) fn matches_open_current(
     workspace: &crate::local_profile::GenerationWorkspace,
-    generation: &GenerationId,
+    authority: &OpenCurrentAuthority,
 ) -> bool {
-    workspace.base_generation_id() == Some(generation)
-        || workspace
-            .pending_sync()
-            .is_some_and(|pending| pending.candidate_generation_id() == generation)
+    match authority {
+        OpenCurrentAuthority::Draft { version } => {
+            workspace.base_generation_id().is_none()
+                && workspace.profile_version() == *version
+                && workspace.pending_sync().is_none_or(|pending| !pending.is_committed())
+        }
+        OpenCurrentAuthority::Ready { generation, version, .. } => {
+            (workspace.base_generation_id() == Some(generation)
+                && workspace.profile_version() == *version)
+                || (workspace.profile_version().checked_add(1) == Some(*version)
+                    && workspace.pending_sync().is_some_and(|pending| {
+                        pending.candidate_generation_id() == generation
+                    }))
+        }
+    }
 }
 
 fn admit_existing_workspace(
@@ -1111,7 +1122,7 @@ pub(crate) fn open_with_before_launch_and_after_close(
     device: &DeviceId,
     runtime_root: &Path,
     before_launch: Option<BeforeLaunch>,
-    expected_current: Option<&GenerationId>,
+    expected_current: Option<&OpenCurrentAuthority>,
     after_close: impl FnOnce(Result<(), LocalOpenError>),
 ) -> Result<(), LocalOpenError> {
     let local_started = Instant::now();
@@ -1145,7 +1156,7 @@ fn open_under_profile_admission(
     before_launch: Option<BeforeLaunch>,
     workspace: crate::local_profile::GenerationWorkspace,
     local_started: Instant,
-    expected_current: Option<&GenerationId>,
+    expected_current: Option<&OpenCurrentAuthority>,
 ) -> Result<(), LocalOpenError> {
     let epoch = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1173,7 +1184,7 @@ fn open_under_profile_admission(
             return Err(error);
         }
     };
-    if expected_current.is_some_and(|generation| !matches_open_current(&workspace, generation)) {
+    if expected_current.is_some_and(|authority| !matches_open_current(&workspace, authority)) {
         writer
             .release()
             .map_err(|_| LocalOpenError::InvalidLocalWorkspace)?;

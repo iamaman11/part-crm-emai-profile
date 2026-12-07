@@ -27,6 +27,10 @@ use control_plane_contract::generation_initialization_api::{
     InitialGenerationCommitted, InitialGenerationPrepared, InitialGenerationRequest as Request,
 };
 use control_plane_contract::profile_generation_api::BridgeGenerationUploadCapabilityResponse;
+#[cfg(any(windows, test))]
+use control_plane_contract::profile_generation_api::{
+    BRIDGE_PROFILE_OPEN_READBACK_PATH_TEMPLATE, BridgeProfileOpenReadback, ProfileStatusDto,
+};
 #[cfg(test)]
 use encrypted_generation_domain::{
     GenerationIdentity, GenerationMetadata, PlaintextDigest, seal_generation,
@@ -56,6 +60,55 @@ pub struct InitialProfileOpen {
     pub expected_version: u64,
     pub status: InitialProfileStatus,
 }
+#[cfg(any(windows, test))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum OpenCurrentAuthority {
+    Draft {
+        version: u64,
+    },
+    Ready {
+        generation: GenerationId,
+        version: u64,
+        device_authorized: bool,
+    },
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn read_open_current<T: MachineHttpPort>(
+    intent: &InitialProfileOpen,
+    transport: &mut T,
+) -> Result<OpenCurrentAuthority, InitialProfileError> {
+    let path = BRIDGE_PROFILE_OPEN_READBACK_PATH_TEMPLATE
+        .replace("{tenantId}", intent.tenant_id.as_str())
+        .replace("{profileId}", intent.profile_id.as_str());
+    let correlation = CorrelationId::parse(format!(
+        "corr_open_readback_{}_{}",
+        std::process::id(),
+        SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ))
+    .map_err(|_| InitialProfileError::Authorization)?;
+    let response = transport
+        .request(MachineHttpMethod::Get, &path, &correlation, None)
+        .map_err(|_| InitialProfileError::Authorization)?;
+    let observed: BridgeProfileOpenReadback = decode(response)?;
+    if observed.profile_id != intent.profile_id.as_str()
+        || observed.profile_version == 0
+        || observed.profile_version >= i64::MAX as u64
+    {
+        return Err(InitialProfileError::Authorization);
+    }
+    let version = observed.profile_version;
+    match (observed.status, observed.generation_id, observed.device_authorized) {
+        (ProfileStatusDto::Draft, None, false) => Ok(OpenCurrentAuthority::Draft { version }),
+        (ProfileStatusDto::Ready, Some(id), device_authorized) => Ok(OpenCurrentAuthority::Ready {
+            generation: GenerationId::parse(id).map_err(|_| InitialProfileError::Authorization)?,
+            version,
+            device_authorized,
+        }),
+        _ => Err(InitialProfileError::Authorization),
+    }
+}
+
 impl InitialProfileOpen {
     pub fn parse(uri: &str) -> Result<Self, BridgePortError> {
         Self::parse_for_prefix(uri, INITIAL_OPEN_URI_PREFIX)

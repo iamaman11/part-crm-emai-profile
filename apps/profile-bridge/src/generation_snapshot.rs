@@ -931,10 +931,10 @@ fn publish_verified_staging(
 ) -> Result<GenerationWorkspace, GenerationSnapshotError> {
     // The fully verified staging tree already exists. Recheck the old marker
     // under the same native quiescence admission used for local copy eviction.
-    let _guard = replace_clean
+    let guard = replace_clean
         .map(QuiescentProfileCurrentGuard::acquire)
         .transpose()?;
-    let _retired = if let Some(old) = replace_clean {
+    let retired = if let Some(old) = replace_clean {
         let current = root.open_profile_current(tenant, profile)?;
         if !same_current_marker(old, &current)
             || !profile_version.is_some_and(|version| {
@@ -974,6 +974,8 @@ fn publish_verified_staging(
     } else {
         root.open_generation(tenant, profile, generation)
     };
+    drop(guard);
+    drop(retired);
     opened.map_err(GenerationSnapshotError::Local)
 }
 

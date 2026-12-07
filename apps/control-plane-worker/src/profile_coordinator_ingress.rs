@@ -7,7 +7,9 @@ use application_ports::coordinator_ingress::{
 };
 use application_ports::generation_objects::ActiveGenerationObjectReferencePort;
 use application_ports::identity::{ActiveMembershipPort, ActiveMembershipPortErrorClass};
-use application_ports::{DeviceExecutionPreconditionPort, DeviceExecutionReadiness};
+use application_ports::{
+    DeviceExecutionBlocker, DeviceExecutionPreconditionPort, DeviceExecutionReadiness,
+};
 use cloudflare_adapters::coordinator_ingress::{
     CloudflareCoordinatorClock, CloudflareCoordinatorIngressApplication,
 };
@@ -19,7 +21,8 @@ use control_plane_contract::coordinator_api::{
 };
 use control_plane_contract::profile_generation_api::{
     BRIDGE_PROFILE_DELETE_READBACK_PATH_TEMPLATE, BRIDGE_PROFILE_LOCAL_COPY_READBACK_PATH_TEMPLATE,
-    BridgeReadyLocalCopyReadback,
+    BRIDGE_PROFILE_OPEN_READBACK_PATH_TEMPLATE, BridgeProfileOpenReadback,
+    BridgeReadyLocalCopyReadback, ProfileStatusDto,
 };
 use control_plane_contract::{D1_CATALOG_BINDING, PROFILE_COORDINATOR_BINDING};
 use device_domain::DeviceJobTarget;
@@ -122,6 +125,68 @@ async fn dispatch_bridge(
         Err(error) => return membership_failure(actor.correlation_id().as_str(), error.class()),
     };
 
+    // Read-only state and Profile Operate authorization from the same
+    // existing initialization context, including DRAFT without a generation.
+    let open_path = BRIDGE_PROFILE_OPEN_READBACK_PATH_TEMPLATE
+        .replace("{tenantId}", tenant_value)
+        .replace("{profileId}", profile_value);
+    if request.method() == Method::Get && request.path() == open_path {
+        let application = crate::composition::profile_generation_application(env)?;
+        let context =
+            match use_cases::generation_initialization::authorize_initial_generation_access(
+                &actor, role, &profile_id, &application,
+            )
+            .await
+            {
+                Ok(value) => value,
+                Err(_) => return neutral_not_found(actor.correlation_id().as_str()),
+            };
+        use application_ports::profiles::ProfileStatus;
+        let (status, generation_id, device_authorized) =
+            match (context.status, context.active_generation_id.as_ref()) {
+                (ProfileStatus::Draft, None) => (ProfileStatusDto::Draft, None, false),
+                (ProfileStatus::Ready, Some(generation)) => {
+                    let preconditions = crate::composition::device_execution_preconditions(env)?;
+                    let reference = match preconditions
+                        .load_active_verified_generation_object(actor.tenant_scope(), &profile_id)
+                        .await
+                    {
+                        Ok(Some(value)) if value.generation_id() == generation => value,
+                        _ => return neutral_not_found(actor.correlation_id().as_str()),
+                    };
+                    let target = DeviceJobTarget::new(
+                        actor.tenant_scope().tenant_id().clone(),
+                        machine.device_id().clone(),
+                        profile_id.clone(),
+                        reference.generation_id().clone(),
+                    );
+                    let authorized =
+                        match preconditions.evaluate_device_execution(&actor, &target).await {
+                            Ok(DeviceExecutionReadiness::Ready) => true,
+                            Ok(DeviceExecutionReadiness::Blocked(
+                                DeviceExecutionBlocker::DeviceUnauthorized,
+                            )) => false,
+                            _ => return neutral_not_found(actor.correlation_id().as_str()),
+                        };
+                    (
+                        ProfileStatusDto::Ready,
+                        Some(generation.as_str().to_owned()),
+                        authorized,
+                    )
+                }
+                _ => return neutral_not_found(actor.correlation_id().as_str()),
+            };
+        let mut response = Response::from_json(&BridgeProfileOpenReadback {
+            profile_id: profile_id.as_str().to_owned(),
+            profile_version: context.version.value(),
+            status,
+            generation_id,
+            device_authorized,
+        })?;
+        response.headers_mut().set("cache-control", "no-store")?;
+        return Ok(response);
+    }
+
     // This is the existing profile projection owner, served only through the
     // authenticated device-proof ingress. Never accept a browser's Delete
     // receipt as authorization to erase native Firefox files.
@@ -152,9 +217,9 @@ async fn dispatch_bridge(
         .replace("{tenantId}", tenant_value)
         .replace("{profileId}", profile_value);
     if request.method() == Method::Get && request.path() == ready_path {
-        // Read-only CURRENT selection is also needed by assigned operators.
-        // The existing device execution readiness check below still authorizes
-        // the exact actor, device, profile and verified generation.
+        if role != MembershipRole::TenantOwner {
+            return neutral_not_found(actor.correlation_id().as_str());
+        }
         let application = crate::composition::profile_application(env)?;
         let profile =
             match use_cases::profiles::get_visible_profile(&actor, role, &application, &profile_id)

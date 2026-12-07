@@ -92,7 +92,7 @@ fn bridge_profile_coordinator_route(method: &str, path: &str) -> bool {
                 _,
                 "profiles",
                 _,
-                "delete-readback" | "local-copy-readback"
+                "delete-readback" | "local-copy-readback" | "open-readback"
             ]
         ))
 }
@@ -209,6 +209,7 @@ mod tests {
         for path in [
             "/bridge/v1/tenants/tenant_01/profiles/profile_01/delete-readback",
             "/bridge/v1/tenants/tenant_01/profiles/profile_01/local-copy-readback",
+            "/bridge/v1/tenants/tenant_01/profiles/profile_01/open-readback",
         ] {
             assert_eq!(classify("GET", path), RouteClass::ProfileCoordinatorApi);
             for method in ["POST", "DELETE", "PUT"] {

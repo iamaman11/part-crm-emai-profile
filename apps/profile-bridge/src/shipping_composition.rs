@@ -184,8 +184,9 @@ mod windows {
     };
     use crate::dirty_generation::{GenerationWriteAdmissionPort, closed_current_candidate_id};
     use crate::generation_initialization::{
-        InitialProfileOpen, InitialProfileStatus, finish_pending_sync_under_writer,
-        reauthorize_current_ready_generation, sync_closed_local_draft,
+        InitialProfileOpen, InitialProfileStatus, OpenCurrentAuthority,
+        finish_pending_sync_under_writer, read_open_current, reauthorize_current_ready_generation,
+        sync_closed_local_draft,
     };
     use crate::generation_reopen::{
         GenerationObjectDownloadError, GenerationReopenControlPort,
@@ -2892,101 +2893,113 @@ mod windows {
             Err(LocalProfileError::Io(std::io::ErrorKind::NotFound)) => None,
             Err(_) => return Err(ShippingCompositionError::RestoreUnavailable),
         };
-        let expected_current = if intent.status == InitialProfileStatus::Ready
-            || initial
-                .as_ref()
-                .is_some_and(|workspace| workspace.base_generation_id().is_some())
-        {
-            let application = WindowsDeviceApplication::from_system(
-                config.control_plane_origin.clone(),
-                binding.clone(),
-            )
+        let application = WindowsDeviceApplication::from_system(
+            config.control_plane_origin.clone(),
+            binding.clone(),
+        )
+        .map_err(|_| ShippingCompositionError::RestoreUnavailable)?;
+        let mut transport = application.transport();
+        let authority = read_open_current(intent, &mut transport)
             .map_err(|_| ShippingCompositionError::RestoreUnavailable)?;
-            let mut transport = application.transport();
-            let (generation, version) = crate::local_profile_delete::read_ready_current(
-                &intent.tenant_id,
-                &intent.profile_id,
-                &mut transport,
-            )
-            .map_err(|_| ShippingCompositionError::RestoreUnavailable)?;
-            effective.status = InitialProfileStatus::Ready;
-            effective.expected_version = version;
-            if !initial.as_ref().is_some_and(|workspace| {
-                crate::local_browser_open::matches_open_current(workspace, &generation)
-            }) {
-                let mut remote =
-                    ControlPlaneCoordinator::for_local_current_restore(application.transport());
-                let reader = WindowsSignedGenerationObjectGet::from_system()
-                    .map_err(|_| ShippingCompositionError::RestoreUnavailable)?;
-                let mut downloader = VerifiedGenerationObjectStreamDownloader::new(reader);
-                let epoch = now()?.value();
-                if let Some(workspace) = initial.as_ref() {
-                    if !crate::generation_snapshot::clean_current_refresh_eligible(
-                        workspace,
-                        &generation,
-                        version,
-                    ) {
-                        return Err(ShippingCompositionError::SyncVersionConflict);
-                    }
-                    refresh_authoritative_current(
-                        &root,
-                        &intent.tenant_id,
-                        &intent.profile_id,
-                        &generation,
-                        version,
-                        binding.device_id(),
-                        epoch,
-                        &mut remote,
-                        &mut downloader,
-                    )
-                    .map_err(|_| ShippingCompositionError::RestoreUnavailable)?;
-                } else {
-                    let cold_evidence = ensure_authoritative_current_with_cold_evidence(
-                        &root,
-                        &intent.tenant_id,
-                        &intent.profile_id,
-                        &generation,
-                        version,
-                        binding.device_id(),
-                        epoch,
-                        &mut remote,
-                        &mut downloader,
-                    )
-                    .map_err(|_| ShippingCompositionError::RestoreUnavailable)?;
-                    if let Some((digest, prelude)) = cold_evidence {
-                        try_admit_retirement_after_cold_restore(
-                            &effective,
-                            &binding,
-                            &config.control_plane_origin,
-                            &generation,
-                            version,
-                            digest,
-                            &prelude,
-                        );
-                    }
-                }
-                // A concurrent remote Save may have advanced CURRENT during the GET.
-                let observed = crate::local_profile_delete::read_ready_current(
-                    &intent.tenant_id,
-                    &intent.profile_id,
-                    &mut transport,
-                )
-                .map_err(|_| ShippingCompositionError::RestoreUnavailable)?;
-                if observed != (generation.clone(), version) {
+        let reusable = initial.as_ref().is_some_and(|workspace| {
+            crate::local_browser_open::matches_open_current(workspace, &authority)
+        });
+        match &authority {
+            OpenCurrentAuthority::Draft { version } => {
+                effective.status = InitialProfileStatus::Draft;
+                effective.expected_version = *version;
+                if initial.is_some() && !reusable {
                     return Err(ShippingCompositionError::SyncVersionConflict);
                 }
             }
-            Some(generation)
-        } else {
-            None
-        };
+            OpenCurrentAuthority::Ready {
+                generation,
+                version,
+                device_authorized,
+            } => {
+                effective.status = InitialProfileStatus::Ready;
+                effective.expected_version = *version;
+                if !reusable || !device_authorized {
+                    let mut remote =
+                        ControlPlaneCoordinator::for_local_current_restore(application.transport());
+                    if reusable {
+                        // Only the existing exact-generation device admission may
+                        // authorize a newly bound machine. No R2 body is fetched.
+                        let capability = remote
+                            .download_capability(&intent.tenant_id, &intent.profile_id)
+                            .map_err(|_| ShippingCompositionError::RestoreUnavailable)?;
+                        if capability.generation_id() != generation {
+                            return Err(ShippingCompositionError::SyncVersionConflict);
+                        }
+                    } else {
+                        let reader = WindowsSignedGenerationObjectGet::from_system()
+                            .map_err(|_| ShippingCompositionError::RestoreUnavailable)?;
+                        let mut downloader = VerifiedGenerationObjectStreamDownloader::new(reader);
+                        let epoch = now()?.value();
+                        if let Some(workspace) = initial.as_ref() {
+                            if !crate::generation_snapshot::clean_current_refresh_eligible(
+                                workspace, generation, *version,
+                            ) {
+                                return Err(ShippingCompositionError::SyncVersionConflict);
+                            }
+                            refresh_authoritative_current(
+                                &root,
+                                &intent.tenant_id,
+                                &intent.profile_id,
+                                generation,
+                                *version,
+                                binding.device_id(),
+                                epoch,
+                                &mut remote,
+                                &mut downloader,
+                            )
+                            .map_err(|_| ShippingCompositionError::RestoreUnavailable)?;
+                        } else {
+                            let cold_evidence = ensure_authoritative_current_with_cold_evidence(
+                                &root,
+                                &intent.tenant_id,
+                                &intent.profile_id,
+                                generation,
+                                *version,
+                                binding.device_id(),
+                                epoch,
+                                &mut remote,
+                                &mut downloader,
+                            )
+                            .map_err(|_| ShippingCompositionError::RestoreUnavailable)?;
+                            if let Some((digest, prelude)) = cold_evidence {
+                                try_admit_retirement_after_cold_restore(
+                                    &effective,
+                                    &binding,
+                                    &config.control_plane_origin,
+                                    generation,
+                                    *version,
+                                    digest,
+                                    &prelude,
+                                );
+                            }
+                        }
+                    }
+                    // A concurrent remote Save may have advanced CURRENT during the GET.
+                    let observed = read_open_current(intent, &mut transport)
+                        .map_err(|_| ShippingCompositionError::RestoreUnavailable)?;
+                    if observed != (OpenCurrentAuthority::Ready {
+                        generation: generation.clone(),
+                        version: *version,
+                        device_authorized: true,
+                    }) {
+                        return Err(ShippingCompositionError::SyncVersionConflict);
+                    }
+                }
+            }
+        }
         let result = crate::local_browser_open::open_with_before_launch_and_after_close(
             &root,
             &effective,
             binding.device_id(),
             delivery.runtime_root(),
             delivery_health_before_launch(delivery.pending_health_confirmation()),
-            expected_current.as_ref(),
+            Some(&authority),
             |open_result| {
                 // The native writer has been released. Only the existing closed
                 // Sync owner may publish and confirm a new cloud generation.
