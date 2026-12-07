@@ -38,7 +38,7 @@ describe('Bounded profile status observation', () => {
     const dispatchOpen = vi.fn();
     function PendingSaveAction() {
       const observation = useProfileObservation({ tenantId: 'tenant_test', profile: pending });
-      return <ProfileOpenAction compact tenantId="tenant_test" actorId="actor_test"
+      return <ProfileOpenAction compact showSaveStatus tenantId="tenant_test" actorId="actor_test"
         profile={pending} observation={observation} dispatchOpen={dispatchOpen} onError={vi.fn()} />;
     }
 

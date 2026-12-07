@@ -10,8 +10,6 @@ type OpenableProfile = Pick<
 >;
 
 export const PROFILE_OPEN_REQUESTED = 'Open requested. The first launch can take more than a minute.';
-const OPEN_RETRY_DELAY_MS = 10_000;
-const FIRST_OPEN_RETRY_DELAY_MS = 75_000;
 
 /** A shared profile Open user gesture. The installed Bridge owns launch admission; the
  * CRM read projection only explains whether this actor may request Open.
@@ -27,6 +25,7 @@ export function ProfileOpenAction({
   blockedReason = null,
   buttonLabel,
   manualCheck,
+  showSaveStatus = false,
 }: {
   tenantId: string;
   actorId: string | null;
@@ -38,11 +37,11 @@ export function ProfileOpenAction({
   blockedReason?: string | null;
   buttonLabel?: string;
   manualCheck?: { onClick: () => void; disabled: boolean };
+  showSaveStatus?: boolean;
 }) {
   const reasonId = useId();
-  const [request, setRequest] = useState<'idle' | 'waiting' | 'retry'>('idle');
+  const [request, setRequest] = useState<'idle' | 'waiting'>('idle');
   const openInProgress = useRef(false);
-  const retryTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const openable = profile.status === 'DRAFT' || profile.status === 'READY';
   const canCheckSave = openable || ['IN_USE', 'DIRTY_LOCAL', 'SYNCING'].includes(profile.status);
   const unavailable = observation.accessLost ? 'Profile access is no longer available.'
@@ -50,20 +49,20 @@ export function ProfileOpenAction({
     : !profile.canOperate ? 'Operator permission is required.'
       : !openable
         ? `Cannot open a ${profile.status} profile.` : blockedReason;
-  const pending = request === 'waiting' && openable && !observation.cloudCopyUpdated;
-  const retry = request === 'retry' && openable && !observation.cloudCopyUpdated;
+  const unresolved = request === 'waiting' && unavailable === null && !observation.cloudCopyUpdated;
+  // A paused read window is not a native launch failure. Only an explicit user
+  // retry is offered; the installed Bridge still owns exclusive launch admission.
+  const retry = unresolved && observation.requiresDiagnostics && !observation.polling;
+  const pending = unresolved && !retry;
 
   useEffect(() => {
-    if (openable && !observation.accessLost && !observation.cloudCopyUpdated) return;
-    if (retryTimer.current !== null) clearTimeout(retryTimer.current);
-    retryTimer.current = null;
-    openInProgress.current = false;
-    setRequest('idle');
-  }, [openable, observation.accessLost, observation.cloudCopyUpdated]);
-
-  useEffect(() => () => {
-    if (retryTimer.current !== null) clearTimeout(retryTimer.current);
-  }, []);
+    if (unavailable !== null || observation.cloudCopyUpdated) {
+      openInProgress.current = false;
+      setRequest('idle');
+    } else if (retry) {
+      openInProgress.current = false;
+    }
+  }, [unavailable, observation.cloudCopyUpdated, retry]);
 
   const open = () => {
     // No asynchronous preflight: the protocol dispatch remains in the actual
@@ -77,11 +76,6 @@ export function ProfileOpenAction({
       // Protocol handoff is not a witness of BrowserReady, Close or cloud Saved.
       setRequest('waiting');
       observation.start();
-      retryTimer.current = setTimeout(() => {
-        openInProgress.current = false;
-        retryTimer.current = null;
-        setRequest('retry');
-      }, profile.status === 'DRAFT' ? FIRST_OPEN_RETRY_DELAY_MS : OPEN_RETRY_DELAY_MS);
     } catch {
       openInProgress.current = false;
       setRequest('idle');
@@ -110,7 +104,7 @@ export function ProfileOpenAction({
       >
         Check status
       </button>}
-      {actorId && profile.canOperate && canCheckSave && !observation.accessLost && (
+      {showSaveStatus && actorId && profile.canOperate && canCheckSave && !observation.accessLost && (
         <button type="button" className="secondary"
           aria-label={compact && manualCheck ? 'Save status on this computer' : `Save status for ${profile.displayName} on this computer`}
           onClick={() => {
@@ -142,6 +136,7 @@ export function ProfileOpenAction({
           {profile.status === 'DRAFT' ? PROFILE_OPEN_REQUESTED : 'Open requested. Look for the browser window.'}
         </small>
       )}
+      {retry && <small className="profile-open-reason" role="status">Previous launch outcome is unknown. Check the browser before retrying.</small>}
       <ProfileObservationStatus observation={observation} compact={compact} />
       {unavailable && <small className="profile-open-reason" id={reasonId}>{unavailable}</small>}
     </div>

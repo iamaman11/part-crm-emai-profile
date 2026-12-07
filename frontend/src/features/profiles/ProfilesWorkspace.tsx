@@ -576,7 +576,7 @@ export function ProfilesWorkspace({
         )}
         {profile && <>
           <ProfileOpenAction key={`${tenantId}:${profile.profileId}:${activeTenant?.actorId ?? ''}`}
-            compact buttonLabel="Open browser" blockedReason={openBlockedReason}
+            compact showSaveStatus buttonLabel="Open browser" blockedReason={openBlockedReason}
             manualCheck={{ disabled: lookup.isPending, onClick: () => {
               void cache.invalidateQueries({ queryKey: ['operator-query', tenantId, 'profiles'] });
               void observation.check();

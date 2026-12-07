@@ -2167,7 +2167,11 @@ mod windows {
             Err(LocalProfileError::LockBusy) => return Ok(ProfileSaveStatus::Busy),
             Err(error) => return Err(error),
         };
-        let workspace = root.open_profile_current(&intent.tenant_id, &intent.profile_id)?;
+        let current = root.open_profile_current(&intent.tenant_id, &intent.profile_id)?;
+        if current.path() != workspace.path() {
+            return Ok(ProfileSaveStatus::Busy);
+        }
+        let workspace = current;
         match std::fs::symlink_metadata(workspace.path().join(".local-unsynced")) {
             Ok(_) => return Ok(ProfileSaveStatus::Pending),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

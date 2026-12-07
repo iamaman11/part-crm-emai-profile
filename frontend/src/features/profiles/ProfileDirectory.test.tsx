@@ -264,6 +264,7 @@ describe('ProfileDirectory tenant bootstrap boundary', () => {
     expect(screen.getByText('Open requested. The first launch can take more than a minute.')).toBeTruthy();
     expect(screen.getByText('Open requested. Look for the browser window.')).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Copy diagnostics' })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Save status/ })).toBeNull();
     expect(mockedOpen).toHaveBeenCalledTimes(2);
     expect(mockedListProfiles).toHaveBeenCalledTimes(1);
     expect(onSelect).not.toHaveBeenCalled();
@@ -435,6 +436,10 @@ describe('ProfileDirectory tenant bootstrap boundary', () => {
     try {
       fireEvent.click(open);
       await act(async () => { await vi.advanceTimersByTimeAsync(75_001); });
+      expect((open as HTMLButtonElement).disabled).toBe(true);
+      expect(screen.queryByRole('button', { name: 'Retry opening Versioned browser' })).toBeNull();
+      expect(mockedOpen).toHaveBeenCalledTimes(1);
+      await act(async () => { await vi.advanceTimersByTimeAsync(105_000); });
       expect(mockedGetProfile.mock.calls.length).toBeGreaterThan(1);
       expect(screen.getByText('Draft')).toBeTruthy();
       expect(screen.queryByText('Outdated browser')).toBeNull();
