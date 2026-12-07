@@ -25,7 +25,7 @@ function Shell() {
             <h1>Workspace</h1>
           </div>
         </div>
-        <div className="header-controls"><TenantChooser /><ThemeToggle /></div>
+        <div className="header-controls"><TenantChooser /><ThemeToggle /><a href="/cdn-cgi/access/logout">Sign out</a></div>
       </header>
       <NetworkStatusBanner />
       <nav className="primary-nav" aria-label="Primary navigation">
