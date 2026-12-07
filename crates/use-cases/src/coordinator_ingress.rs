@@ -128,19 +128,42 @@ pub async fn prepare_coordinator_ingress<P: CoordinatorIngressApplicationPort>(
     profile_id: &ProfileId,
     port: &P,
 ) -> Result<CoordinatorIngressAccess, CoordinatorIngressOperationError> {
+    prepare_visible_coordinator_ingress(actor, role, profile_id, port, false).await
+}
+
+/// A visible DRAFT can have a live native owner before its first Commit.
+/// Only the read surface is extended; human mutation admission is unchanged.
+pub async fn prepare_coordinator_snapshot_ingress<P: CoordinatorIngressApplicationPort>(
+    actor: &ActorContext,
+    role: MembershipRole,
+    profile_id: &ProfileId,
+    port: &P,
+) -> Result<CoordinatorIngressAccess, CoordinatorIngressOperationError> {
+    prepare_visible_coordinator_ingress(actor, role, profile_id, port, true).await
+}
+
+async fn prepare_visible_coordinator_ingress<P: CoordinatorIngressApplicationPort>(
+    actor: &ActorContext,
+    role: MembershipRole,
+    profile_id: &ProfileId,
+    port: &P,
+    allow_draft_snapshot: bool,
+) -> Result<CoordinatorIngressAccess, CoordinatorIngressOperationError> {
     let profile = port
         .find_visible_profile(actor, role, profile_id)
         .await
         .map_err(map_port_error)?
         .ok_or(CoordinatorIngressOperationError::NotFound)?;
-    require_coordinatable(&profile)?;
+    if !(allow_draft_snapshot && profile.status() == "DRAFT" && !profile.has_active_generation()) {
+        require_coordinatable(&profile)?;
+    }
     Ok(CoordinatorIngressAccess {
         profile_id: profile_id.clone(),
     })
 }
 
 /// Machine Open/Close ownership includes a DRAFT with no generation yet.
-/// The human coordinator surface retains its existing READY-only policy.
+/// The human mutation surface retains its existing READY-only policy.
 pub async fn prepare_machine_coordinator_ingress<P: InitialGenerationApplicationPort>(
     actor: &ActorContext,
     role: MembershipRole,

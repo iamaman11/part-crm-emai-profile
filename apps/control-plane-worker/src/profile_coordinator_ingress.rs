@@ -36,7 +36,7 @@ use session_domain::coordinator::{CoordinatorStatus, ReleaseDisposition};
 use use_cases::coordinator_ingress::{
     CoordinatorCommandInput, CoordinatorIngressOperationError, CoordinatorIngressRequest,
     ExecuteCoordinatorCommand, execute_prepared_coordinator_ingress, prepare_coordinator_ingress,
-    prepare_machine_coordinator_ingress,
+    prepare_coordinator_snapshot_ingress, prepare_machine_coordinator_ingress,
 };
 use worker::{Env, Error, Method, Request, Response, Result};
 
@@ -390,6 +390,8 @@ async fn execute_authorized(
     let prepared = if bridge_device.is_some() && bridge_operation.is_none() {
         let profiles = crate::composition::profile_generation_application(env)?;
         prepare_machine_coordinator_ingress(actor, role, profile_id, &profiles).await
+    } else if bridge_device.is_none() && request.method() == Method::Get {
+        prepare_coordinator_snapshot_ingress(actor, role, profile_id, &application).await
     } else {
         prepare_coordinator_ingress(actor, role, profile_id, &application).await
     };
@@ -472,7 +474,7 @@ async fn execute_authorized(
         Err(error) => return operation_error(error, actor.correlation_id().as_str()),
     };
     let mut response = Response::from_json(&coordinator_response(&result))?;
-    if bridge_device.is_some() {
+    if bridge_device.is_some() || request.method() == Method::Get {
         response.headers_mut().set("cache-control", "no-store")?;
         response.headers_mut().set("pragma", "no-cache")?;
     }

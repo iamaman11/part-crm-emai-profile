@@ -226,6 +226,34 @@ fn missing_or_non_live_profile_stops_before_runtime() -> Result<(), Box<dyn std:
         Err(CoordinatorIngressOperationError::Conflict)
     );
     assert_eq!(draft.snapshot_calls.get(), 0);
+
+    let new_draft = FakePort::new(Some(CoordinatorProfileAccess::new("DRAFT", false)));
+    let access = block_on(prepare_coordinator_snapshot_ingress(
+        &actor()?,
+        MembershipRole::Member,
+        &profile_id()?,
+        &new_draft,
+    ))?;
+    assert_eq!(access.profile_id(), &profile_id()?);
+    assert_eq!(
+        block_on(prepare_coordinator_ingress(
+            &actor()?,
+            MembershipRole::Member,
+            &profile_id()?,
+            &new_draft,
+        )),
+        Err(CoordinatorIngressOperationError::Conflict)
+    );
+    for rejected in [&missing, &draft] {
+        assert!(block_on(prepare_coordinator_snapshot_ingress(
+            &actor()?,
+            MembershipRole::Member,
+            &profile_id()?,
+            rejected,
+        ))
+        .is_err());
+    }
+    assert_eq!(new_draft.execute_calls.get(), 0);
     Ok(())
 }
 

@@ -9,7 +9,7 @@ import { ApiProblem } from '../../shared/api/openapi-runtime';
 import { ProfileDirectory, type ProfileDirectoryFilters } from './ProfileDirectory';
 import { reconcileObservedProfile } from './useProfileObservation';
 
-vi.mock('./api', () => ({ listProfiles: vi.fn(), getProfile: vi.fn(), dispatchBrowserProfileOpen: vi.fn() }));
+vi.mock('./api', () => ({ listProfiles: vi.fn(), getProfile: vi.fn(), getCoordinator: vi.fn(), dispatchBrowserProfileOpen: vi.fn() }));
 
 const mockedListProfiles = vi.mocked(listProfiles);
 const mockedGetProfile = vi.mocked(getProfile);

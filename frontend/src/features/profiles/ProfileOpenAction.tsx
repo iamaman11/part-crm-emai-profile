@@ -51,20 +51,20 @@ export function ProfileOpenAction({
     : !profile.canOperate ? 'Operator permission is required.'
       : !openable
         ? `Cannot open a ${profile.status} profile.` : blockedReason;
-  const unresolved = request === 'waiting' && unavailable === null && !observation.cloudCopyUpdated;
+  const unresolved = request === 'waiting' && unavailable === null && !observation.saveObservationComplete;
   // A paused read window is not a native launch failure. Only an explicit user
   // retry is offered; the installed Bridge still owns exclusive launch admission.
   const retry = unresolved && observation.requiresDiagnostics && !observation.polling;
   const pending = unresolved && !retry;
 
   useEffect(() => {
-    if (unavailable !== null || observation.cloudCopyUpdated) {
+    if (unavailable !== null || observation.saveObservationComplete) {
       openInProgress.current = false;
       setRequest('idle');
     } else if (retry) {
       openInProgress.current = false;
     }
-  }, [unavailable, observation.cloudCopyUpdated, retry]);
+  }, [unavailable, observation.saveObservationComplete, retry]);
 
   const open = (repeat = false) => {
     // Only an explicit second gesture bypasses the CRM observation window.

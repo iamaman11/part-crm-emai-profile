@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { ApiProblem } from '../../shared/api/openapi-runtime';
-import { getProfile, type ProfileListPageDto, type ProfileProjection } from './api';
+import { getCoordinator, getProfile, type CoordinatorResponse, type ProfileListPageDto, type ProfileProjection } from './api';
 
 type ObservedProfile = Pick<
   ProfileProjection,
@@ -64,6 +64,40 @@ function statusLabel(status: ProfileProjection['status']): string {
   }
 }
 
+type Ownership = 'free' | 'held' | 'recovery' | 'unknown';
+
+function ownershipOf(snapshot: CoordinatorResponse | null, tenantId: string, profileId: string): Ownership {
+  if (!snapshot || snapshot.outcome !== 'snapshot' || !snapshot.projection
+    || snapshot.version < 1 || snapshot.projection.version !== snapshot.version
+    || snapshot.projection.sequence !== snapshot.sequence
+    || snapshot.projection.tenant_id !== tenantId || snapshot.projection.profile_id !== profileId) return 'unknown';
+  const p = snapshot.projection;
+  if (p.status === 'dirty' || p.status === 'uncertain') return 'recovery';
+  if (p.status === 'active' || p.status === 'draining'
+    || p.active_session_id || p.active_device_id || p.active_epoch || p.pending_launch_intent_id) return 'held';
+  return p.status === 'idle' ? 'free' : 'unknown';
+}
+
+function ownershipLabel(ownership: Ownership): string {
+  switch (ownership) {
+    case 'free': return 'Cloud ownership available at last check';
+    case 'held': return 'Profile reserved or in use; browser or Save may be active';
+    case 'recovery': return 'Cloud ownership requires recovery';
+    case 'unknown': return 'Cloud ownership not confirmed';
+  }
+}
+
+async function observeProfile(tenantId: string, profileId: string) {
+  const profile = await getProfile(tenantId, profileId);
+  let coordinator: CoordinatorResponse | null = null;
+  if (['DRAFT', 'READY', 'IN_USE', 'DIRTY_LOCAL', 'SYNCING'].includes(profile.status)) {
+    // Metadata and the lease are separate observations. A failed lease read
+    // must not erase the confirmed cloud pointer or imply an idle writer.
+    try { coordinator = await getCoordinator(tenantId, profileId); } catch { /* unknown ownership */ }
+  }
+  return { profile, ownership: ownershipOf(coordinator, tenantId, profileId) };
+}
+
 /** One read-only observer per actually selected profile. The native Open call
  * stays in the user click; HTTP reads never issue another native command.
  */
@@ -82,7 +116,7 @@ export function useProfileObservation({ tenantId, profile, onRead }: Observation
 
   const query = useQuery({
     queryKey: ['operator-query', tenantId, 'profile-observation', profile.profileId],
-    queryFn: () => getProfile(tenantId, profile.profileId),
+    queryFn: () => observeProfile(tenantId, profile.profileId),
     enabled: activeWindow !== null,
     retry: false,
     refetchOnWindowFocus: false,
@@ -93,10 +127,10 @@ export function useProfileObservation({ tenantId, profile, onRead }: Observation
       if (!activeWindow) return false;
       const error = read.state.error;
       if (error instanceof ApiProblem && (error.status === 403 || error.status === 404)) return false;
-      const current = safeReadback(read.state.data, profile);
+      const current = safeReadback(read.state.data?.profile, profile);
       if (current && (
         ['SUSPENDED', 'QUARANTINED', 'DELETING', 'DELETED'].includes(current.status)
-        || (current.activeGenerationId !== null
+        || (read.state.data?.ownership === 'free' && current.activeGenerationId !== null
           && current.activeGenerationId !== activeWindow.baselineGenerationId)
       )) return false;
       const elapsed = Date.now() - activeWindow.startedAt;
@@ -104,7 +138,8 @@ export function useProfileObservation({ tenantId, profile, onRead }: Observation
       return elapsed < SLOW_AFTER_MS ? FIRST_INTERVAL_MS : LATER_INTERVAL_MS;
     },
   });
-  const latest = safeReadback(query.data, profile);
+  const latest = safeReadback(query.data?.profile, profile);
+  const ownership = latest && !query.error ? query.data?.ownership ?? 'unknown' : 'unknown';
   const status = latest?.status ?? profile.status;
   // Null is an authoritative absence of CURRENT, not an absent field.
   const generationId = latest ? latest.activeGenerationId : profile.activeGenerationId;
@@ -113,15 +148,18 @@ export function useProfileObservation({ tenantId, profile, onRead }: Observation
     && latest.activeGenerationId !== null
     && latest.activeGenerationId !== activeWindow.baselineGenerationId;
   const terminal = ['SUSPENDED', 'QUARANTINED', 'DELETING', 'DELETED'].includes(status);
-  const paused = activeWindow !== null && expiredWindow === activeWindow && !hasNewPointer;
-  const polling = activeWindow !== null && !accessLost && !hasNewPointer && !paused && !terminal;
+  // A new CURRENT may be an intermediate Save of an already reopened
+  // profile. The observation only settles when ownership is also available.
+  const settled = hasNewPointer && ownership === 'free';
+  const paused = activeWindow !== null && expiredWindow === activeWindow && !settled;
+  const polling = activeWindow !== null && !accessLost && !settled && !paused && !terminal;
 
   useEffect(() => {
-    if (!activeWindow || accessLost || hasNewPointer || terminal) return;
+    if (!activeWindow || accessLost || settled || terminal) return;
     const remaining = Math.max(0, PAUSE_AFTER_MS - (Date.now() - activeWindow.startedAt));
     const timeout = globalThis.setTimeout(() => setExpiredWindow(activeWindow), remaining);
     return () => globalThis.clearTimeout(timeout);
-  }, [activeWindow, accessLost, hasNewPointer, terminal]);
+  }, [activeWindow, accessLost, settled, terminal]);
 
   // Only an accepted current readback may update the owning profile details.
   useEffect(() => {
@@ -129,7 +167,7 @@ export function useProfileObservation({ tenantId, profile, onRead }: Observation
   }, [latest]);
 
   useEffect(() => {
-    if (!activeWindow || accessLost || hasNewPointer || terminal) return;
+    if (!activeWindow || accessLost || settled || terminal) return;
     const refresh = () => {
       if (globalThis.document.visibilityState !== 'visible') return;
       // Focus and visibilitychange often arrive together. React Query owns
@@ -146,7 +184,7 @@ export function useProfileObservation({ tenantId, profile, onRead }: Observation
       globalThis.removeEventListener('focus', refresh);
       globalThis.document.removeEventListener('visibilitychange', refresh);
     };
-  }, [activeWindow, accessLost, hasNewPointer, terminal, query.refetch]);
+  }, [activeWindow, accessLost, settled, terminal, query.refetch]);
 
   const start = () => {
     const baseline = latest ? latest.activeGenerationId : profile.activeGenerationId;
@@ -159,7 +197,7 @@ export function useProfileObservation({ tenantId, profile, onRead }: Observation
     // A manual check resumes the same bounded observation, not a new Open.
     // Preserve the original generation baseline so a later pointer change
     // cannot be misreported as a save caused by this click.
-    if (activeWindow && !hasNewPointer && !terminal) {
+    if (activeWindow && !settled && !terminal) {
       setWindow((current) => current === activeWindow
         ? { ...current, startedAt: Date.now() } : current);
     }
@@ -169,12 +207,15 @@ export function useProfileObservation({ tenantId, profile, onRead }: Observation
   let feedback: string | null = null;
   if (activeWindow) {
     if (accessLost) feedback = 'Profile access is no longer available. Automatic checks stopped.';
-    else if (hasNewPointer) feedback = activeWindow.baselineGenerationId === null
-      ? 'Cloud copy available. The saving browser session is not confirmed.'
-      : 'Active cloud copy updated. This does not confirm which browser session saved it.';
     else if (terminal) feedback = `The profile is ${statusLabel(status).toLowerCase()}. Automatic checks stopped.`;
     else if (query.error) feedback = 'Status check failed. The last known state is retained; check your connection and try again.';
     else if (paused) feedback = 'Automatic checks paused. Use Check status to continue.';
+    else if (settled) feedback = activeWindow.baselineGenerationId === null
+      ? 'Cloud copy available. The saving browser session is not confirmed.'
+      : 'Active cloud copy updated. This does not confirm which browser session saved it.';
+    else if (hasNewPointer) feedback = 'Cloud copy updated. Final ownership release is not confirmed.';
+    else if (ownership === 'recovery') feedback = 'Cloud ownership requires recovery. Check Save status on this computer.';
+    else if (ownership === 'held') feedback = 'Profile reserved or in use. Waiting for a profile update.';
     else if (status === 'IN_USE') feedback = 'In use. Waiting for a profile update.';
     else if (status === 'DIRTY_LOCAL') feedback = 'Local changes pending. Waiting for a profile update.';
     else if (status === 'SYNCING') feedback = 'Syncing. Waiting for a profile update.';
@@ -193,12 +234,14 @@ export function useProfileObservation({ tenantId, profile, onRead }: Observation
     cloudCopyLabel: status === 'DELETED' || status === 'DELETING'
       ? 'No available cloud copy'
       : generationId ? 'Cloud copy available' : 'Cloud copy not confirmed',
+    ownershipLabel: latest && !terminal ? ownershipLabel(ownership) : null,
     lastCheckedAt: latest ? query.dataUpdatedAt : null,
     feedback,
     checking: query.isFetching,
     problem: query.error ? 'Status unavailable' : null,
     polling,
     cloudCopyUpdated: hasNewPointer,
+    saveObservationComplete: settled,
     observing: activeWindow !== null && !terminal,
     requiresDiagnostics: query.error !== null || (activeWindow !== null && (paused || accessLost)),
   };

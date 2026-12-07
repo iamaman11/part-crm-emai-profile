@@ -1,18 +1,33 @@
 import { focusManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { getProfile } from './api';
+import { getCoordinator, getProfile, type CoordinatorResponse } from './api';
 import { openProfileSaveStatus } from './launchBridge';
 import { ProfileOpenAction } from './ProfileOpenAction';
 import { useProfileObservation } from './useProfileObservation';
 
-vi.mock('./api', () => ({ getProfile: vi.fn() }));
+vi.mock('./api', () => ({ getProfile: vi.fn(), getCoordinator: vi.fn() }));
 vi.mock('./launchBridge', () => ({ openProfileSaveStatus: vi.fn() }));
 
 const profile = {
   profileId: 'profile_observation_test', status: 'READY' as const,
   version: 3, metadataVersion: 2, activeGenerationId: 'generation_before',
 };
+
+function coordinator(status: 'idle' | 'active' | 'uncertain', sequence = 1): CoordinatorResponse {
+  return {
+    outcome: 'snapshot', version: sequence + 1, sequence, replayed: true,
+    fencing_token: null, epoch: null,
+    projection: {
+      tenant_id: 'tenant_test', profile_id: profile.profileId, status, version: sequence + 1,
+      sequence, next_epoch: 1, active_session_id: status === 'active' ? 'session_test' : null,
+      active_device_id: status === 'active' ? 'device_test' : null,
+      active_epoch: status === 'active' ? 1 : null, idle_expires_at_ms: null,
+      hard_expires_at_ms: null, drain_deadline_ms: null,
+      pending_launch_intent_id: null, pending_intent_expires_at_ms: null,
+    },
+  };
+}
 
 function ObservationHarness() {
   const observation = useProfileObservation({ tenantId: 'tenant_test', profile });
@@ -109,6 +124,7 @@ describe('Bounded profile status observation', () => {
     focusManager.setFocused(false);
     const before = { ...profile, displayName: 'Status test', linkedClientId: null, canOperate: true };
     vi.mocked(getProfile).mockResolvedValue(before);
+    vi.mocked(getCoordinator).mockResolvedValue(coordinator('idle'));
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(<QueryClientProvider client={client}><ObservationHarness /></QueryClientProvider>);
     expect(getProfile).not.toHaveBeenCalled();
@@ -122,6 +138,37 @@ describe('Bounded profile status observation', () => {
     const readsAtCommit = vi.mocked(getProfile).mock.calls.length;
     await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
     expect(getProfile).toHaveBeenCalledTimes(readsAtCommit);
+  });
+
+  it('keeps observing an intermediate CURRENT until ownership is released', async () => {
+    vi.useFakeTimers();
+    const before = { ...profile, displayName: 'Status test', linkedClientId: null, canOperate: true };
+    vi.mocked(getProfile).mockResolvedValue(before);
+    vi.mocked(getCoordinator).mockResolvedValue(coordinator('active'));
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(<QueryClientProvider client={client}><ObservationHarness /></QueryClientProvider>);
+    fireEvent.click(screen.getByRole('button', { name: 'Open request' }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(screen.getByText('Profile reserved or in use. Waiting for a profile update.')).toBeTruthy();
+
+    vi.mocked(getProfile).mockResolvedValue({ ...before, version: 4, activeGenerationId: 'generation_intermediate' });
+    vi.mocked(getCoordinator).mockResolvedValue(coordinator('active', 2));
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_100); });
+    expect(screen.getByText('Cloud copy updated. Final ownership release is not confirmed.')).toBeTruthy();
+    const intermediateReads = vi.mocked(getProfile).mock.calls.length;
+
+    vi.mocked(getCoordinator).mockRejectedValueOnce(new Error('offline'));
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_100); });
+    expect(vi.mocked(getProfile).mock.calls.length).toBeGreaterThan(intermediateReads);
+    expect(screen.getByText('Cloud copy updated. Final ownership release is not confirmed.')).toBeTruthy();
+
+    vi.mocked(getProfile).mockResolvedValue({ ...before, version: 5, activeGenerationId: 'generation_final' });
+    vi.mocked(getCoordinator).mockResolvedValue(coordinator('idle', 3));
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_100); });
+    expect(screen.getByText('Active cloud copy updated. This does not confirm which browser session saved it.')).toBeTruthy();
+    const finalReads = vi.mocked(getProfile).mock.calls.length;
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(getProfile).toHaveBeenCalledTimes(finalReads);
   });
 
   it('allows an explicit second Open before cloud observation completes', async () => {
