@@ -548,8 +548,9 @@ pub fn sync_closed_local_draft<T: MachineHttpPort, U: SignedGenerationObjectStre
             .ok_or(InitialProfileError::SavedRecovery)?;
         (encrypted, pending)
     } else {
-        let writer = BridgeWorkspaceLock::acquire_or_recover_interrupted(&workspace, device, stamp()?)
-            .map_err(|_| InitialProfileError::Snapshot)?;
+        let writer =
+            BridgeWorkspaceLock::acquire_or_recover_interrupted(&workspace, device, stamp()?)
+                .map_err(|_| InitialProfileError::Snapshot)?;
         let admission = (|| {
             if !matches!(browser_writer_locks_absent(&workspace), Ok(true)) {
                 return Err(InitialProfileError::Snapshot);
@@ -557,8 +558,9 @@ pub fn sync_closed_local_draft<T: MachineHttpPort, U: SignedGenerationObjectStre
             let inventory = workspace
                 .inventory()
                 .map_err(|_| InitialProfileError::Snapshot)?;
-            let (plaintext_bytes, digest) = digest_closed_workspace_streaming(&workspace, &inventory)
-                .map_err(|_| InitialProfileError::Snapshot)?;
+            let (plaintext_bytes, digest) =
+                digest_closed_workspace_streaming(&workspace, &inventory)
+                    .map_err(|_| InitialProfileError::Snapshot)?;
             Ok((inventory, plaintext_bytes, digest))
         })();
         let released = writer.release().map_err(|_| InitialProfileError::Snapshot);
@@ -595,8 +597,9 @@ pub fn sync_closed_local_draft<T: MachineHttpPort, U: SignedGenerationObjectStre
 
         // Re-acquire only while sealing the exact ORIGINAL closed folder;
         // network/Worker waits never hold the Firefox writer admission.
-        let writer = BridgeWorkspaceLock::acquire_or_recover_interrupted(&workspace, device, stamp()?)
-            .map_err(|_| InitialProfileError::Snapshot)?;
+        let writer =
+            BridgeWorkspaceLock::acquire_or_recover_interrupted(&workspace, device, stamp()?)
+                .map_err(|_| InitialProfileError::Snapshot)?;
         let encrypted = (|| {
             if !matches!(browser_writer_locks_absent(&workspace), Ok(true)) {
                 return Err(InitialProfileError::Snapshot);
@@ -631,7 +634,7 @@ pub fn sync_closed_local_draft<T: MachineHttpPort, U: SignedGenerationObjectStre
     };
 
     handoff(ClosedSnapshotBoundary::Sealed)?;
-    let publication = (|| {
+    let publication = (|| -> Result<(), InitialProfileError> {
         let metadata_digest = hex(&encrypted.metadata_digest());
         let container_digest = hex(&encrypted.container_digest());
         let container_bytes = encrypted.container_bytes();
@@ -1317,7 +1320,10 @@ mod tests {
             assert_eq!(confirmed.base_generation_id(), Some(&local_id));
             assert_eq!(confirmed.profile_version(), 2);
             assert!(confirmed.pending_sync().is_none());
-            assert_eq!(confirmed.path().join(".local-unsynced").exists(), fail_commit);
+            assert_eq!(
+                confirmed.path().join(".local-unsynced").exists(),
+                fail_commit
+            );
             assert!(!spool.exists());
             assert_eq!(
                 std::fs::read(confirmed.path().join("user_data/cookies.sqlite"))?,

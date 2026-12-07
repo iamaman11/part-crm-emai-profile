@@ -124,6 +124,31 @@ describe('Bounded profile status observation', () => {
     expect(getProfile).toHaveBeenCalledTimes(readsAtCommit);
   });
 
+  it('allows an explicit second Open before cloud observation completes', async () => {
+    vi.useFakeTimers();
+    const current = { ...profile, displayName: 'Status test', linkedClientId: null, canOperate: true };
+    vi.mocked(getProfile).mockResolvedValue(current);
+    const dispatchOpen = vi.fn();
+    function RepeatAction() {
+      const observation = useProfileObservation({ tenantId: 'tenant_test', profile: current });
+      return <ProfileOpenAction compact tenantId="tenant_test" actorId="actor_test"
+        profile={current} observation={observation} dispatchOpen={dispatchOpen} onError={vi.fn()} />;
+    }
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(<QueryClientProvider client={client}><RepeatAction /></QueryClientProvider>);
+    const open = screen.getByRole('button', { name: 'Open browser for Status test' });
+    fireEvent.click(open);
+    fireEvent.click(open);
+    expect(dispatchOpen).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: 'Open Status test again on this computer' }));
+    expect(dispatchOpen).toHaveBeenCalledTimes(2);
+    expect(dispatchOpen).toHaveBeenLastCalledWith(
+      'tenant_test', 'actor_test', profile.profileId, profile.version, 'READY',
+    );
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+    expect(dispatchOpen).toHaveBeenCalledTimes(2);
+  });
+
   it('exposes a manual status read when a compact row pauses without replaying Open', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-12-01T13:00:00Z'));

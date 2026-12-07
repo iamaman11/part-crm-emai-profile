@@ -223,8 +223,9 @@ def check_sources(sources: dict[str, str]) -> list[str]:
 
     draft = function_body(generation, "pub fn sync_closed_local_draft<")
     ready = function_body(shipping, "fn sync_closed_ready_with_rebase(")
+    # DRAFT retry now uses the immutable retained object. It never clears
+    # a Prepared descriptor just to rebuild an object with the same identity.
     draft_effects = (
-        ("root.clear_profile_current_pending_sync(&current)", True),
         ("digest_closed_workspace_streaming(&workspace, &inventory)", True),
         ("seal_closed_workspace_streaming(", True),
         ("root.set_profile_current_pending_sync(&workspace", True),
@@ -236,9 +237,23 @@ def check_sources(sources: dict[str, str]) -> list[str]:
         ("seal_closed_workspace_streaming(", True),
         ("root.set_profile_current_pending_sync(&workspace", True),
     )
-    if not guarded_effects(draft, draft_effects):
+    publish_ready = function_body(shipping, "fn publish_prepared_ready_snapshot(")
+    if (
+        not guarded_effects(draft, draft_effects)
+        or "ClosedProfileEncryptedStream::open_retained(" not in draft
+        or "root.clear_profile_current_pending_sync(" in draft
+        or not (0 <= draft.find("handoff(ClosedSnapshotBoundary::PublicationFinished)")
+                < draft.find("finish_pending_sync_under_writer("))
+    ):
         failures.append("closed DRAFT Sync must use the shared same-device Bridge recovery owner")
-    if not guarded_effects(ready, ready_effects):
+    if (
+        not guarded_effects(ready, ready_effects)
+        or not guarded_effect(publish_ready, "finish_pending_sync_under_writer(root, &active",
+                              require_native_gate=True)
+        or not (0 <= publish_ready.find(".finish()")
+                < publish_ready.find("finish_pending_sync_under_writer("))
+        or ready.count("publish_prepared_ready_snapshot(") != 2
+    ):
         failures.append("closed READY Sync must use the shared same-device Bridge recovery owner")
     if "root.clear_profile_current_pending_sync(&active)" in ready:
         failures.append("READY Sync must never discard an in-flight pending descriptor based only on old CURRENT")
@@ -284,6 +299,7 @@ def check_sources(sources: dict[str, str]) -> list[str]:
         "workspace.pending_sync() != Some(pending)",
         "browser_writer_locks_absent(workspace)",
         "root.mark_profile_current_pending_sync_committed(workspace)",
+        "retire_pending_object(&committed, pending)",
         "root.clear_profile_current_pending_sync(&committed)",
     ):
         if requirement not in finish:
@@ -453,6 +469,8 @@ def self_test(sources: dict[str, str]) -> list[str]:
          "closed DRAFT Sync must use the shared same-device Bridge recovery owner"),
         ("shipping", "fn sync_closed_ready_with_rebase(",
          "closed READY Sync must use the shared same-device Bridge recovery owner"),
+        ("shipping", "fn publish_prepared_ready_snapshot(",
+         "closed READY Sync must use the shared same-device Bridge recovery owner"),
         ("shipping", "fn rebase_local_current_after_exact_successor(",
          "same-device successor rebase must change only the marker under the native writer gate"),
         ("authoritative", "fn materialize_streamed_authoritative_generation<",
@@ -467,6 +485,9 @@ def self_test(sources: dict[str, str]) -> list[str]:
          "closed DRAFT Sync must use the shared same-device Bridge recovery owner"),
         ("shipping", "fn sync_closed_ready_with_rebase(",
          "browser_writer_locks_absent(&workspace)",
+         "closed READY Sync must use the shared same-device Bridge recovery owner"),
+        ("shipping", "fn publish_prepared_ready_snapshot(",
+         "browser_writer_locks_absent(&active)",
          "closed READY Sync must use the shared same-device Bridge recovery owner"),
         ("shipping", "fn rebase_local_current_after_exact_successor(",
          "browser_writer_locks_absent(&active)",

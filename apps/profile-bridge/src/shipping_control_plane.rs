@@ -513,6 +513,13 @@ where
                 },
             }
         };
+        // A syntactically valid but contradictory 2xx reply can also follow
+        // a real Release. Record the exact command before any network effect
+        // and retire it only after the response passes the full proof below.
+        self.cursor
+            .as_mut()
+            .ok_or(ShippingControlPlaneError::InvalidResponse)?
+            .pending_release = Some(request.clone());
         let (response, retried) =
             match self.command(&cursor.tenant_id, &cursor.profile_id, &request) {
                 Ok(response) => (response, replaying),
@@ -522,10 +529,6 @@ where
                     | ShippingControlPlaneError::InvalidResponse,
                 ) => {
                     // Retain the identity even if the bounded replay fails.
-                    self.cursor
-                        .as_mut()
-                        .ok_or(ShippingControlPlaneError::InvalidResponse)?
-                        .pending_release = Some(request.clone());
                     (
                         self.command(&cursor.tenant_id, &cursor.profile_id, &request)?,
                         true,
@@ -2674,6 +2677,42 @@ mod tests {
             Err(ShippingControlPlaneError::InvalidResponse)
         );
         assert!(foreign.cursor.is_some());
+
+        // A contradictory first 200 is not permission to mint a second
+        // Release. The next explicit recovery must replay the original key.
+        let (mut inconsistent, inconsistent_lease) = coordinator(CoordinatorStatusDto::Idle)?;
+        let reply = inconsistent
+            .transport
+            .responses
+            .pop_front()
+            .ok_or("missing reply")?;
+        let mut valid: CoordinatorResponseDto = serde_json::from_slice(reply.body())?;
+        let mut invalid = valid.clone();
+        invalid.projection.status = CoordinatorStatusDto::Active;
+        inconsistent
+            .transport
+            .responses
+            .push_back(MachineHttpResponse::new(200, serde_json::to_vec(&invalid)?));
+        assert_eq!(
+            inconsistent.close_confirmed_save(&inconsistent_lease),
+            Err(ShippingControlPlaneError::InvalidResponse)
+        );
+        assert_eq!(
+            inconsistent.heartbeat_lease(&inconsistent_lease),
+            Err(ShippingControlPlaneError::InvalidResponse)
+        );
+        valid.replayed = true;
+        inconsistent
+            .transport
+            .responses
+            .push_back(MachineHttpResponse::new(200, serde_json::to_vec(&valid)?));
+        inconsistent.close_confirmed_save(&inconsistent_lease)?;
+        assert!(inconsistent.cursor.is_none());
+        assert_eq!(inconsistent.transport.requests.len(), 2);
+        assert_eq!(
+            inconsistent.transport.requests[0],
+            inconsistent.transport.requests[1]
+        );
 
         let (mut refused, refused_lease) = coordinator(CoordinatorStatusDto::Idle)?;
         refused.transport.responses.clear();

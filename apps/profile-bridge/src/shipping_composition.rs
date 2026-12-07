@@ -1901,7 +1901,14 @@ mod windows {
             let mut upload = WindowsSignedGenerationObjectPut::from_system().map_err(|_| ())?;
             #[cfg(test)]
             let publication = publish_with_scoped_test_ack_loss(
-                intent, root, base, candidate, encrypted, lease, transport, &mut upload,
+                intent,
+                root,
+                base,
+                candidate,
+                encrypted,
+                lease,
+                transport,
+                &mut upload,
             );
             #[cfg(not(test))]
             let publication = publish_closed_streamed_successor(

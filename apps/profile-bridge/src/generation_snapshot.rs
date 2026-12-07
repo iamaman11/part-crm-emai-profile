@@ -159,7 +159,9 @@ pub(crate) struct ClosedProfileEncryptedStream {
     container_bytes: u64,
 }
 
-fn pending_object_path(workspace: &GenerationWorkspace) -> Result<PathBuf, GenerationSnapshotError> {
+fn pending_object_path(
+    workspace: &GenerationWorkspace,
+) -> Result<PathBuf, GenerationSnapshotError> {
     Ok(workspace
         .path()
         .parent()

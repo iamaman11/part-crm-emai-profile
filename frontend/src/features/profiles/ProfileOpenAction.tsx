@@ -42,8 +42,10 @@ export function ProfileOpenAction({
   const reasonId = useId();
   const [request, setRequest] = useState<'idle' | 'waiting'>('idle');
   const openInProgress = useRef(false);
-  const openable = profile.status === 'DRAFT' || profile.status === 'READY';
-  const canCheckSave = openable || ['IN_USE', 'DIRTY_LOCAL', 'SYNCING'].includes(profile.status);
+  // Lifecycle observations are not local browser admission. A new explicit
+  // request during an active Save must reach the same native owner.
+  const openable = ['DRAFT', 'READY', 'IN_USE', 'SYNCING'].includes(profile.status);
+  const canCheckSave = openable || profile.status === 'DIRTY_LOCAL';
   const unavailable = observation.accessLost ? 'Profile access is no longer available.'
     : !actorId ? 'Organization access is unavailable.'
     : !profile.canOperate ? 'Operator permission is required.'
@@ -64,15 +66,17 @@ export function ProfileOpenAction({
     }
   }, [unavailable, observation.cloudCopyUpdated, retry]);
 
-  const open = () => {
-    // No asynchronous preflight: the protocol dispatch remains in the actual
-    // click and must use this exact row's tenant, actor and profile version.
-    if (openInProgress.current || unavailable !== null || !actorId
-      || (profile.status !== 'DRAFT' && profile.status !== 'READY')) return;
+  const open = (repeat = false) => {
+    // Only an explicit second gesture bypasses the CRM observation window.
+    // The native per-profile admission and authenticated CURRENT decide
+    // whether to reopen, join the active owner, or refuse a foreign writer.
+    if ((!repeat && openInProgress.current) || unavailable !== null || !actorId || !openable) return;
+    const intentStatus = profile.status === 'DRAFT'
+      || (profile.status !== 'READY' && profile.activeGenerationId === null) ? 'DRAFT' : 'READY';
     openInProgress.current = true;
     onError(null);
     try {
-      dispatchOpen(tenantId, actorId, profile.profileId, profile.version, profile.status);
+      dispatchOpen(tenantId, actorId, profile.profileId, profile.version, intentStatus);
       // Protocol handoff is not a witness of BrowserReady, Close or cloud Saved.
       setRequest('waiting');
       observation.start();
@@ -91,10 +95,19 @@ export function ProfileOpenAction({
         disabled={unavailable !== null || pending}
         aria-describedby={unavailable ? reasonId : undefined}
         title={unavailable ?? 'Open with installed Profile Bridge'}
-        onClick={open}
+        onClick={() => open()}
       >
         {retry ? 'Retry opening' : 'Open browser'}
       </button>
+      {pending && <button
+        type="button"
+        className="secondary"
+        aria-label={`Open ${profile.displayName} again on this computer`}
+        title="Request another Open; Profile Bridge checks the actual native owner"
+        onClick={() => open(true)}
+      >
+        Open again
+      </button>}
       {(!compact || manualCheck || observation.requiresDiagnostics) && <button
         type="button"
         className="secondary"
