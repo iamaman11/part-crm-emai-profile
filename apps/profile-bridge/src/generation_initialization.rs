@@ -1119,6 +1119,8 @@ mod tests {
         use profile_platform_primitives::TenantScope;
         struct VerifiedTransport {
             operations: Vec<&'static str>,
+            fail_commit: bool,
+            commit_descriptors: Vec<(String, String, u64)>,
         }
         impl MachineHttpPort for VerifiedTransport {
             type Error = ();
@@ -1155,9 +1157,20 @@ mod tests {
                     Request::Commit {
                         generation_id,
                         expected_profile_version,
+                        metadata_digest,
+                        container_digest,
+                        container_bytes,
                         ..
                     } => {
                         self.operations.push("commit");
+                        self.commit_descriptors.push((
+                            metadata_digest,
+                            container_digest,
+                            container_bytes,
+                        ));
+                        if std::mem::take(&mut self.fail_commit) {
+                            return Ok(MachineHttpResponse::new(503, Vec::new()));
+                        }
                         serde_json::json!({
                             "generationId": generation_id,
                             "profileVersion": expected_profile_version + 1,
@@ -1192,73 +1205,130 @@ mod tests {
             }
         }
 
-        let intent = InitialProfileOpen::parse(
-            "profilebridge://open/v2/tenant_draft_sync/actor_draft_sync/profile_draft_sync/1/DRAFT",
-        )?;
-        let actor = ActorContext::new(
-            TenantScope::new(intent.tenant_id.clone()),
-            intent.actor_id.clone(),
-            CorrelationId::parse("corr_draft_sync")?,
-        );
-        let device = DeviceId::parse("device_draft_sync")?;
-        let path = std::env::temp_dir().join(format!(
-            "bridge-sync-success-{}-{}",
-            std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
-        ));
-        let root = MaterializationRoot::open_or_create(&path)?;
-        let local_id = GenerationId::parse("generation_local_draft_sync")?;
-        let workspace =
-            root.create_profile_current(&intent.tenant_id, &intent.profile_id, &local_id, 1)?;
-        std::fs::create_dir(workspace.path().join("user_data"))?;
-        std::fs::write(
-            workspace.path().join("user_data/cookies.sqlite"),
-            b"persistent-cookie-data",
-        )?;
-        std::fs::write(workspace.path().join("camoufox-config.json"), b"{}")?;
-        std::fs::write(
-            workspace.path().join(".local-unsynced"),
-            b"local-unsynced-v2",
-        )?;
-        let mut transport = VerifiedTransport {
-            operations: Vec::new(),
-        };
-        let mut boundaries = Vec::new();
-        sync_closed_local_draft(
-            &intent,
-            &actor,
-            &device,
-            &root,
-            &fixture_initial_writer(),
-            &mut transport,
-            &mut NoUpload,
-            &mut |boundary| {
-                boundaries.push(boundary);
-                Ok(())
-            },
-        )?;
-        assert_eq!(
-            boundaries,
-            [
-                ClosedSnapshotBoundary::Sealed,
-                ClosedSnapshotBoundary::PublicationFinished,
-            ]
-        );
-        assert_eq!(
-            transport.operations,
-            ["prepare", "seal", "verify-upload", "commit"]
-        );
-        let confirmed = root.open_profile_current(&intent.tenant_id, &intent.profile_id)?;
-        assert_eq!(confirmed.path(), workspace.path());
-        assert_eq!(confirmed.base_generation_id(), Some(&local_id));
-        assert_eq!(confirmed.profile_version(), 2);
-        assert!(confirmed.pending_sync().is_none());
-        assert!(!confirmed.path().join(".local-unsynced").exists());
-        assert_eq!(
-            std::fs::read(confirmed.path().join("user_data/cookies.sqlite"))?,
-            b"persistent-cookie-data",
-        );
-        std::fs::remove_dir_all(path)?;
+        for fail_commit in [false, true] {
+            let intent = InitialProfileOpen::parse(
+                "profilebridge://open/v2/tenant_draft_sync/actor_draft_sync/profile_draft_sync/1/DRAFT",
+            )?;
+            let actor = ActorContext::new(
+                TenantScope::new(intent.tenant_id.clone()),
+                intent.actor_id.clone(),
+                CorrelationId::parse("corr_draft_sync")?,
+            );
+            let device = DeviceId::parse("device_draft_sync")?;
+            let path = std::env::temp_dir().join(format!(
+                "bridge-sync-success-{}-{}",
+                std::process::id(),
+                SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+            ));
+            let root = MaterializationRoot::open_or_create(&path)?;
+            let local_id = GenerationId::parse("generation_local_draft_sync")?;
+            let workspace =
+                root.create_profile_current(&intent.tenant_id, &intent.profile_id, &local_id, 1)?;
+            std::fs::create_dir(workspace.path().join("user_data"))?;
+            std::fs::write(
+                workspace.path().join("user_data/cookies.sqlite"),
+                b"persistent-cookie-data",
+            )?;
+            std::fs::write(workspace.path().join("camoufox-config.json"), b"{}")?;
+            std::fs::write(
+                workspace.path().join(".local-unsynced"),
+                b"local-unsynced-v2",
+            )?;
+            let mut transport = VerifiedTransport {
+                operations: Vec::new(),
+                fail_commit,
+                commit_descriptors: Vec::new(),
+            };
+            let mut boundaries = Vec::new();
+            let first = sync_closed_local_draft(
+                &intent,
+                &actor,
+                &device,
+                &root,
+                &fixture_initial_writer(),
+                &mut transport,
+                &mut NoUpload,
+                &mut |boundary| {
+                    boundaries.push(boundary);
+                    Ok(())
+                },
+            );
+            assert_eq!(
+                boundaries,
+                [
+                    ClosedSnapshotBoundary::Sealed,
+                    ClosedSnapshotBoundary::PublicationFinished,
+                ]
+            );
+            assert_eq!(
+                transport.operations,
+                ["prepare", "seal", "verify-upload", "commit"]
+            );
+            let spool = workspace
+                .path()
+                .parent()
+                .ok_or("profile workspace has no parent")?
+                .join(".profile-platform.pending-object.bpgc");
+            if fail_commit {
+                assert!(matches!(first, Err(InitialProfileError::Commit)));
+                let pending = root.open_profile_current(&intent.tenant_id, &intent.profile_id)?;
+                assert!(pending.pending_sync().is_some());
+                assert!(spool.is_file());
+                std::fs::write(
+                    pending.path().join("user_data/cookies.sqlite"),
+                    b"new user edits",
+                )?;
+                // A new materialization owner must reopen the same immutable object.
+                let restarted = MaterializationRoot::open_or_create(&path)?;
+                transport.operations.clear();
+                boundaries.clear();
+                let recovered = sync_closed_local_draft(
+                    &intent,
+                    &actor,
+                    &device,
+                    &restarted,
+                    &fixture_initial_writer(),
+                    &mut transport,
+                    &mut NoUpload,
+                    &mut |boundary| {
+                        boundaries.push(boundary);
+                        Ok(())
+                    },
+                )?;
+                assert_eq!(recovered, ClosedSaveProgress::NewerLocalEdits);
+                assert_eq!(transport.operations, ["verify-upload", "commit"]);
+                assert_eq!(transport.commit_descriptors.len(), 2);
+                assert_eq!(
+                    transport.commit_descriptors[0],
+                    transport.commit_descriptors[1]
+                );
+                assert_eq!(
+                    boundaries,
+                    [
+                        ClosedSnapshotBoundary::Sealed,
+                        ClosedSnapshotBoundary::PublicationFinished,
+                    ]
+                );
+            } else {
+                assert_eq!(first?, ClosedSaveProgress::CurrentConfirmed);
+            }
+            let confirmed = root.open_profile_current(&intent.tenant_id, &intent.profile_id)?;
+            assert_eq!(confirmed.path(), workspace.path());
+            assert_eq!(confirmed.base_generation_id(), Some(&local_id));
+            assert_eq!(confirmed.profile_version(), 2);
+            assert!(confirmed.pending_sync().is_none());
+            assert_eq!(confirmed.path().join(".local-unsynced").exists(), fail_commit);
+            assert!(!spool.exists());
+            assert_eq!(
+                std::fs::read(confirmed.path().join("user_data/cookies.sqlite"))?,
+                if fail_commit {
+                    b"new user edits".as_slice()
+                } else {
+                    b"persistent-cookie-data".as_slice()
+                },
+            );
+            std::fs::remove_dir_all(path)?;
+        }
         Ok(())
     }
 
