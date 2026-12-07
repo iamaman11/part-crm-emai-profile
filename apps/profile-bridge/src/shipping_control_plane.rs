@@ -2741,10 +2741,8 @@ mod tests {
         renewed.epoch = Some(closing_lease.epoch());
         renewed.projection.status = CoordinatorStatusDto::Active;
         renewed.projection.next_epoch = 8;
-        renewed.projection.active_session_id =
-            Some(closing_lease.session_id().as_str().to_owned());
-        renewed.projection.active_device_id =
-            Some(closing_lease.device_id().as_str().to_owned());
+        renewed.projection.active_session_id = Some(closing_lease.session_id().as_str().to_owned());
+        renewed.projection.active_device_id = Some(closing_lease.device_id().as_str().to_owned());
         renewed.projection.active_epoch = Some(closing_lease.epoch());
         renewed.projection.idle_expires_at_ms = Some(60_000);
         renewed.projection.hard_expires_at_ms = Some(900_000);

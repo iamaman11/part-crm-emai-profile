@@ -477,6 +477,13 @@ impl ClosedSaveProgress {
     }
 }
 
+/// Exact local/network boundary shared by DRAFT and READY Save ownership.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClosedSnapshotBoundary {
+    Sealed,
+    PublicationFinished,
+}
+
 /// Retryable first Sync of a CLOSED local DRAFT. This is deliberately not
 /// part of browser Open/Close, and uses the existing generation-initialization
 /// Prepare -> Seal -> signed R2 PUT -> verified D1 Commit contract unchanged.
@@ -484,6 +491,7 @@ impl ClosedSaveProgress {
 /// The stable local folder is never copied into another browser generation,
 /// deleted or overwritten. A rejected/uncertain server effect leaves dirty
 /// evidence intact; no speculative N+2 is generated.
+#[allow(clippy::too_many_arguments)]
 pub fn sync_closed_local_draft<T: MachineHttpPort, U: SignedGenerationObjectStreamPutPort>(
     intent: &InitialProfileOpen,
     actor: &ActorContext,
@@ -492,6 +500,7 @@ pub fn sync_closed_local_draft<T: MachineHttpPort, U: SignedGenerationObjectStre
     writer_authority: &InitialGenerationWriter,
     transport: &mut T,
     uploader: &mut U,
+    handoff: &mut impl FnMut(ClosedSnapshotBoundary) -> Result<(), InitialProfileError>,
 ) -> Result<ClosedSaveProgress, InitialProfileError> {
     use crate::browser_execution::browser_writer_locks_absent;
     use std::fs;
@@ -660,49 +669,57 @@ pub fn sync_closed_local_draft<T: MachineHttpPort, U: SignedGenerationObjectStre
     let (encrypted, pending) = encrypted?;
     released?;
 
-    let metadata_digest = hex(&encrypted.metadata_digest());
-    let container_digest = hex(&encrypted.container_digest());
-    let container_bytes = encrypted.container_bytes();
-    let descriptor = Request::UploadCapability {
-        writer: writer_authority.clone(),
-        generation_id: generation.as_str().to_owned(),
-        expected_profile_version: intent.expected_version,
-        metadata_digest: metadata_digest.clone(),
-        container_digest: container_digest.clone(),
-        container_bytes,
-    };
-    let authorization: BridgeGenerationUploadCapabilityResponse =
-        decode(post(transport, &path, &descriptor)?)?;
-    if let GenerationUploadAuthorization::UploadRequired(capability) =
-        decode_upload_authorization::<core::convert::Infallible>(authorization)
-            .map_err(|_| InitialProfileError::Upload)?
-    {
-        let mut sealed_file = encrypted
-            .verified_file()
-            .map_err(|_| InitialProfileError::Upload)?;
-        uploader
-            .put_verified_stream(&capability, &mut sealed_file)
-            .map_err(|_| InitialProfileError::Upload)?;
-    }
-    // Worker re-verifies exact R2 BPGC descriptor before its atomic D1 CAS.
-    let receipt: InitialGenerationCommitted = decode(post(
-        transport,
-        &path,
-        &Request::Commit {
+    handoff(ClosedSnapshotBoundary::Sealed)?;
+    let publication = (|| {
+        let metadata_digest = hex(&encrypted.metadata_digest());
+        let container_digest = hex(&encrypted.container_digest());
+        let container_bytes = encrypted.container_bytes();
+        let descriptor = Request::UploadCapability {
             writer: writer_authority.clone(),
             generation_id: generation.as_str().to_owned(),
             expected_profile_version: intent.expected_version,
-            metadata_digest,
-            container_digest,
+            metadata_digest: metadata_digest.clone(),
+            container_digest: container_digest.clone(),
             container_bytes,
-        },
-    )?)
-    .map_err(|_| InitialProfileError::Commit)?;
-    if receipt.generation_id != generation.as_str()
-        || receipt.profile_version != intent.expected_version + 1
-    {
-        return Err(InitialProfileError::Commit);
-    }
+        };
+        let authorization: BridgeGenerationUploadCapabilityResponse =
+            decode(post(transport, &path, &descriptor)?)?;
+        if let GenerationUploadAuthorization::UploadRequired(capability) =
+            decode_upload_authorization::<core::convert::Infallible>(authorization)
+                .map_err(|_| InitialProfileError::Upload)?
+        {
+            let mut sealed_file = encrypted
+                .verified_file()
+                .map_err(|_| InitialProfileError::Upload)?;
+            uploader
+                .put_verified_stream(&capability, &mut sealed_file)
+                .map_err(|_| InitialProfileError::Upload)?;
+        }
+        // Worker re-verifies exact R2 BPGC descriptor before its atomic D1 CAS.
+        let receipt: InitialGenerationCommitted = decode(post(
+            transport,
+            &path,
+            &Request::Commit {
+                writer: writer_authority.clone(),
+                generation_id: generation.as_str().to_owned(),
+                expected_profile_version: intent.expected_version,
+                metadata_digest,
+                container_digest,
+                container_bytes,
+            },
+        )?)
+        .map_err(|_| InitialProfileError::Commit)?;
+        if receipt.generation_id != generation.as_str()
+            || receipt.profile_version != intent.expected_version + 1
+        {
+            return Err(InitialProfileError::Commit);
+        }
+        Ok(())
+    })();
+    // Even an unknown publication must stop accepting native reopens and
+    // join any browser already admitted before local recovery can inspect it.
+    handoff(ClosedSnapshotBoundary::PublicationFinished)?;
+    publication?;
 
     // Commit was confirmed, but another browser may already have reopened.
     // A busy writer means recovery of local receipt is pending, never Saved.
@@ -1044,6 +1061,7 @@ mod tests {
                 &fixture_initial_writer(),
                 transport,
                 uploader,
+                &mut |_| Ok(()),
             )
         };
         assert_eq!(
@@ -1120,7 +1138,8 @@ mod tests {
                 &root,
                 &fixture_initial_writer(),
                 &mut NoTransport,
-                &mut NoUpload
+                &mut NoUpload,
+                &mut |_| Ok(()),
             ),
             Err(InitialProfileError::Authorization)
         );
@@ -1242,6 +1261,7 @@ mod tests {
         let mut transport = VerifiedTransport {
             operations: Vec::new(),
         };
+        let mut boundaries = Vec::new();
         sync_closed_local_draft(
             &intent,
             &actor,
@@ -1250,7 +1270,18 @@ mod tests {
             &fixture_initial_writer(),
             &mut transport,
             &mut NoUpload,
+            &mut |boundary| {
+                boundaries.push(boundary);
+                Ok(())
+            },
         )?;
+        assert_eq!(
+            boundaries,
+            [
+                ClosedSnapshotBoundary::Sealed,
+                ClosedSnapshotBoundary::PublicationFinished,
+            ]
+        );
         assert_eq!(
             transport.operations,
             ["prepare", "seal", "verify-upload", "commit"]
@@ -2060,6 +2091,7 @@ mod tests {
             &fixture_initial_writer(),
             &mut transport,
             &mut NoUpload,
+            &mut |_| Ok(()),
         );
         assert!(result.is_err()); // The fake Worker transport deliberately refuses Prepare.
         assert_eq!(
