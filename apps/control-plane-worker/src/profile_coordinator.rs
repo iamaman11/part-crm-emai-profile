@@ -82,7 +82,16 @@ impl DurableObject for ProfileCoordinator {
     }
 
     async fn alarm(&self) -> Result<Response> {
-        if self.load_generation_commit_gate().await?.is_some() {
+        if let Some(gate) = self.load_generation_commit_gate().await? {
+            if let Some(initial) = gate.initial_commit {
+                let response = self.apply_initial_generation_commit(initial).await?;
+                // Retain the exact reservation after any uncertain or
+                // inconsistent result. Never synthesize a fresh generation.
+                if self.load_generation_commit_gate().await?.is_some() {
+                    schedule_gate_retry_alarm(&self.state).await?;
+                }
+                return response;
+            }
             schedule_gate_retry_alarm(&self.state).await?;
             return Response::ok("generation commit reserved");
         }
@@ -286,9 +295,16 @@ impl ProfileCoordinator {
     }
 
     async fn profile_initial_generation_commit(&self, request: &mut Request) -> Result<Response> {
-        use use_cases::generations::GenerationOperationError as E;
         let internal = request.json::<InitialCommitInternalRequest>().await?;
-        let (actor, authority, command) = match internal.into_domain() {
+        self.apply_initial_generation_commit(internal).await
+    }
+
+    async fn apply_initial_generation_commit(
+        &self,
+        internal: InitialCommitInternalRequest,
+    ) -> Result<Response> {
+        use use_cases::generations::GenerationOperationError as E;
+        let (actor, authority, command) = match internal.clone().into_domain() {
             Ok(value) => value,
             Err(_) => return Response::error("Invalid initial commit", 400),
         };
@@ -326,11 +342,12 @@ impl ProfileCoordinator {
                 }
             }
             None => {
-                let gate = StoredGenerationCommitGate::new(
-                    digest,
+                let mut gate = StoredGenerationCommitGate::new(
+                    digest.clone(),
                     command.generation_id(),
                     observed_at,
                 );
+                gate.initial_commit = Some(internal);
                 self.state
                     .storage()
                     .put(GENERATION_COMMIT_GATE_KEY, &gate)
@@ -338,9 +355,9 @@ impl ProfileCoordinator {
             }
         }
 
-        match execute_fenced_initial_commit(&self.env, request, &actor, &authority, &command).await {
+        match execute_fenced_initial_commit(&self.env, &actor, &authority, &command).await {
             Ok(receipt) => {
-                self.clear_generation_commit_gate().await?;
+                self.finish_initial_commit_gate(&digest, &coordinator).await?;
                 let mut response = Response::from_json(&receipt)?;
                 response.headers_mut().set("cache-control", "no-store")?;
                 Ok(response)
@@ -350,13 +367,34 @@ impl ProfileCoordinator {
                     error,
                     E::NotFound | E::InvalidRequest | E::VersionConflict | E::InvalidState | E::Conflict
                 ) {
-                    self.clear_generation_commit_gate().await?;
+                    self.finish_initial_commit_gate(&digest, &coordinator).await?;
                 } else {
                     schedule_gate_retry_alarm(&self.state).await?;
                 }
                 initial_generation_failure(&actor, error)
             }
         }
+    }
+
+    async fn finish_initial_commit_gate(
+        &self,
+        digest: &str,
+        coordinator: &ProfileCoordinatorState,
+    ) -> Result<()> {
+        // A delayed exact replay may finish after another request has
+        // already resolved its reservation. Never delete a different gate.
+        if self.load_generation_commit_gate().await?.is_some_and(|gate| {
+            gate.initial_commit.is_some() && gate.authority_digest == digest
+        }) {
+            self.clear_generation_commit_gate().await?;
+            let deadline = coordinator.active_lease().map(|lease| {
+                lease.idle_expires_at().min(lease.hard_expires_at())
+            });
+            // An alarm may be the recovery caller; restore the normal
+            // lease deadline even if it is already due.
+            schedule_alarm(&self.state, deadline).await?;
+        }
+        Ok(())
     }
 
     async fn profile_generation_successor(&self, request: &mut Request) -> Result<Response> {
@@ -507,6 +545,10 @@ struct StoredGenerationCommitGate {
     authority_digest: String,
     generation_id: String,
     authorized_at_ms: u64,
+    // Existing successor/job reservations need no initial command payload.
+    // The DRAFT reservation must retain its exact replay input across crash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    initial_commit: Option<InitialCommitInternalRequest>,
 }
 
 impl StoredGenerationCommitGate {
@@ -515,6 +557,7 @@ impl StoredGenerationCommitGate {
             authority_digest,
             generation_id: generation_id.to_owned(),
             authorized_at_ms: authorized_at.value(),
+            initial_commit: None,
         }
     }
 

@@ -122,7 +122,6 @@ async fn forward_initial_commit(
 /// Lease renewal/release/turnover cannot race this exact D1 initialization.
 pub(crate) async fn execute_fenced_initial_commit(
     env: &Env,
-    request: &Request,
     actor: &ActorContext,
     authority: &ProfileGenerationWriterAuthorityRequest,
     command: &InitialGenerationRequest,
@@ -176,8 +175,8 @@ pub(crate) async fn execute_fenced_initial_commit(
         container_digest,
         container_bytes,
     );
-    let evidence = crate::command_evidence::from_profile_initialization(
-        request, actor, &generation, &identity, false,
+    let evidence = crate::command_evidence::from_reserved_initial_commit(
+        actor, &generation, &identity,
     )
     .map_err(|_| GenerationOperationError::IntegrityFailure)?;
     let outcome = execute_initialize_generation(
