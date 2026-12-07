@@ -14,7 +14,7 @@ use application_ports::identity_governance::{
     IdentityGovernancePortError, IdentityReplayDecision, IdentityReplayReceipt,
     InvitationCreateWrite, MembershipStatusTarget, MembershipStatusWrite, OwnerTransferWrite,
 };
-use profile_platform_primitives::ActorContext;
+use profile_platform_primitives::{ActorContext, AggregateVersion, TenantScope};
 use worker::d1::D1Database;
 
 pub struct D1IdentityGovernanceApplicationRepository {
@@ -35,6 +35,13 @@ impl D1IdentityGovernanceApplicationRepository {
             idempotency: D1IdempotencyRepository::new(idempotency_database),
             device_bindings: D1DeviceBindingGovernanceRepository::new(device_binding_database),
         }
+    }
+
+    pub async fn active_tenant_version(
+        &self,
+        scope: &TenantScope,
+    ) -> worker::Result<Option<AggregateVersion>> {
+        self.governed.active_tenant_version(scope).await
     }
 }
 

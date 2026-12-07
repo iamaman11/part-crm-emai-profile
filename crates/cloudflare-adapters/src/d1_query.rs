@@ -365,7 +365,7 @@ impl MemberReadModelPort for D1QueryRepository {
         let result = query!(
             &self.database,
             r#"
-            SELECT member.actor_id, member.role, member.status
+            SELECT member.actor_id, member.role, member.status, member.version
             FROM memberships AS member
             WHERE member.tenant_id = ?
               AND member.actor_id > ?
@@ -464,6 +464,7 @@ struct MemberRow {
     actor_id: String,
     role: String,
     status: String,
+    version: i64,
 }
 
 #[derive(Deserialize)]
@@ -716,7 +717,8 @@ fn map_member_row(row: MemberRow) -> Result<MemberReadProjection, QueryPortError
         ActorId::parse(row.actor_id).map_err(|_| integrity_error())?,
         membership_role(&row.role)?,
         membership_status(&row.status)?,
-    ))
+    )
+    .with_version(aggregate_version(row.version)?))
 }
 
 fn map_mailbox_row(row: MailboxRow) -> Result<MailboxReadProjection, QueryPortError> {

@@ -1222,9 +1222,7 @@
         "additionalProperties": false,
         "required": [
           "invitationId",
-          "invitedContactHmac",
-          "expiresAtMs",
-          "expectedTenantVersion"
+          "expiresAtMs"
         ],
         "properties": {
           "invitationId": {
@@ -1235,6 +1233,11 @@
             "minLength": 16,
             "maxLength": 256,
             "pattern": "^[A-Za-z0-9_-]+$"
+          },
+          "invitedEmail": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 320
           },
           "expiresAtMs": {
             "type": "integer",
@@ -1248,10 +1251,6 @@
       "InvitationAcceptRequest": {
         "type": "object",
         "additionalProperties": false,
-        "required": [
-          "identityId",
-          "actorId"
-        ],
         "properties": {
           "identityId": {
             "$ref": "#/components/schemas/OpaqueId"

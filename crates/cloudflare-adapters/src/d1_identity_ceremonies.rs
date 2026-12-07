@@ -25,6 +25,7 @@ pub struct D1IdentityCeremonyApplicationRepository {
     idempotency: D1IdempotencyRepository,
     invitation_acceptance: D1InvitationAcceptanceRepository,
     verified_identity: VerifiedExternalIdentity,
+    invitation_contact_proofs: Vec<String>,
 }
 
 impl D1IdentityCeremonyApplicationRepository {
@@ -42,11 +43,17 @@ impl D1IdentityCeremonyApplicationRepository {
                 invitation_acceptance_database,
             ),
             verified_identity,
+            invitation_contact_proofs: Vec::new(),
         }
     }
 
     fn snapshot_matches(&self, snapshot: &VerifiedIdentitySnapshot) -> bool {
         snapshot_matches(&self.verified_identity, snapshot)
+    }
+
+    pub fn with_invitation_contact_proofs(mut self, proofs: Vec<String>) -> Self {
+        self.invitation_contact_proofs = proofs;
+        self
     }
 }
 
@@ -155,6 +162,20 @@ impl IdentityCeremonyApplicationPort for D1IdentityCeremonyApplicationRepository
         write: &InvitationAcceptWrite,
     ) -> Result<(), IdentityGovernancePortError> {
         if !self.snapshot_matches(context.identity()) {
+            return Err(IdentityGovernancePortError::new(
+                IdentityGovernancePortErrorClass::NotFound,
+            ));
+        }
+        if !self
+            .invitation_acceptance
+            .matches_contact(
+                context.scope(),
+                write.invitation_id(),
+                &self.invitation_contact_proofs,
+            )
+            .await
+            .map_err(map_identity_dependency_error)?
+        {
             return Err(IdentityGovernancePortError::new(
                 IdentityGovernancePortErrorClass::NotFound,
             ));

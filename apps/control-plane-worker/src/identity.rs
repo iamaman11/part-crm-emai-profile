@@ -5,6 +5,7 @@ use crate::access_session::{
 use crate::command_evidence;
 use crate::composition::{identity_ceremony_application, identity_governance_application};
 use application_ports::identity_ceremonies::VerifiedIdentitySnapshot;
+use client_domain::{ContactKind, ContactNormalizationVersion, normalize_contact_value};
 use control_plane_contract::RouteClass;
 use control_plane_contract::public_api::OwnerBootstrapRequest;
 use identity_access_domain::lifecycle::InitialOwnerPolicy;
@@ -23,9 +24,41 @@ use use_cases_identity::identity_governance::{
     IdentityGovernanceOperationError, IdentityMutationOutcome, authorize_identity_governance,
     execute_invitation_create, execute_membership_status, execute_owner_transfer,
 };
-use worker::{Env, Error, Request, Response, Result};
+use worker::{Date, Env, Error, Request, Response, Result};
 
 const INITIAL_OWNER_EMAIL_VAR: &str = "INITIAL_OWNER_EMAIL";
+const INVITATION_MAX_LIFETIME_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
+fn normalize_invitation_email(email: &str) -> Option<String> {
+    normalize_contact_value(ContactKind::Email, ContactNormalizationVersion::V1, email).ok()?;
+    let (local, domain) = email.trim().split_once('@')?;
+    // Domain names are case-insensitive. Do not equate distinct mailbox local parts.
+    Some(format!("{local}@{}", domain.to_ascii_lowercase()))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn invitation_contact_proofs(
+    env: &Env,
+    tenant: &TenantId,
+    invitation: &InvitationId,
+    email: &str,
+) -> Result<Vec<String>> {
+    crate::composition::client_contact_protection(env)?
+        .invitation_contact_proofs(tenant, invitation, email)
+        .map_err(|_| Error::RustError("invitation contact verification unavailable".to_owned()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn invitation_contact_proofs(
+    _env: &Env,
+    _tenant: &TenantId,
+    _invitation: &InvitationId,
+    _email: &str,
+) -> Result<Vec<String>> {
+    Err(Error::RustError(
+        "invitation contact verification unavailable".to_owned(),
+    ))
+}
 
 pub(crate) fn initial_owner_policy(env: &Env) -> InitialOwnerPolicy {
     let contact = env
@@ -209,22 +242,82 @@ async fn create_invitation(request: &mut Request, env: &Env, tenant_id: &str) ->
         Ok(value) => value,
         Err(_) => return invalid_request(actor.actor().correlation_id().as_str()),
     };
-    let expected_tenant_version = match AggregateVersion::new(body.expected_tenant_version) {
-        Ok(value) => value,
-        Err(_) => return invalid_request(actor.actor().correlation_id().as_str()),
-    };
-    let evidence = match command_evidence::from_request(request, actor.actor(), &body) {
-        Ok(value) => value,
-        Err(_) => return invalid_request(actor.actor().correlation_id().as_str()),
-    };
+    let correlation_id = actor.actor().correlation_id().as_str();
+    let context = actor.actor();
     let application = identity_governance_application(env)?;
+    let managed = body.invited_email.is_some();
+    let contact_proof = match (
+        body.invited_email.as_deref(),
+        body.invited_contact_hmac.as_deref(),
+    ) {
+        (Some(email), None) => {
+            let now = Date::now().as_millis();
+            if body.expires_at_ms <= now || body.expires_at_ms > now + INVITATION_MAX_LIFETIME_MS {
+                return invalid_request(correlation_id);
+            }
+            let Some(email) = normalize_invitation_email(email) else {
+                return invalid_request(correlation_id);
+            };
+            let Some(proof) = invitation_contact_proofs(
+                env,
+                context.tenant_scope().tenant_id(),
+                &invitation_id,
+                &email,
+            )?
+            .into_iter()
+            .next() else {
+                return problem(
+                    correlation_id,
+                    503,
+                    "invitation_proof_unavailable",
+                    "Invitation verification unavailable",
+                );
+            };
+            proof
+        }
+        (None, Some(proof)) => proof.to_owned(),
+        _ => return invalid_request(correlation_id),
+    };
+    let expected_tenant_version = match body.expected_tenant_version {
+        Some(value) => match AggregateVersion::new(value) {
+            Ok(value) => value,
+            Err(_) => return invalid_request(correlation_id),
+        },
+        None if managed => match application
+            .active_tenant_version(context.tenant_scope())
+            .await?
+        {
+            Some(version) => version,
+            None => return neutral_not_found(correlation_id),
+        },
+        None => return invalid_request(correlation_id),
+    };
+    let evidence = if managed {
+        // Persist a fingerprint of a keyed proof, never a plain email digest.
+        command_evidence::from_request(
+            request,
+            context,
+            &(
+                invitation_id.as_str(),
+                &contact_proof,
+                body.expires_at_ms,
+                body.expected_tenant_version,
+            ),
+        )
+    } else {
+        command_evidence::from_request(request, context, &body)
+    };
+    let evidence = match evidence {
+        Ok(value) => value,
+        Err(_) => return invalid_request(correlation_id),
+    };
     match execute_invitation_create(
         actor.actor(),
         role,
         &application,
         ExecuteInvitationCreateCommand::new(
             invitation_id,
-            body.invited_contact_hmac,
+            contact_proof,
             UnixMillis::new(body.expires_at_ms),
             expected_tenant_version,
             evidence,
@@ -251,15 +344,36 @@ async fn accept_invitation(
         Ok(value) => value,
         Err(_) => return invalid_request(correlation_id),
     };
+    if body.identity_id.is_some() != body.actor_id.is_some() {
+        return invalid_request(correlation_id);
+    }
     let invitation_id = match InvitationId::parse(invitation_id) {
         Ok(value) => value,
         Err(_) => return invalid_request(correlation_id),
     };
-    let identity_id = match IdentityId::parse(body.identity_id.clone()) {
+    let Some(email) = verified
+        .identity()
+        .contact_hint()
+        .and_then(normalize_invitation_email)
+    else {
+        return neutral_not_found(correlation_id);
+    };
+    let tenant = verified.scope().tenant_id();
+    let proofs = invitation_contact_proofs(env, tenant, &invitation_id, &email)?;
+    let binding = [tenant.as_str(), verified.identity().subject()];
+    let identity_id = match IdentityId::parse(
+        body.identity_id
+            .clone()
+            .unwrap_or_else(|| bootstrap_identifier("identity", &binding)),
+    ) {
         Ok(value) => value,
         Err(_) => return invalid_request(correlation_id),
     };
-    let actor_id = match ActorId::parse(body.actor_id.clone()) {
+    let actor_id = match ActorId::parse(
+        body.actor_id
+            .clone()
+            .unwrap_or_else(|| bootstrap_identifier("actor", &binding)),
+    ) {
         Ok(value) => value,
         Err(_) => return invalid_request(correlation_id),
     };
@@ -276,7 +390,8 @@ async fn accept_invitation(
         verified.identity().subject(),
         verified.identity().contact_hint().map(str::to_owned),
     );
-    let application = identity_ceremony_application(env, verified.identity().clone())?;
+    let application = identity_ceremony_application(env, verified.identity().clone())?
+        .with_invitation_contact_proofs(proofs);
     match execute_invitation_accept(
         verified.scope().clone(),
         verified.correlation_id().clone(),
@@ -415,16 +530,22 @@ struct OwnerTransferRequest {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct InvitationCreateRequest {
     invitation_id: String,
-    invited_contact_hmac: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    invited_contact_hmac: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    invited_email: Option<String>,
     expires_at_ms: u64,
-    expected_tenant_version: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected_tenant_version: Option<u64>,
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct InvitationAcceptRequest {
-    identity_id: String,
-    actor_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    identity_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    actor_id: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -437,6 +558,19 @@ struct MembershipStatusRequest {
 #[cfg(test)]
 mod tests {
     use super::{InvitationCreateRequest, MembershipStatusRequest, MutationReceipt};
+
+    #[test]
+    fn invitation_contact_normalizes_domain_and_preserves_mailbox_identity() {
+        assert_eq!(
+            super::normalize_invitation_email(" Person@EXAMPLE.test ").as_deref(),
+            Some("Person@example.test")
+        );
+        assert_ne!(
+            super::normalize_invitation_email("Person@example.test"),
+            super::normalize_invitation_email("person@example.test")
+        );
+        assert!(super::normalize_invitation_email("person @example.test").is_none());
+    }
 
     #[test]
     fn setup_identifiers_are_stable_target_bound_and_unambiguous() {

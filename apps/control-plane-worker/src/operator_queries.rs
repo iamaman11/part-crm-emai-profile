@@ -38,17 +38,19 @@ pub async fn dispatch(route: RouteClass, request: &Request, env: &Env) -> Result
     };
     let profile_directory = matches!(route, RouteClass::ProfileCollectionApi)
         && matches!(client_scope_for_profile_route(&segments), Ok(None));
-    let (page, filter) = match page_request(request, profile_directory) {
-        Ok(value) => value,
-        Err(()) => {
-            return problem(
-                actor.actor().correlation_id().as_str(),
-                400,
-                "invalid_request",
-                "Invalid Request",
-            );
-        }
-    };
+    let member_directory = matches!(route, RouteClass::MembershipCollectionApi);
+    let (page, filter, member_versions) =
+        match page_request(request, profile_directory, member_directory) {
+            Ok(value) => value,
+            Err(()) => {
+                return problem(
+                    actor.actor().correlation_id().as_str(),
+                    400,
+                    "invalid_request",
+                    "Invalid Request",
+                );
+            }
+        };
     let repository = query_repository(env)?;
 
     match route {
@@ -122,6 +124,11 @@ pub async fn dispatch(route: RouteClass, request: &Request, env: &Env) -> Result
                             actor_id: member.actor_id().as_str().to_owned(),
                             role: membership_role(member.role()).to_owned(),
                             status: membership_status(member.status()).to_owned(),
+                            version: if member_versions {
+                                member.version().map(|version| version.value())
+                            } else {
+                                None
+                            },
                         })
                         .collect(),
                     next_cursor: page.next_cursor().map(|value| value.as_str().to_owned()),
@@ -165,12 +172,14 @@ fn client_scope_for_profile_route(segments: &[&str]) -> Result<Option<ClientId>,
 fn page_request(
     request: &Request,
     profile_directory: bool,
-) -> Result<(QueryPageRequest, ProfileDirectoryFilter), ()> {
+    member_directory: bool,
+) -> Result<(QueryPageRequest, ProfileDirectoryFilter, bool), ()> {
     let url = request.url().map_err(|_| ())?;
     let mut limit = DEFAULT_PAGE_SIZE;
     let mut cursor = None;
     let mut search = None;
     let mut status = None;
+    let mut member_versions = None;
     for (key, value) in url.query_pairs() {
         match key.as_ref() {
             "limit" => {
@@ -194,13 +203,20 @@ fn page_request(
                 }
                 status = Some(value.into_owned());
             }
+            "includeVersion" if member_directory && member_versions.is_none() => {
+                member_versions = Some(value.parse::<bool>().map_err(|_| ())?);
+            }
             _ => return Err(()),
         }
     }
     let limit = QueryPageSize::new(limit).map_err(|_| ())?;
     let status = ProfileDirectoryStatus::parse(status.as_deref()).map_err(|_| ())?;
     let filter = ProfileDirectoryFilter::new(search.as_deref(), status).map_err(|_| ())?;
-    Ok((QueryPageRequest::new(limit, cursor), filter))
+    Ok((
+        QueryPageRequest::new(limit, cursor),
+        filter,
+        member_versions.unwrap_or(false),
+    ))
 }
 
 fn client_visibility_failure(

@@ -5,7 +5,7 @@ use crate::d1_identity_acl::{
     ProfileGrantValue, ProfileRenameMutation,
 };
 use client_domain::ProfileClientAssignment;
-use profile_platform_primitives::{ActorContext, AggregateVersion};
+use profile_platform_primitives::{ActorContext, AggregateVersion, TenantScope};
 use worker::d1::{D1Database, D1Result};
 use worker::{Error, Result, query};
 
@@ -99,6 +99,27 @@ impl D1GovernedCommandRepository {
     #[must_use]
     pub const fn new(database: D1Database) -> Self {
         Self { database }
+    }
+
+    pub async fn active_tenant_version(
+        &self,
+        scope: &TenantScope,
+    ) -> Result<Option<AggregateVersion>> {
+        let version = query!(
+            &self.database,
+            "SELECT version FROM tenants WHERE tenant_id=? AND status='ACTIVE'",
+            scope.tenant_id().as_str()
+        )?
+        .first::<i64>(Some("version"))
+        .await?;
+        version
+            .map(|value| {
+                let value = u64::try_from(value)
+                    .map_err(|_| Error::RustError("invalid active tenant version".to_owned()))?;
+                AggregateVersion::new(value)
+                    .map_err(|_| Error::RustError("invalid active tenant version".to_owned()))
+            })
+            .transpose()
     }
 
     pub async fn transfer_owner(

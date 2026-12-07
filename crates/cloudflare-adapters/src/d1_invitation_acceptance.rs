@@ -1,6 +1,6 @@
 use crate::access_identity::VerifiedExternalIdentity;
 use crate::d1_identity_acl::{MutationEnvelope, VerifiedBootstrapContext};
-use profile_platform_primitives::{CorrelationId, IdentityId, InvitationId};
+use profile_platform_primitives::{CorrelationId, IdentityId, InvitationId, TenantScope};
 use worker::d1::{D1Database, D1Result};
 use worker::{Error, Result, query};
 
@@ -8,19 +8,26 @@ const IDENTITY_CREATE: &str = r#"
 INSERT INTO identities (
     identity_id, access_subject, verified_contact_hint, created_at_ms
 ) VALUES (?, ?, ?, ?)
+ON CONFLICT(access_subject) DO NOTHING
 "#;
 
 const MEMBERSHIP_CREATE: &str = r#"
 INSERT INTO memberships (
     tenant_id, actor_id, identity_id, role, status, version,
     created_at_ms, updated_at_ms
-) VALUES (?, ?, ?, 'MEMBER', 'ACTIVE', 1, ?, ?)
+) VALUES (?, ?, (SELECT identity_id FROM identities WHERE access_subject=?), 'MEMBER', 'ACTIVE', 1, ?, ?)
 "#;
 
 const ACCEPTANCE_CREATE: &str = r#"
 INSERT INTO invitation_acceptances (
     tenant_id, invitation_id, identity_id, actor_id, accepted_at_ms
-) VALUES (?, ?, ?, ?, ?)
+) VALUES (?, ?, (SELECT identity_id FROM identities WHERE access_subject=?), ?, ?)
+"#;
+
+const MATCH_INVITATION_CONTACT: &str = r#"
+SELECT 1 AS contact_matches FROM invitations
+WHERE tenant_id=? AND invitation_id=?
+  AND invited_contact_hmac IN (SELECT value FROM json_each(?))
 "#;
 
 const IDEMPOTENCY_CREATE: &str = r#"
@@ -60,6 +67,28 @@ impl D1InvitationAcceptanceRepository {
         Self { database }
     }
 
+    pub async fn matches_contact(
+        &self,
+        scope: &TenantScope,
+        invitation: &InvitationId,
+        proofs: &[String],
+    ) -> Result<bool> {
+        if proofs.is_empty() {
+            return Ok(false);
+        }
+        let proofs_json = serde_json::to_string(proofs)?;
+        Ok(query!(
+            &self.database,
+            MATCH_INVITATION_CONTACT,
+            scope.tenant_id().as_str(),
+            invitation.as_str(),
+            proofs_json.as_str()
+        )?
+        .first::<i32>(Some("contact_matches"))
+        .await?
+        .is_some())
+    }
+
     pub async fn accept(
         &self,
         context: &VerifiedBootstrapContext,
@@ -85,7 +114,7 @@ impl D1InvitationAcceptanceRepository {
                 MEMBERSHIP_CREATE,
                 tenant_id,
                 actor_id,
-                mutation.identity_id.as_str(),
+                identity.subject(),
                 now,
                 now
             )?,
@@ -94,7 +123,7 @@ impl D1InvitationAcceptanceRepository {
                 ACCEPTANCE_CREATE,
                 tenant_id,
                 mutation.invitation_id.as_str(),
-                mutation.identity_id.as_str(),
+                identity.subject(),
                 actor_id,
                 now
             )?,

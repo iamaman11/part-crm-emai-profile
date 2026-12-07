@@ -32,7 +32,7 @@ export function transferOwner(
 
 export function createInvitation(
   tenantId: string,
-  input: { invitationId: string; invitedContactHmac: string; expiresAtMs: number; expectedTenantVersion: number },
+  input: { invitationId: string; invitedEmail: string; expiresAtMs: number },
   idempotencyKey: string,
 ) {
   return createTenantInvitationOperation({
@@ -45,13 +45,12 @@ export function createInvitation(
 export function acceptInvitation(
   tenantId: string,
   invitationId: string,
-  input: { identityId: string; actorId: string },
   idempotencyKey: string,
 ) {
   return acceptTenantInvitationOperation({
     tenantId,
     invitationId,
-    body: input,
+    body: {},
     idempotencyKey,
   });
 }
@@ -65,6 +64,7 @@ export function listMembers(
   return listMembersOperation({
     tenantId,
     limit,
+    includeVersion: true,
     ...(cursor === null || cursor === undefined ? {} : { cursor }),
     ...(signal === undefined ? {} : { signal }),
   });

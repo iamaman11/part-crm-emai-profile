@@ -10,13 +10,14 @@ use client_domain::{
 };
 use core::fmt;
 use hmac::{Hmac, KeyInit as HmacKeyInit, Mac};
-use profile_platform_primitives::{ContactPointId, TenantId};
+use profile_platform_primitives::{ContactPointId, InvitationId, TenantId};
 use sha2::Sha256;
 use zeroize::{Zeroize, Zeroizing};
 
 const NONCE_LENGTH: usize = 24;
 const ENCRYPTION_KDF_DOMAIN: &[u8] = b"client-contact-encryption-key\0v1\0";
 const LOOKUP_KDF_DOMAIN: &[u8] = b"client-contact-lookup-key\0v1\0";
+const INVITATION_CONTACT_KDF_DOMAIN: &[u8] = b"identity-invitation-contact-key\0v1\0";
 const AEAD_AAD_DOMAIN: &[u8] = b"client-contact-display-aead\0v1\0";
 
 type HmacSha256 = Hmac<Sha256>;
@@ -260,6 +261,31 @@ impl<N> RustCryptoContactProtection<N> {
             .lookup_keys
             .iter()
             .map(|root| derive_lookup_token(root, tenant_id, hmac_input))
+            .collect()
+    }
+
+    /// Proofs are ordered with the active key first. Retained lookup keys can
+    /// verify outstanding invitations after a key rotation.
+    pub fn invitation_contact_proofs(
+        &self,
+        tenant: &TenantId,
+        invitation: &InvitationId,
+        contact: &str,
+    ) -> Result<Vec<String>, ContactCryptoError> {
+        self.keyring
+            .lookup_keys
+            .iter()
+            .map(|root| {
+                let version = root.version().value();
+                let key =
+                    derive_tenant_key(&root.bytes, INVITATION_CONTACT_KDF_DOMAIN, tenant, version)?;
+                let digest = hmac_sha256(
+                    key.as_slice(),
+                    &[invitation.as_str().as_bytes(), b"\0", contact.as_bytes()],
+                )?;
+                let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+                Ok(format!("invite_v1_{version}_{hex}"))
+            })
             .collect()
     }
 
@@ -613,6 +639,36 @@ mod tests {
         assert_eq!(candidates[0].key_version().value(), 3);
         assert_eq!(candidates[1].key_version().value(), 2);
         assert_ne!(candidates[0].bytes(), candidates[1].bytes());
+        Ok(())
+    }
+
+    #[test]
+    fn invitation_proof_binds_contact_tenant_and_invitation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let protection = protection()?;
+        let tenant = TenantId::parse("tenant_01JCRYPTOA")?;
+        let other_tenant = TenantId::parse("tenant_01JCRYPTOB")?;
+        let invite = profile_platform_primitives::InvitationId::parse("invitation_01JCRYPTOA")?;
+        let other_invite =
+            profile_platform_primitives::InvitationId::parse("invitation_01JCRYPTOB")?;
+        let email = "person@example.test";
+        let other_email = "other@example.test";
+        let proofs = protection.invitation_contact_proofs(&tenant, &invite, email)?;
+        assert_eq!(proofs.len(), 2);
+        assert!(proofs[0].starts_with("invite_v1_3_"));
+        assert!(proofs[1].starts_with("invite_v1_2_"));
+        assert_ne!(
+            proofs,
+            protection.invitation_contact_proofs(&tenant, &invite, other_email)?
+        );
+        assert_ne!(
+            proofs,
+            protection.invitation_contact_proofs(&other_tenant, &invite, email)?
+        );
+        assert_ne!(
+            proofs,
+            protection.invitation_contact_proofs(&tenant, &other_invite, email)?
+        );
         Ok(())
     }
 

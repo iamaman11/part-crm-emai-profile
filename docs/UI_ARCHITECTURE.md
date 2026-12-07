@@ -105,6 +105,12 @@ read correspondence.
 
 - user/member search and filters are first-class for tenant administration;
 - invitation lifecycle and expiry;
+- владелец вводит email и получает ссылку для передачи получателю. Worker
+  сохраняет привязанное к организации и приглашению подтверждение, а при
+  принятии сверяет подтверждённый Cloudflare Access email. Получателю не нужны
+  Actor ID, Identity ID или версия организации. Старые приглашения без
+  серверного подтверждения выпускаются заново. Политика допуска Cloudflare
+  Access управляется отдельно;
 - единственный active owner и explicit owner-transfer ceremony;
 - grants grouped by user и resource;
 - revoke preview показывает affected active sessions;
