@@ -1,5 +1,5 @@
 //! The sole normal Windows browser Open owner: local folder + native Camoufox.
-//! Cloud authorization/CURRENT/R2 belong to synchronization, not this path.
+//! Shipping composition supplies confirmed CURRENT; this owner rechecks it under the native writer.
 #![forbid(unsafe_code)]
 
 use crate::generation_initialization::{InitialProfileOpen, InitialProfileStatus};
@@ -112,6 +112,16 @@ fn local_generation(intent: &InitialProfileOpen) -> Result<GenerationId, LocalOp
     let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
     GenerationId::parse(format!("generation_{hex}"))
         .map_err(|_| LocalOpenError::InvalidLocalWorkspace)
+}
+
+pub(crate) fn matches_open_current(
+    workspace: &crate::local_profile::GenerationWorkspace,
+    generation: &GenerationId,
+) -> bool {
+    workspace.base_generation_id() == Some(generation)
+        || workspace
+            .pending_sync()
+            .is_some_and(|pending| pending.candidate_generation_id() == generation)
 }
 
 fn admit_existing_workspace(
@@ -1084,6 +1094,7 @@ pub(crate) fn open_with_before_launch(
         device,
         runtime_root,
         before_launch,
+        None,
         |_| {},
     )
 }
@@ -1100,6 +1111,7 @@ pub(crate) fn open_with_before_launch_and_after_close(
     device: &DeviceId,
     runtime_root: &Path,
     before_launch: Option<BeforeLaunch>,
+    expected_current: Option<&GenerationId>,
     after_close: impl FnOnce(Result<(), LocalOpenError>),
 ) -> Result<(), LocalOpenError> {
     let local_started = Instant::now();
@@ -1119,6 +1131,7 @@ pub(crate) fn open_with_before_launch_and_after_close(
         before_launch,
         workspace,
         local_started,
+        expected_current,
     );
     after_close(result);
     result
@@ -1132,6 +1145,7 @@ fn open_under_profile_admission(
     before_launch: Option<BeforeLaunch>,
     workspace: crate::local_profile::GenerationWorkspace,
     local_started: Instant,
+    expected_current: Option<&GenerationId>,
 ) -> Result<(), LocalOpenError> {
     let epoch = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1159,6 +1173,12 @@ fn open_under_profile_admission(
             return Err(error);
         }
     };
+    if expected_current.is_some_and(|generation| !matches_open_current(&workspace, generation)) {
+        writer
+            .release()
+            .map_err(|_| LocalOpenError::InvalidLocalWorkspace)?;
+        return Err(LocalOpenError::StaleLocalWorkspace);
+    }
     // Rust owns the native Firefox file-access proof before any
     // identity materialization or browser launch.
     if !matches!(
@@ -2608,6 +2628,7 @@ sys.stderr.flush()
             &intent,
             &device,
             directory.path(),
+            None,
             None,
             |open_result| {
                 assert_eq!(open_result, Err(LocalOpenError::RuntimeUnavailable));

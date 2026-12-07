@@ -1,5 +1,6 @@
 use crate::local_profile::{
     GenerationInventory, GenerationWorkspace, LocalProfileError, MaterializationRoot,
+    QuiescentProfileCurrentGuard,
 };
 use profile_platform_primitives::{GenerationId, ProfileId, TenantId};
 use sha2::{Digest, Sha256};
@@ -621,12 +622,13 @@ pub(crate) fn materialize_workspace_snapshot_streaming_with_pre_publish(
         source,
         expected,
         None,
+        None,
         before_publish,
     )
 }
 
 /// Publish one completely verified decrypted CURRENT through the same BPGW
-/// streaming reader and staging owner. Never replace an existing local folder.
+/// streaming reader and staging owner. Replace only an explicitly observed clean older copy.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn materialize_profile_current_snapshot_streaming_with_pre_publish(
     root: &MaterializationRoot,
@@ -636,6 +638,7 @@ pub(crate) fn materialize_profile_current_snapshot_streaming_with_pre_publish(
     profile_version: u64,
     source: &mut impl Read,
     expected: StreamedWorkspaceSnapshot,
+    replace_clean: Option<&GenerationWorkspace>,
     before_publish: impl FnMut(&GenerationWorkspace) -> Result<(), GenerationSnapshotError>,
 ) -> Result<GenerationWorkspace, GenerationSnapshotError> {
     materialize_workspace_snapshot_streaming_to(
@@ -646,6 +649,7 @@ pub(crate) fn materialize_profile_current_snapshot_streaming_with_pre_publish(
         source,
         expected,
         Some(profile_version),
+        replace_clean,
         before_publish,
     )
 }
@@ -659,6 +663,7 @@ fn materialize_workspace_snapshot_streaming_to(
     source: &mut impl Read,
     expected: StreamedWorkspaceSnapshot,
     profile_version: Option<u64>,
+    replace_clean: Option<&GenerationWorkspace>,
     mut before_publish: impl FnMut(&GenerationWorkspace) -> Result<(), GenerationSnapshotError>,
 ) -> Result<GenerationWorkspace, GenerationSnapshotError> {
     if profile_version == Some(0) {
@@ -673,6 +678,11 @@ fn materialize_workspace_snapshot_streaming_to(
         root.open_generation(tenant_id, profile_id, generation_id)
     };
     match existing {
+        Ok(current)
+            if replace_clean.is_some_and(|old| same_current_marker(old, &current))
+                && profile_version.is_some_and(|version| {
+                    clean_current_refresh_eligible(&current, generation_id, version)
+                }) => {}
         Ok(_) => return Err(GenerationSnapshotError::TargetAlreadyExists),
         Err(LocalProfileError::Io(std::io::ErrorKind::NotFound)) => {}
         Err(error) => return Err(GenerationSnapshotError::Local(error)),
@@ -689,6 +699,7 @@ fn materialize_workspace_snapshot_streaming_to(
         source,
         expected,
         profile_version,
+        replace_clean,
         &mut before_publish,
     );
     if result.is_err() {
@@ -708,6 +719,7 @@ fn materialize_stream_into_staging(
     source: &mut impl Read,
     expected: StreamedWorkspaceSnapshot,
     profile_version: Option<u64>,
+    replace_clean: Option<&GenerationWorkspace>,
     before_publish: &mut impl FnMut(&GenerationWorkspace) -> Result<(), GenerationSnapshotError>,
 ) -> Result<GenerationWorkspace, GenerationSnapshotError> {
     let mut total = 0_u64;
@@ -801,7 +813,7 @@ fn materialize_stream_into_staging(
     verify_streamed_workspace(&staging, &entries)?;
     before_publish(&staging)?;
 
-    // The one no-replace atomic publication boundary for streamed Restore.
+    // The one publication boundary for verified streamed Restore.
     let workspace = publish_verified_staging(
         root,
         staging,
@@ -810,6 +822,7 @@ fn materialize_stream_into_staging(
         profile,
         generation,
         profile_version,
+        replace_clean,
     )?;
     verify_streamed_workspace(&workspace, &entries)?;
     Ok(workspace)
@@ -878,6 +891,33 @@ fn read_stream_piece(
     Ok(())
 }
 
+fn same_current_marker(left: &GenerationWorkspace, right: &GenerationWorkspace) -> bool {
+    left.path() == right.path()
+        && left.generation_id() == right.generation_id()
+        && left.base_generation_id() == right.base_generation_id()
+        && left.profile_version() == right.profile_version()
+        && left.pending_sync() == right.pending_sync()
+}
+
+pub(crate) fn clean_current_refresh_eligible(
+    workspace: &GenerationWorkspace,
+    generation: &GenerationId,
+    version: u64,
+) -> bool {
+    workspace.base_generation_id() == Some(workspace.generation_id())
+        && workspace.generation_id() != generation
+        && workspace.profile_version() < version
+        && workspace.pending_sync().is_none()
+        && [".local-unsynced", ".profile-platform.lock"]
+            .iter()
+            .all(|name| {
+                matches!(
+                    fs::symlink_metadata(workspace.path().join(name)),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                )
+            })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn publish_verified_staging(
     root: &MaterializationRoot,
@@ -887,9 +927,33 @@ fn publish_verified_staging(
     profile: &ProfileId,
     generation: &GenerationId,
     profile_version: Option<u64>,
+    replace_clean: Option<&GenerationWorkspace>,
 ) -> Result<GenerationWorkspace, GenerationSnapshotError> {
-    // Both destinations use the existing MaterializationRoot path admission.
-    // A local CURRENT is never deleted, repaired or overwritten by Restore.
+    // The fully verified staging tree already exists. Recheck the old marker
+    // under the same native quiescence admission used for local copy eviction.
+    let _guard = replace_clean
+        .map(QuiescentProfileCurrentGuard::acquire)
+        .transpose()?;
+    let _retired = if let Some(old) = replace_clean {
+        let current = root.open_profile_current(tenant, profile)?;
+        if !same_current_marker(old, &current)
+            || !profile_version.is_some_and(|version| {
+                clean_current_refresh_eligible(&current, generation, version)
+            })
+        {
+            return Err(GenerationSnapshotError::SourceChanged);
+        }
+        current.metadata_total_bytes()?;
+        // Detach only a clean cache, never a dirty or pending generation.
+        // The temporary directory is not a fallback or browser launch target.
+        let retired = tempfile::tempdir_in(root.path()).map_err(LocalProfileError::from)?;
+        fs::rename(current.path(), retired.path().join("obsolete"))
+            .map_err(LocalProfileError::from)?;
+        Some(retired)
+    } else {
+        None
+    };
+    // Publish the verified tree at the existing stable path, without overwrite.
     let final_path = match profile_version {
         Some(_) => root.prepare_profile_current_path(tenant, profile),
         None => root.prepare_generation_path(tenant, profile, generation),
@@ -1153,6 +1217,7 @@ mod tests {
             9,
             &mut snapshot.as_slice(),
             verified_stream_proof(&snapshot),
+            None,
             |_| Ok(()),
         )?;
         assert!(saved.path().ends_with("current"));
@@ -1177,6 +1242,7 @@ mod tests {
             9,
             &mut snapshot.as_slice(),
             verified_stream_proof(&snapshot),
+            None,
             |_| Ok(()),
         );
         assert!(matches!(
@@ -1218,6 +1284,7 @@ mod tests {
                 plaintext_bytes: snapshot.len() as u64,
                 plaintext_digest: sha2::Sha256::digest(&snapshot).into(),
             },
+            None,
             |_| Ok(()),
         )?;
         assert_eq!(restored.base_generation_id(), Some(&cloud_id));

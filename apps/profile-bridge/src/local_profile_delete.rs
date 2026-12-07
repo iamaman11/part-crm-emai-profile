@@ -121,9 +121,22 @@ pub fn confirm_ready_local_copy<T: MachineHttpPort>(
     intent: &ReadyLocalCopyEviction,
     transport: &mut T,
 ) -> Result<GenerationId, TerminalDeleteError> {
+    let (generation, version) =
+        read_ready_current(&intent.tenant_id, &intent.profile_id, transport)?;
+    if version != intent.expected_ready_version {
+        return Err(TerminalDeleteError::AuthorizationUnconfirmed);
+    }
+    Ok(generation)
+}
+
+pub(crate) fn read_ready_current<T: MachineHttpPort>(
+    tenant: &TenantId,
+    profile: &ProfileId,
+    transport: &mut T,
+) -> Result<(GenerationId, u64), TerminalDeleteError> {
     let path = BRIDGE_PROFILE_LOCAL_COPY_READBACK_PATH_TEMPLATE
-        .replace("{tenantId}", intent.tenant_id.as_str())
-        .replace("{profileId}", intent.profile_id.as_str());
+        .replace("{tenantId}", tenant.as_str())
+        .replace("{profileId}", profile.as_str());
     let epoch = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| TerminalDeleteError::AuthorizationUnconfirmed)?
@@ -139,13 +152,12 @@ pub fn confirm_ready_local_copy<T: MachineHttpPort>(
     }
     let confirmed: BridgeReadyLocalCopyReadback = serde_json::from_slice(response.body())
         .map_err(|_| TerminalDeleteError::AuthorizationUnconfirmed)?;
-    if confirmed.profile_id != intent.profile_id.as_str()
-        || confirmed.profile_version != intent.expected_ready_version
-    {
+    if confirmed.profile_id != profile.as_str() || confirmed.profile_version == 0 {
         return Err(TerminalDeleteError::AuthorizationUnconfirmed);
     }
-    GenerationId::parse(confirmed.generation_id)
-        .map_err(|_| TerminalDeleteError::AuthorizationUnconfirmed)
+    let generation = GenerationId::parse(confirmed.generation_id)
+        .map_err(|_| TerminalDeleteError::AuthorizationUnconfirmed)?;
+    Ok((generation, confirmed.profile_version))
 }
 
 pub fn cleanup_clean_ready_current(

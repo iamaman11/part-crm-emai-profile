@@ -152,9 +152,9 @@ async fn dispatch_bridge(
         .replace("{tenantId}", tenant_value)
         .replace("{profileId}", profile_value);
     if request.method() == Method::Get && request.path() == ready_path {
-        if role != MembershipRole::TenantOwner {
-            return neutral_not_found(actor.correlation_id().as_str());
-        }
+        // Read-only CURRENT selection is also needed by assigned operators.
+        // The existing device execution readiness check below still authorizes
+        // the exact actor, device, profile and verified generation.
         let application = crate::composition::profile_application(env)?;
         let profile =
             match use_cases::profiles::get_visible_profile(&actor, role, &application, &profile_id)
@@ -175,6 +175,9 @@ async fn dispatch_bridge(
             Ok(Some(value)) => value,
             _ => return neutral_not_found(actor.correlation_id().as_str()),
         };
+        if profile.active_generation_id() != Some(reference.generation_id()) {
+            return neutral_not_found(actor.correlation_id().as_str());
+        }
         let target = DeviceJobTarget::new(
             actor.tenant_scope().tenant_id().clone(),
             machine.device_id().clone(),

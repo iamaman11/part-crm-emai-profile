@@ -180,7 +180,7 @@ mod windows {
         AuthoritativeGenerationMaterializationError, AuthoritativeGenerationPreWriteError,
         ensure_authoritative_current_with_cold_evidence, prove_cold_current_restore,
         reconcile_closed_draft_with_confirmed_current,
-        reconcile_closed_ready_with_confirmed_current,
+        reconcile_closed_ready_with_confirmed_current, refresh_authoritative_current,
     };
     use crate::dirty_generation::{GenerationWriteAdmissionPort, closed_current_candidate_id};
     use crate::generation_initialization::{
@@ -2870,8 +2870,7 @@ mod windows {
     pub fn run_initial(
         intent: &crate::generation_initialization::InitialProfileOpen,
     ) -> Result<(), ShippingCompositionError> {
-        // The CRM web page already supplied the selected profile. Opening the
-        // browser is a local filesystem/process operation; Sync remains separate.
+        // The CRM URI selects a profile, not authoritative cloud bytes.
         if recover_delivery_before_open()? {
             return Ok(());
         }
@@ -2887,80 +2886,119 @@ mod windows {
         let root = MaterializationRoot::open_or_create(&config.materialization_root)
             .map_err(|_| ShippingCompositionError::Configuration)?;
 
-        // Cloud Save is admitted only by the post-Close callback below.
-        // Ordinary local Open never runs Sync before Camouhost launch.
-        let open_local = || {
-            crate::local_browser_open::open_with_before_launch_and_after_close(
-                &root,
-                intent,
-                binding.device_id(),
-                delivery.runtime_root(),
-                delivery_health_before_launch(delivery.pending_health_confirmation()),
-                |open_result| {
-                    // Firefox has already released its native writer.
-                    // Sync acquires a separate per-profile cloud admission;
-                    // this MUST NOT block a new local Open during offline or
-                    // slow network operations. A conflicting browser writer
-                    // prevents snapshot/seal or local receipt updates, and
-                    // the original .local-unsynced data survives unchanged.
-                    if native_close_admits_automatic_sync(&open_result) {
-                        if let Err(error) = run_closed_sync(intent) {
-                            eprintln!(
-                                "BRIDGE_CLOUD_SYNC_UNCONFIRMED;error={error:?};NEXT_SAFE_STEP=PRESERVE_LOCAL_BYTES"
-                            );
-                        }
-                    }
-                },
-            )
+        let mut effective = intent.clone();
+        let initial = match root.open_profile_current(&intent.tenant_id, &intent.profile_id) {
+            Ok(workspace) => Some(workspace),
+            Err(LocalProfileError::Io(std::io::ErrorKind::NotFound)) => None,
+            Err(_) => return Err(ShippingCompositionError::RestoreUnavailable),
         };
-        // Existing local CURRENT is opened locally. Only a missing READY
-        // workspace may cross the cloud Restore boundary; never Sync before Open.
-        let result = match open_local() {
-            Err(crate::local_browser_open::LocalOpenError::RestoreRequired) => {
-                // Only a missing READY local folder crosses the cloud boundary.
-                let device = binding.device_id().clone();
-                let application = WindowsDeviceApplication::from_system(
-                    config.control_plane_origin.clone(),
-                    binding.clone(),
-                )
-                .map_err(|_| ShippingCompositionError::RestoreUnavailable)?;
+        let expected_current = if intent.status == InitialProfileStatus::Ready
+            || initial
+                .as_ref()
+                .is_some_and(|workspace| workspace.base_generation_id().is_some())
+        {
+            let application = WindowsDeviceApplication::from_system(
+                config.control_plane_origin.clone(),
+                binding.clone(),
+            )
+            .map_err(|_| ShippingCompositionError::RestoreUnavailable)?;
+            let mut transport = application.transport();
+            let (generation, version) = crate::local_profile_delete::read_ready_current(
+                &intent.tenant_id,
+                &intent.profile_id,
+                &mut transport,
+            )
+            .map_err(|_| ShippingCompositionError::RestoreUnavailable)?;
+            effective.status = InitialProfileStatus::Ready;
+            effective.expected_version = version;
+            if !initial.as_ref().is_some_and(|workspace| {
+                crate::local_browser_open::matches_open_current(workspace, &generation)
+            }) {
                 let mut remote =
                     ControlPlaneCoordinator::for_local_current_restore(application.transport());
-                let selected = remote
-                    .download_capability(&intent.tenant_id, &intent.profile_id)
-                    .map_err(|_| ShippingCompositionError::RestoreUnavailable)?;
                 let reader = WindowsSignedGenerationObjectGet::from_system()
                     .map_err(|_| ShippingCompositionError::RestoreUnavailable)?;
                 let mut downloader = VerifiedGenerationObjectStreamDownloader::new(reader);
                 let epoch = now()?.value();
-                let cold_evidence = ensure_authoritative_current_with_cold_evidence(
-                    &root,
+                if let Some(workspace) = initial.as_ref() {
+                    if !crate::generation_snapshot::clean_current_refresh_eligible(
+                        workspace,
+                        &generation,
+                        version,
+                    ) {
+                        return Err(ShippingCompositionError::SyncVersionConflict);
+                    }
+                    refresh_authoritative_current(
+                        &root,
+                        &intent.tenant_id,
+                        &intent.profile_id,
+                        &generation,
+                        version,
+                        binding.device_id(),
+                        epoch,
+                        &mut remote,
+                        &mut downloader,
+                    )
+                    .map_err(|_| ShippingCompositionError::RestoreUnavailable)?;
+                } else {
+                    let cold_evidence = ensure_authoritative_current_with_cold_evidence(
+                        &root,
+                        &intent.tenant_id,
+                        &intent.profile_id,
+                        &generation,
+                        version,
+                        binding.device_id(),
+                        epoch,
+                        &mut remote,
+                        &mut downloader,
+                    )
+                    .map_err(|_| ShippingCompositionError::RestoreUnavailable)?;
+                    if let Some((digest, prelude)) = cold_evidence {
+                        try_admit_retirement_after_cold_restore(
+                            &effective,
+                            &binding,
+                            &config.control_plane_origin,
+                            &generation,
+                            version,
+                            digest,
+                            &prelude,
+                        );
+                    }
+                }
+                // A concurrent remote Save may have advanced CURRENT during the GET.
+                let observed = crate::local_profile_delete::read_ready_current(
                     &intent.tenant_id,
                     &intent.profile_id,
-                    selected.generation_id(),
-                    intent.expected_version,
-                    &device,
-                    epoch,
-                    &mut remote,
-                    &mut downloader,
+                    &mut transport,
                 )
                 .map_err(|_| ShippingCompositionError::RestoreUnavailable)?;
-                if let Some((digest, prelude)) = cold_evidence {
-                    try_admit_retirement_after_cold_restore(
-                        intent,
-                        &binding,
-                        &config.control_plane_origin,
-                        selected.generation_id(),
-                        intent.expected_version,
-                        digest,
-                        &prelude,
-                    );
+                if observed != (generation.clone(), version) {
+                    return Err(ShippingCompositionError::SyncVersionConflict);
                 }
-                // Re-enter the same local Open with the same runtime and owners.
-                open_local()
             }
-            result => result,
+            Some(generation)
+        } else {
+            None
         };
+        let result = crate::local_browser_open::open_with_before_launch_and_after_close(
+            &root,
+            &effective,
+            binding.device_id(),
+            delivery.runtime_root(),
+            delivery_health_before_launch(delivery.pending_health_confirmation()),
+            expected_current.as_ref(),
+            |open_result| {
+                // The native writer has been released. Only the existing closed
+                // Sync owner may publish and confirm a new cloud generation.
+                if native_close_admits_automatic_sync(&open_result) {
+                    if let Err(error) = run_closed_sync(&effective) {
+                        eprintln!(
+                            "BRIDGE_CLOUD_SYNC_UNCONFIRMED;error={error:?};NEXT_SAFE_STEP=PRESERVE_LOCAL_BYTES"
+                        );
+                    }
+                }
+            },
+        );
         result.map_err(ShippingCompositionError::LocalOpen)
     }
 
