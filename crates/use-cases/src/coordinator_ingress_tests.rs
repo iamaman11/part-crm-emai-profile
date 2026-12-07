@@ -261,6 +261,7 @@ fn missing_or_non_live_profile_stops_before_runtime() -> Result<(), Box<dyn std:
 
 struct InitialProfilePort {
     context: application_ports::generation_initialization::InitialGenerationContext,
+    forbidden_generation_calls: Cell<u32>,
 }
 
 impl application_ports::generation_initialization::InitialGenerationApplicationPort
@@ -285,7 +286,11 @@ impl application_ports::generation_initialization::InitialGenerationApplicationP
         application_ports::generations::GenerationReplayDecision,
         application_ports::generations::GenerationPortError,
     > {
-        panic!("coordinator access must not write or replay a generation")
+        self.forbidden_generation_calls
+            .set(self.forbidden_generation_calls.get() + 1);
+        Err(application_ports::generations::GenerationPortError::new(
+            application_ports::generations::GenerationPortErrorClass::InternalFailure,
+        ))
     }
 
     async fn initialize_generation(
@@ -293,7 +298,11 @@ impl application_ports::generation_initialization::InitialGenerationApplicationP
         _: &ActorContext,
         _: &application_ports::generation_initialization::InitialGenerationWrite,
     ) -> Result<(), application_ports::generations::GenerationPortError> {
-        panic!("coordinator access must not initialize a generation")
+        self.forbidden_generation_calls
+            .set(self.forbidden_generation_calls.get() + 1);
+        Err(application_ports::generations::GenerationPortError::new(
+            application_ports::generations::GenerationPortErrorClass::InternalFailure,
+        ))
     }
 }
 
@@ -317,6 +326,7 @@ fn machine_draft_access_requires_operate_and_no_active_generation()
             version: AggregateVersion::INITIAL,
             active_generation_id: None,
         },
+        forbidden_generation_calls: Cell::new(0),
     };
     assert_eq!(
         block_on(prepare_machine_coordinator_ingress(
@@ -385,6 +395,7 @@ fn machine_draft_access_requires_operate_and_no_active_generation()
         )),
         Err(CoordinatorIngressOperationError::Conflict)
     );
+    assert_eq!(port.forbidden_generation_calls.get(), 0);
     Ok(())
 }
 

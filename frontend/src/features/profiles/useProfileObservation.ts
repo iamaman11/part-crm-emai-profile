@@ -284,7 +284,8 @@ export function useProfileObservation({ tenantId, profile, observeSelected = fal
     activeDeviceId: !terminal && !accessLost ? owner.activeDeviceId : null,
     lastCheckedAt: selectedIsNewer ? selectedOwner.dataUpdatedAt : latest ? query.dataUpdatedAt : null,
     feedback,
-    checking: query.isFetching || selectedOwner.isFetching,
+    // Background ownership reads never disable an explicit metadata refresh.
+    checking: query.isFetching,
     problem: query.error ? 'Status unavailable' : null,
     polling,
     cloudCopyUpdated: hasNewPointer,
