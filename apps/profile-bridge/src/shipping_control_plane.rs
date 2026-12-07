@@ -486,8 +486,20 @@ where
                 disposition,
             },
         };
-        let response = self.command(&cursor.tenant_id, &cursor.profile_id, &request)?;
-        validate_released_response(&response, &cursor, sequence, disposition)?;
+        // A lost response is not a new Release. Replay only this exact
+        // request, including its idempotency key and fenced sequence.
+        let (response, retried) = match self.command(&cursor.tenant_id, &cursor.profile_id, &request) {
+            Ok(response) => (response, false),
+            Err(
+                ShippingControlPlaneError::Transport
+                | ShippingControlPlaneError::HttpServerUncertain,
+            ) => (
+                self.command(&cursor.tenant_id, &cursor.profile_id, &request)?,
+                true,
+            ),
+            Err(error) => return Err(error),
+        };
+        validate_released_response(&response, &cursor, sequence, disposition, retried)?;
         self.cursor = None;
         Ok(())
     }
@@ -1469,6 +1481,7 @@ fn validate_released_response(
     cursor: &CoordinatorCursor,
     expected_sequence: u64,
     disposition: CoordinatorReleaseDispositionDto,
+    allow_exact_replay: bool,
 ) -> Result<(), ShippingControlPlaneError> {
     let expected_status = match disposition {
         CoordinatorReleaseDispositionDto::Clean => CoordinatorStatusDto::Idle,
@@ -1476,7 +1489,7 @@ fn validate_released_response(
         CoordinatorReleaseDispositionDto::Uncertain => CoordinatorStatusDto::Uncertain,
     };
     if response.outcome != CoordinatorOutcomeDto::Released
-        || response.replayed
+        || (response.replayed && !allow_exact_replay)
         || response.sequence != expected_sequence
         || response.version == 0
         || response.projection.tenant_id != cursor.tenant_id.as_str()
@@ -2584,6 +2597,46 @@ mod tests {
                 ..
             }
         ));
+
+        // An unknown response must replay exactly the same request. The
+        // returned projection must still describe the confirmed release.
+        let (mut retried, retried_lease) = coordinator(CoordinatorStatusDto::Idle)?;
+        let reply = retried.transport.responses.pop_front().ok_or("missing reply")?;
+        let mut replay: CoordinatorResponseDto = serde_json::from_slice(reply.body())?;
+        replay.replayed = true;
+        retried.transport.responses.extend([
+            MachineHttpResponse::new(503, Vec::new()),
+            MachineHttpResponse::new(200, serde_json::to_vec(&replay)?),
+        ]);
+        retried.close_confirmed_save(&retried_lease)?;
+        assert!(retried.cursor.is_none());
+        assert_eq!(retried.transport.requests.len(), 2);
+        assert_eq!(retried.transport.requests[0], retried.transport.requests[1]);
+
+        // No replay may turn another writer's projection into a clean release.
+        let (mut foreign, foreign_lease) = coordinator(CoordinatorStatusDto::Idle)?;
+        foreign.transport.responses.clear();
+        replay.projection.status = CoordinatorStatusDto::Active;
+        replay.projection.active_session_id = Some("session_foreign".to_owned());
+        foreign.transport.responses.extend([
+            MachineHttpResponse::new(503, Vec::new()),
+            MachineHttpResponse::new(200, serde_json::to_vec(&replay)?),
+        ]);
+        assert_eq!(
+            foreign.close_confirmed_save(&foreign_lease),
+            Err(ShippingControlPlaneError::InvalidResponse)
+        );
+        assert!(foreign.cursor.is_some());
+
+        let (mut refused, refused_lease) = coordinator(CoordinatorStatusDto::Idle)?;
+        refused.transport.responses.clear();
+        refused.transport.responses.push_back(MachineHttpResponse::new(409, Vec::new()));
+        assert_eq!(
+            refused.close_confirmed_save(&refused_lease),
+            Err(ShippingControlPlaneError::HttpStatus)
+        );
+        assert_eq!(refused.transport.requests.len(), 1);
+        assert!(refused.cursor.is_some());
 
         let (mut cancelled, cancelled_lease) = coordinator(CoordinatorStatusDto::Idle)?;
         cancelled.close_without_browser_use(&cancelled_lease)?;
