@@ -141,6 +141,7 @@ export function ProfilesWorkspace({
   const readyLocalEvictionArm = useRef(0);
   const observation = useProfileObservation({
     tenantId,
+    observeSelected: profile !== null && profile.profileId === selectedProfileId,
     profile: profile ?? {
       profileId,
       status: 'DRAFT',
@@ -589,6 +590,7 @@ export function ProfilesWorkspace({
             <summary>Diagnostics</summary>
             <p className="muted">Browser launch, latest server observation and cloud Save are separate facts. A request alone does not mean Saved.</p>
             <p className="muted">Last checked: {observation.lastCheckedAt === null ? 'Not checked' : new Date(observation.lastCheckedAt).toLocaleTimeString()}</p>
+            {observation.activeDeviceId && <p className="muted">Cloud owner device: {observation.activeDeviceId}</p>}
             <div className="action-row">
               <button className="secondary" type="button" onClick={invokeProfileBridgeDiagnostics}>Copy diagnostics</button>
             </div>

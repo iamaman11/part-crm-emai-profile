@@ -48,6 +48,27 @@ describe('Bounded profile status observation', () => {
     vi.resetAllMocks();
   });
 
+  it('checks the selected card ownership without another metadata read or native Open', async () => {
+    vi.useFakeTimers();
+    vi.mocked(getCoordinator).mockResolvedValue(coordinator('active'));
+    function SelectedCard() {
+      const observation = useProfileObservation({ tenantId: 'tenant_test', profile, observeSelected: true });
+      return <div>{observation.ownershipLabel}<p>{observation.activeDeviceId}</p></div>;
+    }
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(<QueryClientProvider client={client}><SelectedCard /></QueryClientProvider>);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(screen.getByText('Profile reserved or in use; browser or Save may be active')).toBeTruthy();
+    expect(screen.getByText('device_test')).toBeTruthy();
+    expect(getCoordinator).toHaveBeenCalledTimes(1);
+    expect(getProfile).not.toHaveBeenCalled();
+    vi.mocked(getCoordinator).mockResolvedValue(coordinator('idle', 2));
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_100); });
+    expect(screen.getByText('Cloud ownership available at last check')).toBeTruthy();
+    expect(screen.queryByText('device_test')).toBeNull();
+    expect(getProfile).not.toHaveBeenCalled();
+  });
+
   it('lets an operator inspect unsaved changes without launching the browser', () => {
     const pending = { ...profile, status: 'DIRTY_LOCAL' as const, displayName: 'Status test', canOperate: true };
     const dispatchOpen = vi.fn();
@@ -157,6 +178,15 @@ describe('Bounded profile status observation', () => {
     expect(screen.getByText('Cloud copy updated. Final ownership release is not confirmed.')).toBeTruthy();
     const intermediateReads = vi.mocked(getProfile).mock.calls.length;
 
+    // A real browser session may remain open much longer than the initial
+    // request window; keep observing only this known held profile.
+    await act(async () => { await vi.advanceTimersByTimeAsync(180_001); });
+    expect(vi.mocked(getProfile).mock.calls.length).toBeGreaterThan(intermediateReads);
+    expect(screen.getByText('Cloud copy updated. Final ownership release is not confirmed.')).toBeTruthy();
+
+    // A manual read opens a new bounded window before testing loss of link.
+    fireEvent.click(screen.getByRole('button', { name: 'Check status' }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
     vi.mocked(getCoordinator).mockRejectedValueOnce(new Error('offline'));
     await act(async () => { await vi.advanceTimersByTimeAsync(5_100); });
     expect(vi.mocked(getProfile).mock.calls.length).toBeGreaterThan(intermediateReads);

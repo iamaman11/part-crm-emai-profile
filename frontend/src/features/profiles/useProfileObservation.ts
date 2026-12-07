@@ -19,6 +19,8 @@ interface ObservationWindow {
 interface ObservationOptions {
   readonly tenantId: string;
   readonly profile: ObservedProfile;
+  /** Only the selected profile card reads ownership before any Open. */
+  readonly observeSelected?: boolean;
   readonly onRead?: (profile: ProfileProjection) => void;
 }
 
@@ -65,17 +67,29 @@ function statusLabel(status: ProfileProjection['status']): string {
 }
 
 type Ownership = 'free' | 'held' | 'recovery' | 'unknown';
+interface OwnerObservation {
+  readonly ownership: Ownership;
+  readonly activeDeviceId: string | null;
+}
 
-function ownershipOf(snapshot: CoordinatorResponse | null, tenantId: string, profileId: string): Ownership {
+const unknownOwner: OwnerObservation = { ownership: 'unknown', activeDeviceId: null };
+
+function ownershipOf(snapshot: CoordinatorResponse | null, tenantId: string, profileId: string): OwnerObservation {
   if (!snapshot || snapshot.outcome !== 'snapshot' || !snapshot.projection
     || snapshot.version < 1 || snapshot.projection.version !== snapshot.version
     || snapshot.projection.sequence !== snapshot.sequence
-    || snapshot.projection.tenant_id !== tenantId || snapshot.projection.profile_id !== profileId) return 'unknown';
+    || snapshot.projection.tenant_id !== tenantId || snapshot.projection.profile_id !== profileId
+    || snapshot.fencing_token !== null || snapshot.epoch !== null) return unknownOwner;
   const p = snapshot.projection;
-  if (p.status === 'dirty' || p.status === 'uncertain') return 'recovery';
+  if (p.status === 'dirty' || p.status === 'uncertain') return { ownership: 'recovery', activeDeviceId: null };
   if (p.status === 'active' || p.status === 'draining'
-    || p.active_session_id || p.active_device_id || p.active_epoch || p.pending_launch_intent_id) return 'held';
-  return p.status === 'idle' ? 'free' : 'unknown';
+    || p.active_session_id || p.active_device_id || p.active_epoch || p.pending_launch_intent_id
+    || p.pending_intent_expires_at_ms || p.idle_expires_at_ms || p.hard_expires_at_ms || p.drain_deadline_ms) {
+    // Device identity is evidence of ownership, not the current browser
+    // window or whether the local CRM tab is running on that machine.
+    return { ownership: 'held', activeDeviceId: p.active_device_id ?? null };
+  }
+  return p.status === 'idle' ? { ownership: 'free', activeDeviceId: null } : unknownOwner;
 }
 
 function ownershipLabel(ownership: Ownership): string {
@@ -87,21 +101,29 @@ function ownershipLabel(ownership: Ownership): string {
   }
 }
 
+function liveProfile(status: ProfileProjection['status']): boolean {
+  return ['DRAFT', 'READY', 'IN_USE', 'DIRTY_LOCAL', 'SYNCING'].includes(status);
+}
+
+async function observeOwner(tenantId: string, profileId: string): Promise<OwnerObservation> {
+  try {
+    return ownershipOf(await getCoordinator(tenantId, profileId), tenantId, profileId);
+  } catch {
+    return unknownOwner;
+  }
+}
+
 async function observeProfile(tenantId: string, profileId: string) {
   const profile = await getProfile(tenantId, profileId);
-  let coordinator: CoordinatorResponse | null = null;
-  if (['DRAFT', 'READY', 'IN_USE', 'DIRTY_LOCAL', 'SYNCING'].includes(profile.status)) {
-    // Metadata and the lease are separate observations. A failed lease read
-    // must not erase the confirmed cloud pointer or imply an idle writer.
-    try { coordinator = await getCoordinator(tenantId, profileId); } catch { /* unknown ownership */ }
-  }
-  return { profile, ownership: ownershipOf(coordinator, tenantId, profileId) };
+  // Failure of the separate lease read never erases a confirmed cloud pointer.
+  const owner = liveProfile(profile.status) ? await observeOwner(tenantId, profileId) : unknownOwner;
+  return { profile, ...owner };
 }
 
 /** One read-only observer per actually selected profile. The native Open call
  * stays in the user click; HTTP reads never issue another native command.
  */
-export function useProfileObservation({ tenantId, profile, onRead }: ObservationOptions) {
+export function useProfileObservation({ tenantId, profile, observeSelected = false, onRead }: ObservationOptions) {
   const [window, setWindow] = useState<ObservationWindow | null>(null);
   const [expiredWindow, setExpiredWindow] = useState<ObservationWindow | null>(null);
   const target = useRef({ tenantId, profileId: profile.profileId, revision: 0 });
@@ -114,6 +136,17 @@ export function useProfileObservation({ tenantId, profile, onRead }: Observation
   const activeWindow = window?.targetRevision === target.current.revision
     && window.tenantId === tenantId && window.profileId === profile.profileId ? window : null;
 
+  // The card already has its authorized profile metadata. Do not fetch it
+  // twice just to read ownership. Only this selected card makes this read;
+  // the catalog and other rows do not fan out into N Durable Object calls.
+  const selectedOwner = useQuery({
+    queryKey: ['operator-query', tenantId, 'profile-owner', profile.profileId],
+    queryFn: () => observeOwner(tenantId, profile.profileId),
+    enabled: observeSelected && activeWindow === null && profile.version > 0 && liveProfile(profile.status),
+    retry: false,
+    refetchOnWindowFocus: 'always',
+    refetchInterval: (read) => read.state.data?.ownership === 'held' ? LATER_INTERVAL_MS : false,
+  });
   const query = useQuery({
     queryKey: ['operator-query', tenantId, 'profile-observation', profile.profileId],
     queryFn: () => observeProfile(tenantId, profile.profileId),
@@ -130,16 +163,25 @@ export function useProfileObservation({ tenantId, profile, onRead }: Observation
       const current = safeReadback(read.state.data?.profile, profile);
       if (current && (
         ['SUSPENDED', 'QUARANTINED', 'DELETING', 'DELETED'].includes(current.status)
-        || (read.state.data?.ownership === 'free' && current.activeGenerationId !== null
+        || (!error && read.state.data?.ownership === 'free' && current.activeGenerationId !== null
           && current.activeGenerationId !== activeWindow.baselineGenerationId)
       )) return false;
       const elapsed = Date.now() - activeWindow.startedAt;
-      if (elapsed >= PAUSE_AFTER_MS) return false;
+      // A confirmed live owner can outlast the initial Open observation.
+      // Keep watching that one profile; unknown/no-progress remains bounded.
+      if (elapsed >= PAUSE_AFTER_MS) {
+        return !error && current && read.state.data?.ownership === 'held' ? LATER_INTERVAL_MS : false;
+      }
       return elapsed < SLOW_AFTER_MS ? FIRST_INTERVAL_MS : LATER_INTERVAL_MS;
     },
   });
   const latest = safeReadback(query.data?.profile, profile);
-  const ownership = latest && !query.error ? query.data?.ownership ?? 'unknown' : 'unknown';
+  const selectedIsNewer = activeWindow === null && observeSelected
+    && selectedOwner.dataUpdatedAt > query.dataUpdatedAt;
+  const owner = selectedIsNewer
+    ? selectedOwner.data ?? unknownOwner
+    : latest && !query.error ? query.data ?? unknownOwner : unknownOwner;
+  const ownership = owner.ownership;
   const status = latest?.status ?? profile.status;
   // Null is an authoritative absence of CURRENT, not an absent field.
   const generationId = latest ? latest.activeGenerationId : profile.activeGenerationId;
@@ -151,7 +193,7 @@ export function useProfileObservation({ tenantId, profile, onRead }: Observation
   // A new CURRENT may be an intermediate Save of an already reopened
   // profile. The observation only settles when ownership is also available.
   const settled = hasNewPointer && ownership === 'free';
-  const paused = activeWindow !== null && expiredWindow === activeWindow && !settled;
+  const paused = activeWindow !== null && expiredWindow === activeWindow && !settled && ownership !== 'held';
   const polling = activeWindow !== null && !accessLost && !settled && !paused && !terminal;
 
   useEffect(() => {
@@ -167,12 +209,12 @@ export function useProfileObservation({ tenantId, profile, onRead }: Observation
   }, [latest]);
 
   useEffect(() => {
-    if (!activeWindow || accessLost || settled || terminal) return;
+    if (!activeWindow || accessLost || terminal || (settled && !observeSelected)) return;
     const refresh = () => {
       if (globalThis.document.visibilityState !== 'visible') return;
       // Focus and visibilitychange often arrive together. React Query owns
       // the same-key in-flight read; cancelRefetch:false joins rather than repeats.
-      if (Date.now() - activeWindow.startedAt >= PAUSE_AFTER_MS) {
+      if (!settled && Date.now() - activeWindow.startedAt >= PAUSE_AFTER_MS) {
         setWindow((current) => current === activeWindow
           ? { ...current, startedAt: Date.now() } : current);
       }
@@ -184,7 +226,7 @@ export function useProfileObservation({ tenantId, profile, onRead }: Observation
       globalThis.removeEventListener('focus', refresh);
       globalThis.document.removeEventListener('visibilitychange', refresh);
     };
-  }, [activeWindow, accessLost, settled, terminal, query.refetch]);
+  }, [activeWindow, accessLost, settled, terminal, observeSelected, query.refetch]);
 
   const start = () => {
     const baseline = latest ? latest.activeGenerationId : profile.activeGenerationId;
@@ -234,8 +276,9 @@ export function useProfileObservation({ tenantId, profile, onRead }: Observation
     cloudCopyLabel: status === 'DELETED' || status === 'DELETING'
       ? 'No available cloud copy'
       : generationId ? 'Cloud copy available' : 'Cloud copy not confirmed',
-    ownershipLabel: latest && !terminal ? ownershipLabel(ownership) : null,
-    lastCheckedAt: latest ? query.dataUpdatedAt : null,
+    ownershipLabel: !terminal && (observeSelected || latest) ? ownershipLabel(ownership) : null,
+    activeDeviceId: !terminal && !accessLost ? owner.activeDeviceId : null,
+    lastCheckedAt: selectedIsNewer ? selectedOwner.dataUpdatedAt : latest ? query.dataUpdatedAt : null,
     feedback,
     checking: query.isFetching,
     problem: query.error ? 'Status unavailable' : null,

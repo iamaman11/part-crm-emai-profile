@@ -67,7 +67,7 @@ function idleObservation(profile: Parameters<typeof useProfileObservation>[0]['p
     cloudCopyLabel: profile.activeGenerationId ? 'Cloud copy available' : 'Cloud copy not confirmed',
     lastCheckedAt: null, feedback: null, checking: false, problem: null,
     polling: false, cloudCopyUpdated: false, saveObservationComplete: false,
-    ownershipLabel: null, observing: false, requiresDiagnostics: false,
+    ownershipLabel: null, activeDeviceId: null, observing: false, requiresDiagnostics: false,
   } as ReturnType<typeof useProfileObservation>;
 }
 
