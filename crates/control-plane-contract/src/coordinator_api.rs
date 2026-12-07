@@ -33,6 +33,17 @@ pub enum CoordinatorStatusDto {
     Uncertain,
 }
 
+/// Bounded last native observation of a machine-authenticated lease.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoordinatorNativeActivityDto {
+    Opening,
+    BrowserOpen,
+    Saving,
+    Reopening,
+    BrowserOpenDuringSave,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CoordinatorOutcomeDto {
@@ -79,6 +90,8 @@ pub enum CoordinatorCommandDto {
         session_id: String,
         epoch: u64,
         fencing_token: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        native_activity: Option<CoordinatorNativeActivityDto>,
     },
     Release {
         session_id: String,
@@ -117,6 +130,8 @@ pub struct CoordinatorProjectionDto {
     pub drain_deadline_ms: Option<u64>,
     pub pending_launch_intent_id: Option<String>,
     pub pending_intent_expires_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_activity: Option<CoordinatorNativeActivityDto>,
 }
 
 #[cfg(test)]
@@ -180,6 +195,7 @@ mod tests {
                 drain_deadline_ms: None,
                 pending_launch_intent_id: None,
                 pending_intent_expires_at_ms: None,
+                native_activity: None,
             },
         })?;
         assert_eq!(response["outcome"], "launch_intent_issued");

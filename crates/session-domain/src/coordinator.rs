@@ -59,6 +59,16 @@ pub enum CoordinatorStatus {
     Uncertain,
 }
 
+/// Last authenticated observation of the native owner, never writer authority.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NativeProfileActivity {
+    Opening,
+    BrowserOpen,
+    Saving,
+    Reopening,
+    BrowserOpenDuringSave,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReleaseDisposition {
     Clean,
@@ -128,6 +138,7 @@ pub struct CoordinatorLease {
     last_heartbeat_at: UnixMillis,
     idle_expires_at: UnixMillis,
     hard_expires_at: UnixMillis,
+    native_activity: Option<NativeProfileActivity>,
 }
 
 impl CoordinatorLease {
@@ -171,6 +182,11 @@ impl CoordinatorLease {
         self.hard_expires_at
     }
 
+    #[must_use]
+    pub const fn native_activity(&self) -> Option<NativeProfileActivity> {
+        self.native_activity
+    }
+
     /// Parsed checkpoint data cannot manufacture a valid writer state.
     #[allow(clippy::too_many_arguments)]
     pub fn restored(
@@ -182,6 +198,7 @@ impl CoordinatorLease {
         last_heartbeat_at: UnixMillis,
         idle_expires_at: UnixMillis,
         hard_expires_at: UnixMillis,
+        native_activity: Option<NativeProfileActivity>,
     ) -> Result<Self, CoordinatorError> {
         if epoch == 0
             || last_heartbeat_at < claimed_at
@@ -199,6 +216,7 @@ impl CoordinatorLease {
             last_heartbeat_at,
             idle_expires_at,
             hard_expires_at,
+            native_activity,
         })
     }
 
@@ -255,6 +273,7 @@ pub enum CoordinatorCommand {
         epoch: u64,
         fencing_token: FencingToken,
         now: UnixMillis,
+        native_activity: Option<NativeProfileActivity>,
     },
     Release {
         session_id: SessionId,
@@ -668,13 +687,14 @@ impl ProfileCoordinatorState {
                 epoch,
                 fencing_token,
                 now,
-            } => self.heartbeat(session_id, *epoch, fencing_token, *now, false),
+            } => self.heartbeat(session_id, *epoch, fencing_token, *now, false, None),
             CoordinatorCommand::RenewLease {
                 session_id,
                 epoch,
                 fencing_token,
                 now,
-            } => self.heartbeat(session_id, *epoch, fencing_token, *now, true),
+                native_activity,
+            } => self.heartbeat(session_id, *epoch, fencing_token, *now, true, *native_activity),
             CoordinatorCommand::Release {
                 session_id,
                 epoch,
@@ -765,6 +785,7 @@ impl ProfileCoordinatorState {
             last_heartbeat_at: now,
             idle_expires_at,
             hard_expires_at,
+            native_activity: None,
         };
         self.next_epoch = epoch;
         self.status = CoordinatorStatus::Active;
@@ -819,6 +840,7 @@ impl ProfileCoordinatorState {
         fencing_token: &FencingToken,
         now: UnixMillis,
         renew_hard: bool,
+        native_activity: Option<NativeProfileActivity>,
     ) -> Result<CoordinatorOutcome, CoordinatorError> {
         if !matches!(
             self.status,
@@ -852,6 +874,7 @@ impl ProfileCoordinatorState {
             .as_mut()
             .ok_or(CoordinatorError::NoActiveLease)?;
         lease.last_heartbeat_at = now;
+        lease.native_activity = native_activity;
         if let Some(hard) = proposed_hard {
             lease.hard_expires_at = hard;
         }
@@ -1223,6 +1246,7 @@ mod tests {
                 epoch: 1,
                 fencing_token: FencingToken::parse("fence_01JCOORDINATOR")?,
                 now: UnixMillis::new(13),
+                native_activity: None,
             },
         )?)?;
         assert_eq!(
@@ -1596,6 +1620,7 @@ mod tests {
                     epoch: 1,
                     fencing_token: FencingToken::parse("fence_01JCOORDINATOR")?,
                     now: UnixMillis::new(at),
+                    native_activity: None,
                 },
             )?)?;
             assert_eq!(

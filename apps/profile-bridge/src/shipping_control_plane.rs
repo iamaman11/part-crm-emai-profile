@@ -710,6 +710,7 @@ where
                     session_id: cursor.session_id.as_str().to_owned(),
                     epoch: cursor.epoch,
                     fencing_token: cursor.fencing_token.as_str().to_owned(),
+                    native_activity: None,
                 },
             }
         };
@@ -2068,6 +2069,7 @@ mod tests {
                     drain_deadline_ms: None,
                     pending_launch_intent_id: None,
                     pending_intent_expires_at_ms: None,
+                    native_activity: None,
                 },
             };
             Ok(MachineHttpResponse::new(
@@ -2207,6 +2209,7 @@ mod tests {
                 drain_deadline_ms: None,
                 pending_launch_intent_id: None,
                 pending_intent_expires_at_ms: None,
+                native_activity: None,
             },
         };
         let replay = MachineHttpResponse::new(200, serde_json::to_vec(&original)?);
@@ -2497,6 +2500,7 @@ mod tests {
                 drain_deadline_ms: None,
                 pending_launch_intent_id: Some("launch_snapshot_01".to_owned()),
                 pending_intent_expires_at_ms: Some(30_000),
+                native_activity: None,
             },
         };
         for replayed in [false, true] {
@@ -2657,6 +2661,7 @@ mod tests {
                         drain_deadline_ms: None,
                         pending_launch_intent_id: None,
                         pending_intent_expires_at_ms: None,
+                        native_activity: None,
                     },
                 })?,
             ))

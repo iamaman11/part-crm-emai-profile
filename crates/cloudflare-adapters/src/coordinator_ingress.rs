@@ -10,7 +10,7 @@ use crate::device_generation_commit_runtime::{
 };
 use crate::profile_coordinator::{
     CoordinatorProjection, StoredCoordinatorCommand, StoredCoordinatorEnvelope,
-    StoredReleaseDisposition,
+    StoredReleaseDisposition, native_activity_from_wire, native_activity_to_wire,
 };
 use crate::profile_generation_successor_runtime::{
     INITIAL_COMMIT_PATH, InitialCommitInternalRequest, PROFILE_GENERATION_SUCCESSOR_COMMIT_PATH,
@@ -509,6 +509,7 @@ fn coordinator_projection(value: &CoordinatorProjectionSnapshot) -> CoordinatorP
             .pending_launch_intent_id()
             .map(|item| item.as_str().to_owned()),
         pending_intent_expires_at_ms: value.pending_intent_expires_at().map(UnixMillis::value),
+        native_activity: value.native_activity().map(native_activity_to_wire),
     }
 }
 
@@ -581,11 +582,13 @@ fn stored_command(command: &CoordinatorCommand) -> StoredCoordinatorCommand {
             epoch,
             fencing_token,
             now,
+            native_activity,
         } => StoredCoordinatorCommand::RenewLease {
             session_id: session_id.as_str().to_owned(),
             epoch: *epoch,
             fencing_token: fencing_token.as_str().to_owned(),
             now_ms: now.value(),
+            native_activity: native_activity.map(native_activity_to_wire),
         },
         CoordinatorCommand::Release {
             session_id,
@@ -659,6 +662,7 @@ fn runtime_result(
                 .transpose()
                 .map_err(|_| integrity_failure())?,
             projection.pending_intent_expires_at_ms.map(UnixMillis::new),
+            projection.native_activity.map(native_activity_from_wire),
         ),
     ))
 }

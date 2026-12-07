@@ -1,3 +1,4 @@
+use control_plane_contract::coordinator_api::CoordinatorNativeActivityDto;
 use profile_platform_primitives::{
     ActorId, AggregateVersion, DeviceId, FencingToken, IdempotencyKey, LaunchIntentId, ProfileId,
     SessionId, TenantId, UnixMillis,
@@ -6,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use session_domain::coordinator::{
     CoordinatorCheckpoint, CoordinatorCommand, CoordinatorCommandEnvelope, CoordinatorConfig,
     CoordinatorDecision, CoordinatorError, CoordinatorLease, CoordinatorOutcome, CoordinatorStatus,
-    PendingLaunchIntent, ProfileCoordinatorState, ReleaseDisposition,
+    NativeProfileActivity, PendingLaunchIntent, ProfileCoordinatorState, ReleaseDisposition,
 };
 use std::fmt;
 
@@ -15,6 +16,32 @@ use std::fmt;
 // journal after hours of regular renewals. No separate owner or storage key.
 const COMPACT_JOURNAL_AT: usize = 64;
 const RETAIN_RECENT_COMMANDS: usize = 32;
+
+#[must_use]
+pub const fn native_activity_to_wire(value: NativeProfileActivity) -> CoordinatorNativeActivityDto {
+    match value {
+        NativeProfileActivity::Opening => CoordinatorNativeActivityDto::Opening,
+        NativeProfileActivity::BrowserOpen => CoordinatorNativeActivityDto::BrowserOpen,
+        NativeProfileActivity::Saving => CoordinatorNativeActivityDto::Saving,
+        NativeProfileActivity::Reopening => CoordinatorNativeActivityDto::Reopening,
+        NativeProfileActivity::BrowserOpenDuringSave => {
+            CoordinatorNativeActivityDto::BrowserOpenDuringSave
+        }
+    }
+}
+
+#[must_use]
+pub const fn native_activity_from_wire(value: CoordinatorNativeActivityDto) -> NativeProfileActivity {
+    match value {
+        CoordinatorNativeActivityDto::Opening => NativeProfileActivity::Opening,
+        CoordinatorNativeActivityDto::BrowserOpen => NativeProfileActivity::BrowserOpen,
+        CoordinatorNativeActivityDto::Saving => NativeProfileActivity::Saving,
+        CoordinatorNativeActivityDto::Reopening => NativeProfileActivity::Reopening,
+        CoordinatorNativeActivityDto::BrowserOpenDuringSave => {
+            NativeProfileActivity::BrowserOpenDuringSave
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -68,6 +95,8 @@ struct StoredActiveLease {
     last_heartbeat_at_ms: u64,
     idle_expires_at_ms: u64,
     hard_expires_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native_activity: Option<CoordinatorNativeActivityDto>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -116,6 +145,7 @@ impl StoredCoordinatorCheckpoint {
             last_heartbeat_at_ms: l.last_heartbeat_at().value(),
             idle_expires_at_ms: l.idle_expires_at().value(),
             hard_expires_at_ms: l.hard_expires_at().value(),
+            native_activity: l.native_activity().map(native_activity_to_wire),
         });
         Self {
             version: value.version.value(),
@@ -158,6 +188,7 @@ impl StoredCoordinatorCheckpoint {
                     UnixMillis::new(l.last_heartbeat_at_ms),
                     UnixMillis::new(l.idle_expires_at_ms),
                     UnixMillis::new(l.hard_expires_at_ms),
+                    l.native_activity.map(native_activity_from_wire),
                 )
                 .map_err(CoordinatorAdapterError::from)
             })
@@ -546,6 +577,8 @@ pub enum StoredCoordinatorCommand {
         epoch: u64,
         fencing_token: String,
         now_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        native_activity: Option<CoordinatorNativeActivityDto>,
     },
     Release {
         session_id: String,
@@ -639,11 +672,13 @@ impl StoredCoordinatorCommand {
                 epoch,
                 fencing_token,
                 now_ms,
+                native_activity,
             } => CoordinatorCommand::RenewLease {
                 session_id: SessionId::parse(session_id.clone())?,
                 epoch: *epoch,
                 fencing_token: FencingToken::parse(fencing_token.clone())?,
                 now: UnixMillis::new(*now_ms),
+                native_activity: native_activity.map(native_activity_from_wire),
             },
             Self::Release {
                 session_id,
@@ -717,6 +752,8 @@ pub struct CoordinatorProjection {
     pub drain_deadline_ms: Option<u64>,
     pub pending_launch_intent_id: Option<String>,
     pub pending_intent_expires_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_activity: Option<CoordinatorNativeActivityDto>,
 }
 
 impl CoordinatorProjection {
@@ -739,6 +776,9 @@ impl CoordinatorProjection {
             pending_launch_intent_id: intent
                 .map(|value| value.launch_intent_id().as_str().to_owned()),
             pending_intent_expires_at_ms: intent.map(|value| value.expires_at().value()),
+            native_activity: lease
+                .and_then(CoordinatorLease::native_activity)
+                .map(native_activity_to_wire),
         }
     }
 }
@@ -963,6 +1003,7 @@ mod tests {
                     epoch: 1,
                     fencing_token: "fence_replay_01".to_owned(),
                     now_ms,
+                    native_activity: Some(super::CoordinatorNativeActivityDto::Saving),
                 },
             )
         };
@@ -1050,11 +1091,16 @@ mod tests {
                     epoch: 1,
                     fencing_token: "fence_long_01JADAPTER".to_owned(),
                     now_ms: sequence,
+                    native_activity: Some(super::CoordinatorNativeActivityDto::Saving),
                 },
             ))?;
             assert!(document.journal_len() < super::COMPACT_JOURNAL_AT);
         }
         assert_eq!(document.projection()?.sequence, 4_200);
+        assert_eq!(
+            document.projection()?.native_activity,
+            Some(super::CoordinatorNativeActivityDto::Saving)
+        );
         assert_eq!(
             document.replay()?.active_lease().map(|l| l.epoch()),
             Some(1)

@@ -637,6 +637,7 @@ impl StoredGenerationCommitGate {
             epoch,
             fencing_token,
             now,
+            ..
         } = command
         else {
             return false;
@@ -1059,6 +1060,7 @@ mod initial_commit_renewal_tests {
             epoch: 1,
             fencing_token: fence.clone(),
             now: UnixMillis::new(13),
+            native_activity: None,
         };
         let coordinator = document.replay()?;
         assert!(!gate.allows_initial_renewal(&coordinator, &renewal));
@@ -1073,6 +1075,7 @@ mod initial_commit_renewal_tests {
                 epoch: 2,
                 fencing_token: fence.clone(),
                 now: UnixMillis::new(13),
+                native_activity: None,
             },
         ));
         assert!(!gate.allows_initial_renewal(
@@ -1082,6 +1085,7 @@ mod initial_commit_renewal_tests {
                 epoch: 1,
                 fencing_token: fence,
                 now: UnixMillis::new(41),
+                native_activity: None,
             },
         ));
         assert!(!gate.allows_initial_renewal(

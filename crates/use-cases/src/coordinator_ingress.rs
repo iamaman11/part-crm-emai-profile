@@ -11,7 +11,7 @@ use profile_platform_primitives::{
     ProfileId, SessionId, UnixMillis,
 };
 use session_domain::coordinator::{
-    CoordinatorCommand, CoordinatorCommandEnvelope, ReleaseDisposition,
+    CoordinatorCommand, CoordinatorCommandEnvelope, NativeProfileActivity, ReleaseDisposition,
 };
 
 const MIN_INTENT_TTL_MS: u64 = 1_000;
@@ -111,6 +111,7 @@ pub enum CoordinatorCommandInput {
         session_id: SessionId,
         epoch: u64,
         fencing_token: FencingToken,
+        native_activity: Option<NativeProfileActivity>,
     },
     Release {
         session_id: SessionId,
@@ -341,11 +342,13 @@ fn build_envelope<P: CoordinatorIngressApplicationPort, C: CoordinatorIngressClo
             session_id,
             epoch,
             fencing_token,
+            native_activity,
         } => CoordinatorCommand::RenewLease {
             session_id,
             epoch,
             fencing_token,
             now,
+            native_activity,
         },
         CoordinatorCommandInput::Release {
             session_id,

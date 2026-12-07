@@ -14,6 +14,7 @@ use cloudflare_adapters::coordinator_ingress::{
     CloudflareCoordinatorClock, CloudflareCoordinatorIngressApplication,
 };
 use cloudflare_adapters::d1_active_membership::D1ActiveMembership;
+use cloudflare_adapters::profile_coordinator::{native_activity_from_wire, native_activity_to_wire};
 use control_plane_contract::coordinator_api::{
     CoordinatorCommandDto, CoordinatorCommandRequestDto, CoordinatorOutcomeDto,
     CoordinatorProjectionDto, CoordinatorReleaseDispositionDto, CoordinatorResponseDto,
@@ -416,6 +417,18 @@ async fn execute_authorized(
                 Ok(value) => value,
                 Err(_) => return invalid_request(actor.correlation_id().as_str()),
             };
+            // Only a machine-authenticated owner may report native activity.
+            if bridge_device.is_none()
+                && matches!(
+                    &body.command,
+                    CoordinatorCommandDto::RenewLease {
+                        native_activity: Some(_),
+                        ..
+                    }
+                )
+            {
+                return invalid_request(actor.correlation_id().as_str());
+            }
             let bridge_policy = match bridge_device {
                 Some(device_id) => match bridge_command_policy(&body.command, device_id) {
                     Ok(value) => Some(value),
@@ -585,10 +598,12 @@ fn command_into_application(value: CoordinatorCommandDto) -> Result<CoordinatorC
             session_id,
             epoch,
             fencing_token,
+            native_activity,
         } => CoordinatorCommandInput::RenewLease {
             session_id: SessionId::parse(session_id).map_err(|_| ())?,
             epoch,
             fencing_token: FencingToken::parse(fencing_token).map_err(|_| ())?,
+            native_activity: native_activity.map(native_activity_from_wire),
         },
         CoordinatorCommandDto::Release {
             session_id,
@@ -648,6 +663,7 @@ fn coordinator_projection(value: &CoordinatorProjectionSnapshot) -> CoordinatorP
             .pending_launch_intent_id()
             .map(|item| item.as_str().to_owned()),
         pending_intent_expires_at_ms: value.pending_intent_expires_at().map(|item| item.value()),
+        native_activity: value.native_activity().map(native_activity_to_wire),
     }
 }
 
