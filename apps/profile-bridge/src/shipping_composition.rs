@@ -3811,7 +3811,7 @@ mod windows {
     #[cfg(test)]
     mod physical_staging_closed_sync {
         use super::{
-            ClosedSyncAdmission, MaterializationRoot, READY_SYNC_SNAPSHOT_STARTS,
+            ClosedSyncAdmission, MaterializationRoot, READY_SYNC_SNAPSHOT_STARTS, SaveReopenGate,
             TestLostCommitAckArm, WindowsDeviceApplicationBinding,
             pending_descriptor_matches_current, run_closed_sync_with_admission,
         };

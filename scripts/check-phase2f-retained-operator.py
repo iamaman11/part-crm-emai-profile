@@ -172,7 +172,7 @@ def check_sources(sources: dict[str, str]) -> list[str]:
     explicit_sync = function_body(shipping, "pub fn run_closed_sync(")
     if not re.search(
         r"run_closed_sync_with_admission\(\s*intent,\s*&binding,\s*&root,\s*"
-        r"&config\.control_plane_origin,\s*None,?\s*\)",
+        r"&config\.control_plane_origin,\s*None,\s*&mut SaveReopenGate::default\(\),?\s*\)",
         explicit_sync,
     ):
         failures.append("native closed Sync and Open must share the same Sync implementation")

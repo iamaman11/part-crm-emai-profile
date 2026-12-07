@@ -394,6 +394,17 @@ describe('ProfilesWorkspace generation refresh (#802 F06)', () => {
       profileId: 'profile_test', displayName: 'profile_test', status: 'READY', version: 8, metadataVersion: 7,
       linkedClientId: null, canOperate: true, activeGenerationId: 'generation_confirmed',
     });
+    coordinatorLookup.mockResolvedValueOnce({
+      outcome: 'snapshot', version: 3, sequence: 2, replayed: false,
+      fencing_token: null, epoch: null,
+      projection: {
+        tenant_id: 'tenant_test', profile_id: 'profile_test', status: 'idle',
+        version: 3, sequence: 2, next_epoch: 2, active_session_id: null,
+        active_device_id: null, active_epoch: null, idle_expires_at_ms: null,
+        hard_expires_at_ms: null, drain_deadline_ms: null,
+        pending_launch_intent_id: null, pending_intent_expires_at_ms: null,
+      },
+    });
     const check = screen.getByRole('button', { name: 'Check status' }) as HTMLButtonElement;
     await waitFor(() => expect(check.disabled).toBe(false));
     fireEvent.click(check);

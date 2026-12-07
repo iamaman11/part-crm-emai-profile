@@ -109,7 +109,16 @@ impl SaveReopenGate {
         let worker_activity = Arc::clone(&activity);
         let Ok(worker) = thread::Builder::new()
             .name("profile-reopen".to_owned())
-            .spawn(move || serve(&name, receiver, started, &worker_activity, authorize, reopen))
+            .spawn(move || {
+                serve(
+                    &name,
+                    receiver,
+                    started,
+                    &worker_activity,
+                    authorize,
+                    reopen,
+                )
+            })
         else {
             return Self::default();
         };
