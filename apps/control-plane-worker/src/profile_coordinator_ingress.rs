@@ -134,7 +134,10 @@ async fn dispatch_bridge(
         let application = crate::composition::profile_generation_application(env)?;
         let context =
             match use_cases::generation_initialization::authorize_initial_generation_access(
-                &actor, role, &profile_id, &application,
+                &actor,
+                role,
+                &profile_id,
+                &application,
             )
             .await
             {
@@ -160,14 +163,16 @@ async fn dispatch_bridge(
                         profile_id.clone(),
                         reference.generation_id().clone(),
                     );
-                    let authorized =
-                        match preconditions.evaluate_device_execution(&actor, &target).await {
-                            Ok(DeviceExecutionReadiness::Ready) => true,
-                            Ok(DeviceExecutionReadiness::Blocked(
-                                DeviceExecutionBlocker::DeviceUnauthorized,
-                            )) => false,
-                            _ => return neutral_not_found(actor.correlation_id().as_str()),
-                        };
+                    let authorized = match preconditions
+                        .evaluate_device_execution(&actor, &target)
+                        .await
+                    {
+                        Ok(DeviceExecutionReadiness::Ready) => true,
+                        Ok(DeviceExecutionReadiness::Blocked(
+                            DeviceExecutionBlocker::DeviceUnauthorized,
+                        )) => false,
+                        _ => return neutral_not_found(actor.correlation_id().as_str()),
+                    };
                     (
                         ProfileStatusDto::Ready,
                         Some(generation.as_str().to_owned()),

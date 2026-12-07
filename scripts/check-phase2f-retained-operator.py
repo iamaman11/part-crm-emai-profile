@@ -147,7 +147,7 @@ def check_sources(sources: dict[str, str]) -> list[str]:
     # Native Open has independent OS writer admission; cloud Save runs only
     # after a current-run verified Clean close and acquires its OWN sync owner.
     confirmation = initial.find("if native_close_admits_automatic_sync(&open_result)", local_open)
-    sync_handoff = initial.find("run_closed_sync(intent)", confirmation)
+    sync_handoff = initial.find("run_closed_sync(&effective)", confirmation)
     if (
         local_open < 0
         or confirmation < local_open
@@ -303,9 +303,8 @@ def check_sources(sources: dict[str, str]) -> list[str]:
     ):
         failures.append("confirmed-current DRAFT/READY reconciliation must use the shared Bridge recovery owner")
 
-    # Ordinary Open always reuses a validated local CURRENT. The CRM status
-    # and version are a projection for Sync/Restore, not a gate on local bytes.
-    # A concurrent local marker transition during OS admission still fails closed.
+    # Native admission does not trust a stale CRM URI. Shipping first obtains
+    # authenticated authority; the writer gate rechecks the exact local marker.
     admit = function_body(local, "fn admit_existing_workspace(")
     if (
         not admit
@@ -327,9 +326,15 @@ def check_sources(sources: dict[str, str]) -> list[str]:
     ):
         failures.append("local Open must accept the latest valid local marker without a pre-Open cloud Sync")
     initial = function_body(shipping, "pub fn run_initial(")
-    before_open = initial.split("let open_local = ||", 1)[0]
-    if "run_closed_sync(intent)" in before_open or "StaleLocalWorkspace" in initial:
+    before_open = initial.split("crate::local_browser_open::open_with_before_launch_and_after_close(", 1)[0]
+    if "run_closed_sync(" in before_open:
         failures.append("ordinary local Open must not trigger a pre-launch cloud Sync")
+    for required in ("read_open_current(intent, &mut transport)", "matches_open_current(",
+                     "clean_current_refresh_eligible(", "refresh_authoritative_current("):
+        if required not in before_open:
+            failures.append(f"native Open must select authoritative CURRENT before launch: {required}")
+    if "matches_open_current(&workspace, authority)" not in opened:
+        failures.append("native writer must recheck the selected CURRENT under OS admission")
 
     for required in ('from playwright.async_api import async_playwright',
                      'from camoufox.async_api import AsyncNewBrowser',

@@ -2,7 +2,9 @@
 //! Shipping composition supplies confirmed CURRENT; this owner rechecks it under the native writer.
 #![forbid(unsafe_code)]
 
-use crate::generation_initialization::{InitialProfileOpen, InitialProfileStatus, OpenCurrentAuthority};
+use crate::generation_initialization::{
+    InitialProfileOpen, InitialProfileStatus, OpenCurrentAuthority,
+};
 use crate::local_profile::{BridgeWorkspaceLock, LocalProfileError, MaterializationRoot};
 use crate::user_diagnostics::report::{self, Cause, Cloud, Outcome, Stage};
 use profile_platform_primitives::{DeviceId, GenerationId};
@@ -122,15 +124,21 @@ pub(crate) fn matches_open_current(
         OpenCurrentAuthority::Draft { version } => {
             workspace.base_generation_id().is_none()
                 && workspace.profile_version() == *version
-                && workspace.pending_sync().is_none_or(|pending| !pending.is_committed())
+                && workspace
+                    .pending_sync()
+                    .is_none_or(|pending| !pending.is_committed())
         }
-        OpenCurrentAuthority::Ready { generation, version, .. } => {
+        OpenCurrentAuthority::Ready {
+            generation,
+            version,
+            ..
+        } => {
             (workspace.base_generation_id() == Some(generation)
                 && workspace.profile_version() == *version)
                 || (workspace.profile_version().checked_add(1) == Some(*version)
-                    && workspace.pending_sync().is_some_and(|pending| {
-                        pending.candidate_generation_id() == generation
-                    }))
+                    && workspace
+                        .pending_sync()
+                        .is_some_and(|pending| pending.candidate_generation_id() == generation))
         }
     }
 }
@@ -2970,19 +2978,15 @@ sys.stderr.flush()
         let root = crate::local_profile::MaterializationRoot::open_or_create(directory.path())?;
         let intent = intent();
         let generation = local_generation(&intent)?;
-        let workspace = root.create_profile_current(
-            &intent.tenant_id,
-            &intent.profile_id,
-            &generation,
-            11,
-        )?;
+        let workspace =
+            root.create_profile_current(&intent.tenant_id, &intent.profile_id, &generation, 11)?;
         let workspace = root.update_profile_current_sync_base(&workspace, &generation, 11)?;
         let authority = |generation, version| super::OpenCurrentAuthority::Ready {
             generation,
             version,
             device_authorized: true,
         };
-        let candidate = GenerationId::parse("generation_pending_open")?;
+        let candidate = profile_platform_primitives::GenerationId::parse("generation_pending_open")?;
         assert!(super::matches_open_current(
             &workspace,
             &authority(generation.clone(), 11)
@@ -2992,7 +2996,12 @@ sys.stderr.flush()
             &authority(candidate.clone(), 12)
         ));
         let pending = crate::local_profile::PendingSyncDescriptor::new(
-            candidate.clone(), [1; 32], [2; 32], 20, [3; 32], 10,
+            candidate.clone(),
+            [1; 32],
+            [2; 32],
+            20,
+            [3; 32],
+            10,
         )?;
         let workspace = root.set_profile_current_pending_sync(&workspace, pending)?;
         assert!(super::matches_open_current(
@@ -3001,7 +3010,10 @@ sys.stderr.flush()
         ));
         assert!(!super::matches_open_current(
             &workspace,
-            &authority(GenerationId::parse("generation_foreign_open")?, 12),
+            &authority(
+                profile_platform_primitives::GenerationId::parse("generation_foreign_open")?,
+                12,
+            ),
         ));
         assert!(!super::matches_open_current(
             &workspace,

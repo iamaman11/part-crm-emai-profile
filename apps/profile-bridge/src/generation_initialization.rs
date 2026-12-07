@@ -98,7 +98,11 @@ pub(crate) fn read_open_current<T: MachineHttpPort>(
         return Err(InitialProfileError::Authorization);
     }
     let version = observed.profile_version;
-    match (observed.status, observed.generation_id, observed.device_authorized) {
+    match (
+        observed.status,
+        observed.generation_id,
+        observed.device_authorized,
+    ) {
         (ProfileStatusDto::Draft, None, false) => Ok(OpenCurrentAuthority::Draft { version }),
         (ProfileStatusDto::Ready, Some(id), device_authorized) => Ok(OpenCurrentAuthority::Ready {
             generation: GenerationId::parse(id).map_err(|_| InitialProfileError::Authorization)?,
@@ -886,7 +890,10 @@ mod tests {
         reply.status = ProfileStatusDto::Draft;
         assert!(observed(&reply).is_err());
         reply.generation_id = None;
-        assert_eq!(observed(&reply)?, OpenCurrentAuthority::Draft { version: 4 });
+        assert_eq!(
+            observed(&reply)?,
+            OpenCurrentAuthority::Draft { version: 4 }
+        );
         reply.status = ProfileStatusDto::Deleted;
         assert!(observed(&reply).is_err());
         reply.status = ProfileStatusDto::Draft;

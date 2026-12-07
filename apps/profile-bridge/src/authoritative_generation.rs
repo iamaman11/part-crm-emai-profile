@@ -1279,7 +1279,9 @@ mod tests {
             &old_id,
             7,
         )?;
-        let old = fixture.root.update_profile_current_sync_base(&old, &old_id, 7)?;
+        let old = fixture
+            .root
+            .update_profile_current_sync_base(&old, &old_id, 7)?;
         fs::write(old.path().join("prefs.js"), b"old local state")?;
         let mut control = fixture.control();
         let mut download = FakeStreamDownloader {
@@ -1317,7 +1319,9 @@ mod tests {
             &mut control,
             &mut download,
         )?;
-        let current = fixture.root.open_profile_current(&fixture.tenant_id, &fixture.profile_id)?;
+        let current = fixture
+            .root
+            .open_profile_current(&fixture.tenant_id, &fixture.profile_id)?;
         assert_eq!(download.calls, 1);
         assert_eq!(current.path(), old.path());
         assert_eq!(current.base_generation_id(), Some(&fixture.generation_id));

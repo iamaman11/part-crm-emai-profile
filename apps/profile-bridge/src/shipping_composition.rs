@@ -2983,11 +2983,13 @@ mod windows {
                     // A concurrent remote Save may have advanced CURRENT during the GET.
                     let observed = read_open_current(intent, &mut transport)
                         .map_err(|_| ShippingCompositionError::RestoreUnavailable)?;
-                    if observed != (OpenCurrentAuthority::Ready {
-                        generation: generation.clone(),
-                        version: *version,
-                        device_authorized: true,
-                    }) {
+                    if observed
+                        != (OpenCurrentAuthority::Ready {
+                            generation: generation.clone(),
+                            version: *version,
+                            device_authorized: true,
+                        })
+                    {
                         return Err(ShippingCompositionError::SyncVersionConflict);
                     }
                 }

@@ -1272,13 +1272,14 @@ mod tests {
             &old_id,
             3,
         )?;
-        let old = fixture.root.update_profile_current_sync_base(&old, &old_id, 3)?;
+        let old = fixture
+            .root
+            .update_profile_current_sync_base(&old, &old_id, 3)?;
         fs::write(old.path().join("prefs.js"), b"original local")?;
-        let source = fixture.root.create_generation(
-            &fixture.tenant_id,
-            &fixture.profile_id,
-            &source_id,
-        )?;
+        let source =
+            fixture
+                .root
+                .create_generation(&fixture.tenant_id, &fixture.profile_id, &source_id)?;
         fs::write(source.path().join("prefs.js"), b"new cloud")?;
         let snapshot = encode_workspace_snapshot(&source, &source.inventory()?)?;
         let attempt = super::materialize_profile_current_snapshot_streaming_with_pre_publish(
@@ -1297,9 +1298,14 @@ mod tests {
             },
         );
         assert!(attempt.is_err());
-        let current = fixture.root.open_profile_current(&fixture.tenant_id, &fixture.profile_id)?;
+        let current = fixture
+            .root
+            .open_profile_current(&fixture.tenant_id, &fixture.profile_id)?;
         assert_eq!(current.base_generation_id(), Some(&old_id));
-        assert_eq!(fs::read(current.path().join("prefs.js"))?, b"original local");
+        assert_eq!(
+            fs::read(current.path().join("prefs.js"))?,
+            b"original local"
+        );
         assert!(current.path().join(".local-unsynced").is_file());
         fixture.cleanup();
         Ok(())
