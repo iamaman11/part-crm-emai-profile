@@ -934,7 +934,7 @@ fn publish_verified_staging(
     let guard = replace_clean
         .map(QuiescentProfileCurrentGuard::acquire)
         .transpose()?;
-    let retired = if let Some(old) = replace_clean {
+    if let Some(old) = replace_clean {
         let current = root.open_profile_current(tenant, profile)?;
         if !same_current_marker(old, &current)
             || !profile_version.is_some_and(|version| {
@@ -944,15 +944,15 @@ fn publish_verified_staging(
             return Err(GenerationSnapshotError::SourceChanged);
         }
         current.metadata_total_bytes()?;
-        // Detach only a clean cache, never a dirty or pending generation.
-        // The temporary directory is not a fallback or browser launch target.
-        let retired = tempfile::tempdir_in(root.path()).map_err(LocalProfileError::from)?;
-        fs::rename(current.path(), retired.path().join("obsolete"))
-            .map_err(LocalProfileError::from)?;
-        Some(retired)
-    } else {
-        None
-    };
+        // Windows cannot rename a directory containing the held writer
+        // admission handle. Use the same clean-cache removal as explicit
+        // local copy eviction. The replacement is already fully verified.
+        // A failed publication leaves no permission to reopen stale bytes.
+        fs::remove_dir_all(current.path()).map_err(|error| {
+            eprintln!("BRIDGE_CLEAN_REFRESH_REMOVE_FAILED;kind={:?}", error.kind());
+            LocalProfileError::from(error)
+        })?;
+    }
     // Publish the verified tree at the existing stable path, without overwrite.
     let final_path = match profile_version {
         Some(_) => root.prepare_profile_current_path(tenant, profile),
@@ -975,7 +975,6 @@ fn publish_verified_staging(
         root.open_generation(tenant, profile, generation)
     };
     drop(guard);
-    drop(retired);
     opened.map_err(GenerationSnapshotError::Local)
 }
 

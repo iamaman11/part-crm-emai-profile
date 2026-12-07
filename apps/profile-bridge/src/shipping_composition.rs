@@ -1165,15 +1165,19 @@ mod windows {
         let application = WindowsDeviceApplication::from_system(origin.to_owned(), binding.clone())
             .map_err(|_| ClosedReadySyncError::Unconfirmed)?;
         let mut transport = application.transport();
-        let owned;
-        let scope = match retained {
-            Some(scope) => scope,
-            None => {
-                owned =
-                    ReadyProfileLease::acquire(intent, binding.device_id(), base, &mut transport)?;
-                &owned
-            }
+        let owned = if retained.is_none() {
+            Some(ReadyProfileLease::acquire(
+                intent,
+                binding.device_id(),
+                base,
+                &mut transport,
+            )?)
+        } else {
+            None
         };
+        let scope = retained
+            .or(owned.as_ref())
+            .ok_or(ClosedReadySyncError::Unconfirmed)?;
         if !scope.is_healthy() {
             return Err(ClosedReadySyncError::Unconfirmed);
         }
@@ -1263,9 +1267,17 @@ mod windows {
             released?;
             Ok(())
         })();
-        // An owned recovery lease drops to UNCERTAIN. A browser-lifetime
-        // lease stays live for the final Save; no second claim is issued.
+        // The standalone recovery owner must confirm its UNCERTAIN release
+        // before any new claim. A browser-lifetime lease stays live for Save.
         outcome?;
+        if let Some(mut owned) = owned {
+            drop(owned.heartbeat.take());
+            owned.release_attempted = true;
+            owned
+                .coordinator
+                .close_lease(&owned.lease)
+                .map_err(classify_control_plane_refusal)?;
+        }
         eprintln!("BRIDGE_PENDING_RETRY_D1_NONAPPLIED_CONFIRMED;LOCAL_DIRTY_PRESERVED");
         Ok(())
     }
@@ -2371,8 +2383,9 @@ mod windows {
             }
             Err(_) => return Err(ShippingCompositionError::SyncUnconfirmed),
         };
-        let confirmed =
-            run_closed_sync_with_admission(intent, &binding, &root, &config.control_plane_origin, None)?;
+        let confirmed = run_closed_sync_with_admission(
+            intent, &binding, &root, &config.control_plane_origin, None,
+        )?;
         // The expensive optional cold GET must not hold the per-profile Sync
         // admission. The next Close can now commit without waiting for it.
         drop(sync_owner);

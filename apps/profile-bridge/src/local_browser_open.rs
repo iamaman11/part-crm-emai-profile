@@ -2990,7 +2990,8 @@ sys.stderr.flush()
             version,
             device_authorized: true,
         };
-        let candidate = profile_platform_primitives::GenerationId::parse("generation_pending_open")?;
+        let candidate =
+            profile_platform_primitives::GenerationId::parse("generation_pending_open")?;
         assert!(super::matches_open_current(
             &workspace,
             &authority(generation.clone(), 11)
