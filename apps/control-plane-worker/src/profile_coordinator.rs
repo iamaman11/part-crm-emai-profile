@@ -137,13 +137,18 @@ impl ProfileCoordinator {
     }
 
     async fn command(&self, request: &mut Request) -> Result<Response> {
-        if self.load_generation_commit_gate().await?.is_some() {
-            return coordinator_busy();
-        }
         let body = request.json::<CoordinatorInternalCommandOwned>().await?;
         let tenant_id = TenantId::parse(body.tenant_id).map_err(identifier_error)?;
         let profile_id = ProfileId::parse(body.profile_id).map_err(identifier_error)?;
         let mut document = self.load_document(&tenant_id, &profile_id).await?;
+        let gate = self.load_generation_commit_gate().await?;
+        if let Some(gate) = &gate {
+            let envelope = body.envelope.to_domain().map_err(adapter_error)?;
+            let coordinator = document.replay().map_err(adapter_error)?;
+            if !gate.allows_initial_renewal(&coordinator, envelope.command()) {
+                return coordinator_busy();
+            }
+        }
         if let Some(binding) = body.machine_release {
             let actor = ActorId::parse(binding.actor_id).map_err(identifier_error)?;
             let device = DeviceId::parse(binding.device_id).map_err(identifier_error)?;
@@ -161,7 +166,11 @@ impl ProfileCoordinator {
         if applied.appended() {
             self.state.storage().put(STORAGE_KEY, &document).await?;
         }
-        schedule_alarm(&self.state, applied.next_alarm_at()).await?;
+        // Renewal of the already-reserved initial writer must not replace
+        // the recovery alarm. Completion restores the latest lease deadline.
+        if gate.is_none() {
+            schedule_alarm(&self.state, applied.next_alarm_at()).await?;
+        }
         Response::from_json(&CoordinatorObjectResponse::from_applied(&applied))
     }
 
@@ -325,8 +334,9 @@ impl ProfileCoordinator {
             || UnixMillis::new(Date::now().as_millis()),
             |gate| UnixMillis::new(gate.authorized_at_ms),
         );
+        let tenant_id = actor.tenant_scope().tenant_id().clone();
         let document = self
-            .load_document(actor.tenant_scope().tenant_id(), authority.profile_id())
+            .load_document(&tenant_id, authority.profile_id())
             .await?;
         let coordinator = document.replay().map_err(adapter_error)?;
         let provenance = document
@@ -336,27 +346,42 @@ impl ProfileCoordinator {
                 authority.session_id(),
             )
             .map_err(adapter_error)?;
-        if !provenance
-            || !coordinator_generation_authority_is_live(
-                &coordinator,
-                authority.device_id(),
-                authority.session_id(),
-                authority.epoch(),
-                authority.fencing_token(),
-                coordinator.version().value(),
-                coordinator.last_sequence(),
-                observed_at,
-            )
-        {
+        if !provenance {
             return initial_generation_failure(&actor, E::VersionConflict);
         }
         match existing_gate {
             Some(gate) => {
-                if !gate.matches(&digest, command.generation_id()) {
+                // A reserved initial Commit was proven live before its
+                // reservation. Only exact renewals may advance the cursor
+                // while this gate exists. Never reject the identical
+                // reserved Commit merely because that owner renewed.
+                if gate.initial_commit.is_none()
+                    || !gate.matches(&digest, command.generation_id())
+                    || !coordinator.active_lease().is_some_and(|lease| {
+                        lease.device_id() == authority.device_id()
+                            && lease.accepts_writer(
+                                authority.session_id(),
+                                authority.epoch(),
+                                authority.fencing_token(),
+                            )
+                    })
+                {
                     return initial_generation_failure(&actor, E::VersionConflict);
                 }
             }
             None => {
+                if !coordinator_generation_authority_is_live(
+                    &coordinator,
+                    authority.device_id(),
+                    authority.session_id(),
+                    authority.epoch(),
+                    authority.fencing_token(),
+                    coordinator.version().value(),
+                    coordinator.last_sequence(),
+                    observed_at,
+                ) {
+                    return initial_generation_failure(&actor, E::VersionConflict);
+                }
                 let mut gate = StoredGenerationCommitGate::new(
                     digest.clone(),
                     command.generation_id(),
@@ -372,7 +397,7 @@ impl ProfileCoordinator {
 
         match execute_fenced_initial_commit(&self.env, &actor, &authority, &command).await {
             Ok(receipt) => {
-                self.finish_initial_commit_gate(&digest, &coordinator)
+                self.finish_initial_commit_gate(&digest, &tenant_id, authority.profile_id())
                     .await?;
                 let mut response = Response::from_json(&receipt)?;
                 response.headers_mut().set("cache-control", "no-store")?;
@@ -387,7 +412,7 @@ impl ProfileCoordinator {
                         | E::InvalidState
                         | E::Conflict
                 ) {
-                    self.finish_initial_commit_gate(&digest, &coordinator)
+                    self.finish_initial_commit_gate(&digest, &tenant_id, authority.profile_id())
                         .await?;
                 } else {
                     schedule_gate_retry_alarm(&self.state).await?;
@@ -400,7 +425,8 @@ impl ProfileCoordinator {
     async fn finish_initial_commit_gate(
         &self,
         digest: &str,
-        coordinator: &ProfileCoordinatorState,
+        tenant_id: &TenantId,
+        profile_id: &ProfileId,
     ) -> Result<()> {
         // A delayed exact replay may finish after another request has
         // already resolved its reservation. Never delete a different gate.
@@ -410,9 +436,15 @@ impl ProfileCoordinator {
             .is_some_and(|gate| gate.initial_commit.is_some() && gate.authority_digest == digest)
         {
             self.clear_generation_commit_gate().await?;
-            let deadline = coordinator
-                .active_lease()
-                .map(|lease| lease.idle_expires_at().min(lease.hard_expires_at()));
+            let coordinator = self
+                .load_document(tenant_id, profile_id)
+                .await?
+                .replay()
+                .map_err(adapter_error)?;
+            let deadline = coordinator.active_lease().map(|lease| {
+                let deadline = lease.idle_expires_at().min(lease.hard_expires_at());
+                coordinator.drain_deadline().map_or(deadline, |drain| deadline.min(drain))
+            });
             // An alarm may be the recovery caller; restore the normal
             // lease deadline even if it is already due.
             schedule_alarm(&self.state, deadline).await?;
@@ -582,6 +614,44 @@ impl StoredGenerationCommitGate {
             authorized_at_ms: authorized_at.value(),
             initial_commit: None,
         }
+    }
+
+    /// First-generation D1 initialization does not consume a moving
+    /// coordinator sequence. Only the exact existing live writer may renew
+    /// during its reservation. Release, claim and timeout remain excluded.
+    fn allows_initial_renewal(
+        &self,
+        coordinator: &ProfileCoordinatorState,
+        command: &CoordinatorCommand,
+    ) -> bool {
+        let Some(initial) = &self.initial_commit else {
+            return false;
+        };
+        let Ok((_, authority, _)) = initial.clone().into_domain() else {
+            return false;
+        };
+        let CoordinatorCommand::RenewLease {
+            session_id,
+            epoch,
+            fencing_token,
+            now,
+        } = command
+        else {
+            return false;
+        };
+        session_id == authority.session_id()
+            && *epoch == authority.epoch()
+            && fencing_token == authority.fencing_token()
+            && coordinator_generation_authority_is_live(
+                coordinator,
+                authority.device_id(),
+                session_id,
+                *epoch,
+                fencing_token,
+                coordinator.version().value(),
+                coordinator.last_sequence(),
+                *now,
+            )
     }
 
     fn matches(&self, authority_digest: &str, generation_id: &str) -> bool {
