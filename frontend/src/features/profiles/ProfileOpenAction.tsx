@@ -5,7 +5,9 @@ import { openProfileSaveStatus } from './launchBridge';
 import type { useProfileObservation } from './useProfileObservation';
 import { ProfileObservationStatus } from './ProfileObservationStatus';
 
-type OpenableProfile = Pick<ProfileProjection, 'profileId' | 'displayName' | 'status' | 'version' | 'canOperate'>;
+type OpenableProfile = Pick<
+  ProfileProjection, 'profileId' | 'displayName' | 'status' | 'version' | 'canOperate' | 'activeGenerationId'
+>;
 
 export const PROFILE_OPEN_REQUESTED = 'Open requested. The first launch can take more than a minute.';
 const OPEN_RETRY_DELAY_MS = 10_000;
@@ -42,6 +44,7 @@ export function ProfileOpenAction({
   const openInProgress = useRef(false);
   const retryTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const openable = profile.status === 'DRAFT' || profile.status === 'READY';
+  const canCheckSave = openable || ['IN_USE', 'DIRTY_LOCAL', 'SYNCING'].includes(profile.status);
   const unavailable = observation.accessLost ? 'Profile access is no longer available.'
     : !actorId ? 'Organization access is unavailable.'
     : !profile.canOperate ? 'Operator permission is required.'
@@ -107,14 +110,15 @@ export function ProfileOpenAction({
       >
         Check status
       </button>}
-      {actorId && profile.canOperate && openable && !observation.accessLost && (
+      {actorId && profile.canOperate && canCheckSave && !observation.accessLost && (
         <button type="button" className="secondary"
           aria-label={compact && manualCheck ? 'Save status on this computer' : `Save status for ${profile.displayName} on this computer`}
           onClick={() => {
-            if (profile.status !== 'DRAFT' && profile.status !== 'READY') return;
+            const intentStatus = profile.status === 'READY'
+              || (profile.status !== 'DRAFT' && profile.activeGenerationId !== null) ? 'READY' : 'DRAFT';
             onError(null);
             try {
-              openProfileSaveStatus(tenantId, actorId, profile.profileId, profile.version, profile.status);
+              openProfileSaveStatus(tenantId, actorId, profile.profileId, profile.version, intentStatus);
             } catch {
               onError(new Error('Could not open Save status in the installed Profile Bridge.'));
             }

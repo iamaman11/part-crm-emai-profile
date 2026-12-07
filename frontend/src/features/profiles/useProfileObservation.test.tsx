@@ -2,10 +2,12 @@ import { focusManager, QueryClient, QueryClientProvider } from '@tanstack/react-
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getProfile } from './api';
+import { openProfileSaveStatus } from './launchBridge';
 import { ProfileOpenAction } from './ProfileOpenAction';
 import { useProfileObservation } from './useProfileObservation';
 
 vi.mock('./api', () => ({ getProfile: vi.fn() }));
+vi.mock('./launchBridge', () => ({ openProfileSaveStatus: vi.fn() }));
 
 const profile = {
   profileId: 'profile_observation_test', status: 'READY' as const,
@@ -29,6 +31,24 @@ describe('Bounded profile status observation', () => {
     vi.restoreAllMocks();
     vi.useRealTimers();
     vi.resetAllMocks();
+  });
+
+  it('lets an operator inspect unsaved changes without launching the browser', () => {
+    const pending = { ...profile, status: 'DIRTY_LOCAL' as const, displayName: 'Status test', canOperate: true };
+    const dispatchOpen = vi.fn();
+    function PendingSaveAction() {
+      const observation = useProfileObservation({ tenantId: 'tenant_test', profile: pending });
+      return <ProfileOpenAction compact tenantId="tenant_test" actorId="actor_test"
+        profile={pending} observation={observation} dispatchOpen={dispatchOpen} onError={vi.fn()} />;
+    }
+
+    render(<QueryClientProvider client={new QueryClient()}><PendingSaveAction /></QueryClientProvider>);
+    fireEvent.click(screen.getByRole('button', { name: 'Save status for Status test on this computer' }));
+    expect(openProfileSaveStatus).toHaveBeenCalledExactlyOnceWith(
+      'tenant_test', 'actor_test', profile.profileId, profile.version, 'READY',
+    );
+    expect(dispatchOpen).not.toHaveBeenCalled();
+    expect(getProfile).not.toHaveBeenCalled();
   });
 
   it('pauses checks after three minutes and resumes on focus without any native Open replay', async () => {

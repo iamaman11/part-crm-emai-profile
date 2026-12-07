@@ -2265,7 +2265,7 @@ mod windows {
         ) {
             let saved = run_closed_sync(intent)?;
             let result = if saved {
-                "Saved in the cloud. The local copy is up to date."
+                "Cloud save confirmed."
             } else {
                 "There were no pending changes to save."
             };
