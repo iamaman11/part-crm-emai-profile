@@ -298,11 +298,9 @@ pub struct ClientDirectoryRequest {
     pub after: Option<ClientId>,
     pub search: String,
     pub active_only: bool,
-    pub paginated: bool,
 }
 
 pub const CLIENT_DIRECTORY_PAGE_SIZE: usize = 50;
-pub const CLIENT_LIST_RESPONSE_LIMIT: usize = 500;
 
 #[allow(async_fn_in_trait)]
 pub trait ClientRegistryProjectionPort {

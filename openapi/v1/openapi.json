@@ -1222,17 +1222,12 @@
         "additionalProperties": false,
         "required": [
           "invitationId",
+          "invitedEmail",
           "expiresAtMs"
         ],
         "properties": {
           "invitationId": {
             "$ref": "#/components/schemas/OpaqueId"
-          },
-          "invitedContactHmac": {
-            "type": "string",
-            "minLength": 16,
-            "maxLength": 256,
-            "pattern": "^[A-Za-z0-9_-]+$"
           },
           "invitedEmail": {
             "type": "string",
@@ -1242,23 +1237,13 @@
           "expiresAtMs": {
             "type": "integer",
             "minimum": 0
-          },
-          "expectedTenantVersion": {
-            "$ref": "#/components/schemas/AggregateVersion"
           }
         }
       },
       "InvitationAcceptRequest": {
         "type": "object",
         "additionalProperties": false,
-        "properties": {
-          "identityId": {
-            "$ref": "#/components/schemas/OpaqueId"
-          },
-          "actorId": {
-            "$ref": "#/components/schemas/OpaqueId"
-          }
-        }
+        "properties": {}
       },
       "MembershipStatusRequest": {
         "type": "object",

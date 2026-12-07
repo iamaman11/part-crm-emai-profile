@@ -235,7 +235,7 @@ fn extend_openapi_in_place(document: &mut Value) -> Result<(), ClientRegistryOpe
     );
     schemas.insert("ClientListProjection".to_owned(), object_schema(&["clients"], json!({
         "nextCursor": {"type":"string","minLength":8,"maxLength":96},
-        "clients": {"type": "array", "maxItems": 500, "items": schema_ref("ClientProjection")}
+        "clients": {"type": "array", "maxItems": 50, "items": schema_ref("ClientProjection")}
     })));
     schemas.insert(
         "ClientUpdateRequest".to_owned(),

@@ -1,5 +1,5 @@
 use application_ports::client_registry::{
-    CLIENT_DIRECTORY_PAGE_SIZE, CLIENT_LIST_RESPONSE_LIMIT, ClientDirectoryRequest,
+    CLIENT_DIRECTORY_PAGE_SIZE, ClientDirectoryRequest,
     ClientRegistryActivityProjection, ClientRegistryAssignmentProjection,
     ClientRegistryContactProjection, ClientRegistryHistoryProjection, ClientRegistryListItem,
     ClientRegistryProjectionError, ClientRegistryProjectionErrorClass,
@@ -66,11 +66,7 @@ impl ClientRegistryProjectionPort for D1ClientRegistryProjectionRepository {
         let owner = owner_flag(role);
         let after_id = page.after.as_ref().map_or("", ClientId::as_str);
         let search = literal_search_pattern(&page.search);
-        let fetch_limit = if page.paginated {
-            CLIENT_DIRECTORY_PAGE_SIZE + 1
-        } else {
-            CLIENT_LIST_RESPONSE_LIMIT
-        };
+        let fetch_limit = CLIENT_DIRECTORY_PAGE_SIZE + 1;
         let result = query!(
             &self.database,
             r#"

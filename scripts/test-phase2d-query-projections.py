@@ -389,7 +389,18 @@ def assert_client_directory_pages() -> None:
         assert not page(actor=helpers["FOREIGN_OWNER"])
         assert not page(after="client_missing_01")
         assert not page(after="client_load_00001", actor=helpers["MEMBER"], owner_role=0)
-        assert len(page(limit=500)) == 500
+        # Walk the single bounded directory contract through all visible rows.
+        seen = set()
+        rows = first
+        while rows:
+            batch = rows[:50]
+            ids = {row["client_id"] for row in batch}
+            assert len(ids) == len(batch) and seen.isdisjoint(ids)
+            seen.update(ids)
+            if len(rows) <= 50:
+                break
+            rows = page(batch[-1]["client_id"])
+        assert len({client for client in seen if client.startswith("client_load_")}) == 10_000
     finally:
         db.close()
 

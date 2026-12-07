@@ -245,68 +245,41 @@ async fn create_invitation(request: &mut Request, env: &Env, tenant_id: &str) ->
     let correlation_id = actor.actor().correlation_id().as_str();
     let context = actor.actor();
     let application = identity_governance_application(env)?;
-    let managed = body.invited_email.is_some();
-    let contact_proof = match (
-        body.invited_email.as_deref(),
-        body.invited_contact_hmac.as_deref(),
-    ) {
-        (Some(email), None) => {
-            let now = Date::now().as_millis();
-            if body.expires_at_ms <= now || body.expires_at_ms > now + INVITATION_MAX_LIFETIME_MS {
-                return invalid_request(correlation_id);
-            }
-            let Some(email) = normalize_invitation_email(email) else {
-                return invalid_request(correlation_id);
-            };
-            let Some(proof) = invitation_contact_proofs(
-                env,
-                context.tenant_scope().tenant_id(),
-                &invitation_id,
-                &email,
-            )?
-            .into_iter()
-            .next() else {
-                return problem(
-                    correlation_id,
-                    503,
-                    "invitation_proof_unavailable",
-                    "Invitation verification unavailable",
-                );
-            };
-            proof
-        }
-        (None, Some(proof)) => proof.to_owned(),
-        _ => return invalid_request(correlation_id),
+    let now = Date::now().as_millis();
+    if body.expires_at_ms <= now || body.expires_at_ms > now + INVITATION_MAX_LIFETIME_MS {
+        return invalid_request(correlation_id);
+    }
+    let Some(email) = normalize_invitation_email(&body.invited_email) else {
+        return invalid_request(correlation_id);
     };
-    let expected_tenant_version = match body.expected_tenant_version {
-        Some(value) => match AggregateVersion::new(value) {
-            Ok(value) => value,
-            Err(_) => return invalid_request(correlation_id),
-        },
-        None if managed => match application
-            .active_tenant_version(context.tenant_scope())
-            .await?
-        {
-            Some(version) => version,
-            None => return neutral_not_found(correlation_id),
-        },
-        None => return invalid_request(correlation_id),
+    let Some(contact_proof) = invitation_contact_proofs(
+        env,
+        context.tenant_scope().tenant_id(),
+        &invitation_id,
+        &email,
+    )?
+    .into_iter()
+    .next() else {
+        return problem(
+            correlation_id,
+            503,
+            "invitation_proof_unavailable",
+            "Invitation verification unavailable",
+        );
     };
-    let evidence = if managed {
-        // Persist a fingerprint of a keyed proof, never a plain email digest.
-        command_evidence::from_request(
-            request,
-            context,
-            &(
-                invitation_id.as_str(),
-                &contact_proof,
-                body.expires_at_ms,
-                body.expected_tenant_version,
-            ),
-        )
-    } else {
-        command_evidence::from_request(request, context, &body)
+    let expected_tenant_version = match application
+        .active_tenant_version(context.tenant_scope())
+        .await?
+    {
+        Some(version) => version,
+        None => return neutral_not_found(correlation_id),
     };
+    // Persist a fingerprint of a keyed proof, never a plain email digest.
+    let evidence = command_evidence::from_request(
+        request,
+        context,
+        &(invitation_id.as_str(), &contact_proof, body.expires_at_ms),
+    );
     let evidence = match evidence {
         Ok(value) => value,
         Err(_) => return invalid_request(correlation_id),
@@ -344,9 +317,6 @@ async fn accept_invitation(
         Ok(value) => value,
         Err(_) => return invalid_request(correlation_id),
     };
-    if body.identity_id.is_some() != body.actor_id.is_some() {
-        return invalid_request(correlation_id);
-    }
     let invitation_id = match InvitationId::parse(invitation_id) {
         Ok(value) => value,
         Err(_) => return invalid_request(correlation_id),
@@ -361,19 +331,11 @@ async fn accept_invitation(
     let tenant = verified.scope().tenant_id();
     let proofs = invitation_contact_proofs(env, tenant, &invitation_id, &email)?;
     let binding = [tenant.as_str(), verified.identity().subject()];
-    let identity_id = match IdentityId::parse(
-        body.identity_id
-            .clone()
-            .unwrap_or_else(|| bootstrap_identifier("identity", &binding)),
-    ) {
+    let identity_id = match IdentityId::parse(bootstrap_identifier("identity", &binding)) {
         Ok(value) => value,
         Err(_) => return invalid_request(correlation_id),
     };
-    let actor_id = match ActorId::parse(
-        body.actor_id
-            .clone()
-            .unwrap_or_else(|| bootstrap_identifier("actor", &binding)),
-    ) {
+    let actor_id = match ActorId::parse(bootstrap_identifier("actor", &binding)) {
         Ok(value) => value,
         Err(_) => return invalid_request(correlation_id),
     };
@@ -530,23 +492,13 @@ struct OwnerTransferRequest {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct InvitationCreateRequest {
     invitation_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    invited_contact_hmac: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    invited_email: Option<String>,
+    invited_email: String,
     expires_at_ms: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    expected_tenant_version: Option<u64>,
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct InvitationAcceptRequest {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    identity_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    actor_id: Option<String>,
-}
+struct InvitationAcceptRequest {}
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -625,16 +577,24 @@ mod tests {
 
         let invitation = r#"{
             "invitationId":"invitation_01JIDENTITYTRANSPORT",
-            "invitedContactHmac":"contact-hmac",
-            "expiresAtMs":100,
-            "expectedTenantVersion":1
+            "invitedEmail":"person@example.test",
+            "expiresAtMs":100
         }"#;
         assert!(serde_json::from_str::<InvitationCreateRequest>(invitation).is_ok());
-        let invitation_with_digest = r#"{
+        let legacy_invitation = r#"{
             "invitationId":"invitation_01JIDENTITYTRANSPORT",
             "invitedContactHmac":"contact-hmac",
+            "expiresAtMs":100
+        }"#;
+        assert!(serde_json::from_str::<InvitationCreateRequest>(legacy_invitation).is_err());
+        assert!(serde_json::from_str::<super::InvitationAcceptRequest>("{}").is_ok());
+        assert!(serde_json::from_str::<super::InvitationAcceptRequest>(
+            r#"{"identityId":"identity_legacy","actorId":"actor_legacy"}"#
+        ).is_err());
+        let invitation_with_digest = r#"{
+            "invitationId":"invitation_01JIDENTITYTRANSPORT",
+            "invitedEmail":"person@example.test",
             "expiresAtMs":100,
-            "expectedTenantVersion":1,
             "requestDigest":"legacy"
         }"#;
         assert!(serde_json::from_str::<InvitationCreateRequest>(invitation_with_digest).is_err());

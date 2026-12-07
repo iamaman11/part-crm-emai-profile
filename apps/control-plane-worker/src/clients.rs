@@ -146,7 +146,6 @@ async fn list_clients(request: &Request, env: &Env, tenant_id: &str) -> Result<R
         if !seen.insert(key.clone()) {
             return invalid_request(actor.actor().correlation_id().as_str());
         }
-        page.paginated = true;
         match key.as_ref() {
             "cursor" => {
                 let Ok(id) = ClientId::parse(value.into_owned()) else {
@@ -162,7 +161,7 @@ async fn list_clients(request: &Request, env: &Env, tenant_id: &str) -> Result<R
     let projection = client_registry_projection(env)?;
     match list_visible_clients(actor.actor(), membership_role(&actor), &projection, &page).await {
         Ok(mut clients) => {
-            let next_cursor = if page.paginated && clients.len() > CLIENT_DIRECTORY_PAGE_SIZE {
+            let next_cursor = if clients.len() > CLIENT_DIRECTORY_PAGE_SIZE {
                 clients.truncate(CLIENT_DIRECTORY_PAGE_SIZE);
                 clients
                     .last()
