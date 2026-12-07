@@ -169,9 +169,12 @@ class Harness:
         )
 
     def wrangler(self, *arguments: str, expect_success: bool = True) -> subprocess.CompletedProcess[str]:
+        npx = shutil.which("npx", path=self.env.get("PATH"))
+        if npx is None:
+            raise HarnessError("npx is required for the local Wrangler recovery scenarios")
         return self.run(
             [
-                "npx",
+                npx,
                 "--yes",
                 f"wrangler@{self.wrangler_version}",
                 *arguments,
