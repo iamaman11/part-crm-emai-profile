@@ -85,6 +85,15 @@ Browser history or third-party site data may have separate legal/contractual
 constraints. The UI must not promise deletion from external websites or provider
 systems.
 
+Проверка аварийного восстановления требует совместимого комплекта из каталога
+D1 и объектов R2. Наличие D1 Time Travel bookmark подтверждает доступную точку
+восстановления каталога. Оно не подтверждает сохранность соответствующих копий
+R2. Для приёмки на изолированном контуре извлеките точный CURRENT, проверьте
+наличие, размер и SHA-256 соответствующих объектов, затем подтвердите открытие
+Browser Profile после штатного Restore. Зафиксируйте фактические RPO и RTO,
+отдельно от результатов локальных SQLite-тестов. При расхождении каталога и R2
+сохраните исходные данные и передайте противоречие владельцу восстановления.
+
 ## 5. Support And Incident Access
 
 - No standing support access to profile payload.
