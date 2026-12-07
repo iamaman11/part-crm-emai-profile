@@ -174,6 +174,14 @@ fn recheck_workspace_after_writer_admission(
     admit_existing_workspace(current, intent)
 }
 
+pub(crate) fn prepare_local_workspace(
+    root: &MaterializationRoot,
+    intent: &InitialProfileOpen,
+) -> Result<crate::local_profile::GenerationWorkspace, LocalOpenError> {
+    let generation = local_generation(intent)?;
+    open_or_create_workspace(root, intent, &generation)
+}
+
 fn open_or_create_workspace(
     root: &MaterializationRoot,
     intent: &InitialProfileOpen,
@@ -1134,14 +1142,10 @@ pub(crate) fn open_with_before_launch_and_after_close(
     after_close: impl FnOnce(Result<(), LocalOpenError>),
 ) -> Result<(), LocalOpenError> {
     let local_started = Instant::now();
-    let generation = local_generation(intent)?;
-    let workspace = open_or_create_workspace(root, intent, &generation)?;
-    // Do not acquire ClosedSyncAdmission here. That gate belongs exclusively
-    // to the CLOUD Sync worker; keeping it through remote HTTP/R2 attempts
-    // previously made an otherwise valid offline re-Open fail for minutes.
-    // The actual native browser writer and inherited Windows launch guard
-    // still protect local bytes while Firefox runs, and Sync must re-acquire
-    // that same writer around every inventory/seal/local-state mutation.
+    let workspace = prepare_local_workspace(root, intent)?;
+    // Shipping composition holds the operation admission through Open and
+    // final Save. This native owner must not acquire it a second time.
+    // The browser writer lock remains independent and covers native files.
     let result = open_under_profile_admission(
         root,
         intent,

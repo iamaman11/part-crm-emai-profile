@@ -144,10 +144,10 @@ def check_sources(sources: dict[str, str]) -> list[str]:
 
     initial = function_body(shipping, "pub fn run_initial(")
     local_open = initial.find("crate::local_browser_open::open_with_before_launch_and_after_close(")
-    # Native Open has independent OS writer admission; cloud Save runs only
-    # after a current-run verified Clean close and acquires its OWN sync owner.
+    # The outer shipping operation admission and exact cloud lease survive
+    # native writer release; Save is still admitted only by a proven Close.
     confirmation = initial.find("if native_close_admits_automatic_sync(&open_result)", local_open)
-    sync_handoff = initial.find("run_closed_sync(&effective)", confirmation)
+    sync_handoff = initial.find("run_closed_sync_with_admission(", confirmation)
     if (
         local_open < 0
         or confirmation < local_open
@@ -169,7 +169,7 @@ def check_sources(sources: dict[str, str]) -> list[str]:
         failures.append("the existing closed Sync process must retain bounded recovery retries")
     if "ClosedSyncAdmission::try_acquire(&initial)" not in function_body(shipping, "pub fn run_closed_sync("):
         failures.append("one whole-operation per-profile OS Sync owner is required")
-    if "run_closed_sync_with_admission(intent, &binding, &root, &config.control_plane_origin)" not in shipping:
+    if "run_closed_sync_with_admission(intent, &binding, &root, &config.control_plane_origin, None)" not in shipping:
         failures.append("native closed Sync and Open must share the same Sync implementation")
     if "attempt >= MAX_CLOSED_SYNC_ATTEMPTS" not in closed:
         failures.append("closed Sync must stop after bounded retries and preserve local evidence")
@@ -327,8 +327,14 @@ def check_sources(sources: dict[str, str]) -> list[str]:
         failures.append("local Open must accept the latest valid local marker without a pre-Open cloud Sync")
     initial = function_body(shipping, "pub fn run_initial(")
     before_open = initial.split("crate::local_browser_open::open_with_before_launch_and_after_close(", 1)[0]
-    if "run_closed_sync(" in before_open:
+    if "run_closed_sync(" in before_open or "run_closed_sync_with_admission(" in before_open:
         failures.append("ordinary local Open must not trigger a pre-launch cloud Sync")
+    if not (0 <= initial.find("ClosedSyncAdmission::try_acquire(&workspace)")
+            < initial.find("ReadyProfileLease::acquire(") < local_open):
+        failures.append("shipping Open must retain one native operation admission and READY lease")
+    if not (sync_handoff < initial.find("owner.finish(confirmed.is_some())")
+            < initial.find("drop(operation)")):
+        failures.append("confirmed Save must precede clean ownership release")
     for required in ("read_open_current(intent, &mut transport)", "matches_open_current(",
                      "clean_current_refresh_eligible(", "refresh_authoritative_current("):
         if required not in before_open:

@@ -12,9 +12,9 @@ const GENERATION_DEPTH_FROM_ROOT: usize = 3;
 const NATIVE_LAUNCH_ADMISSION: &str = ".profile-platform.launch-admission";
 
 #[cfg(any(windows, test))]
-/// One kernel-only Sync admission for a specific tenant/profile, held from the
-/// first closed-snapshot decision through cloud CURRENT acknowledgement.
-/// It is NOT browser ownership, a persisted Save receipt or a second Sync engine.
+/// One kernel-only operation admission for a specific tenant/profile. Shipping
+/// holds it through Open and final Save, or during explicit closed recovery.
+/// It is not cloud authority, a Save receipt or a second Sync engine.
 /// A crashed process releases both OS handles; files and pending evidence survive.
 #[derive(Debug)]
 pub(crate) struct ClosedSyncAdmission {

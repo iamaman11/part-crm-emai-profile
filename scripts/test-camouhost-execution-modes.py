@@ -714,7 +714,10 @@ def main() -> int:
     )[0]
     # The authenticated server readback selects DRAFT/READY and exact CURRENT
     # before the sole native launch; a matching local copy needs no R2 body.
-    assert "run_closed_sync(&effective)" in run_initial
+    assert "run_closed_sync_with_admission(" in run_initial
+    assert "ClosedSyncAdmission::try_acquire(&workspace)" in run_initial
+    assert "ReadyProfileLease::acquire(" in run_initial
+    assert "owner.finish(confirmed.is_some())" in run_initial
     assert "run_closed_sync_with_admission(" in composition
     assert "read_open_current(intent, &mut transport)" in run_initial
     assert "refresh_authoritative_current(" in run_initial
@@ -726,7 +729,7 @@ def main() -> int:
     # Network Sync follows a verified native Close, never local Open.
     assert run_initial.index(
         "if native_close_admits_automatic_sync(&open_result)"
-    ) < run_initial.index("run_closed_sync(&effective)")
+    ) < run_initial.index("run_closed_sync_with_admission(")
     assert "if dirty {" not in run_initial
     assert "crate::local_browser_open::LocalOpenError::StaleLocalWorkspace" not in run_initial
     # Automatic cloud Save needs a positively confirmed native close;
