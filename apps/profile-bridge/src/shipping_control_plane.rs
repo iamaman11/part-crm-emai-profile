@@ -339,6 +339,8 @@ struct CoordinatorCursor {
     // One exact idempotent command may have reached DO while its HTTP reply
     // was lost. Never mint a second heartbeat key/sequence during retry.
     pending_heartbeat: Option<CoordinatorCommandRequestDto>,
+    // An uncertain Release must never be replaced by another command.
+    pending_release: Option<CoordinatorCommandRequestDto>,
 }
 
 pub struct ControlPlaneCoordinator<T> {
@@ -465,42 +467,73 @@ where
         lease: &ProfileLease,
         disposition: CoordinatorReleaseDispositionDto,
     ) -> Result<(), ShippingControlPlaneError> {
+        // Resolve an unknown Renew before constructing a different command
+        // with the same sequence.
+        let pending_heartbeat = self
+            .cursor
+            .as_ref()
+            .filter(|value| cursor_matches_lease(value, lease))
+            .ok_or(ShippingControlPlaneError::InvalidResponse)?
+            .pending_heartbeat
+            .is_some();
+        if pending_heartbeat {
+            self.heartbeat_lease(lease)?;
+        }
         let cursor = self
             .cursor
             .as_ref()
             .filter(|value| cursor_matches_lease(value, lease))
             .cloned()
             .ok_or(ShippingControlPlaneError::InvalidResponse)?;
-        let sequence = cursor
-            .sequence
-            .checked_add(1)
-            .ok_or(ShippingControlPlaneError::InvalidResponse)?;
-        let request = CoordinatorCommandRequestDto {
-            idempotency_key: next_idempotency_key()?.as_str().to_owned(),
-            sequence,
-            expected_version: cursor.version,
-            command: CoordinatorCommandDto::Release {
-                session_id: cursor.session_id.as_str().to_owned(),
-                epoch: cursor.epoch,
-                fencing_token: cursor.fencing_token.as_str().to_owned(),
-                disposition,
-            },
+        let replaying = cursor.pending_release.is_some();
+        let request = if let Some(request) = cursor.pending_release.clone() {
+            if !matches!(
+                &request.command,
+                CoordinatorCommandDto::Release {
+                    disposition: original, ..
+                } if *original == disposition
+            ) {
+                return Err(ShippingControlPlaneError::InvalidResponse);
+            }
+            request
+        } else {
+            let sequence = cursor
+                .sequence
+                .checked_add(1)
+                .ok_or(ShippingControlPlaneError::InvalidResponse)?;
+            CoordinatorCommandRequestDto {
+                idempotency_key: next_idempotency_key()?.as_str().to_owned(),
+                sequence,
+                expected_version: cursor.version,
+                command: CoordinatorCommandDto::Release {
+                    session_id: cursor.session_id.as_str().to_owned(),
+                    epoch: cursor.epoch,
+                    fencing_token: cursor.fencing_token.as_str().to_owned(),
+                    disposition,
+                },
+            }
         };
-        // A lost response is not a new Release. Replay only this exact
-        // request, including its idempotency key and fenced sequence.
         let (response, retried) =
             match self.command(&cursor.tenant_id, &cursor.profile_id, &request) {
-                Ok(response) => (response, false),
+                Ok(response) => (response, replaying),
                 Err(
                     ShippingControlPlaneError::Transport
-                    | ShippingControlPlaneError::HttpServerUncertain,
-                ) => (
-                    self.command(&cursor.tenant_id, &cursor.profile_id, &request)?,
-                    true,
-                ),
+                    | ShippingControlPlaneError::HttpServerUncertain
+                    | ShippingControlPlaneError::InvalidResponse,
+                ) => {
+                    // Retain the identity even if the bounded replay fails.
+                    self.cursor
+                        .as_mut()
+                        .ok_or(ShippingControlPlaneError::InvalidResponse)?
+                        .pending_release = Some(request.clone());
+                    (
+                        self.command(&cursor.tenant_id, &cursor.profile_id, &request)?,
+                        true,
+                    )
+                }
                 Err(error) => return Err(error),
             };
-        validate_released_response(&response, &cursor, sequence, disposition, retried)?;
+        validate_released_response(&response, &cursor, request.sequence, disposition, retried)?;
         self.cursor = None;
         Ok(())
     }
@@ -596,6 +629,7 @@ where
             sequence: response.sequence,
             timing,
             pending_heartbeat: None,
+            pending_release: None,
         });
         Ok(lease)
     }
@@ -634,6 +668,9 @@ where
             .filter(|value| cursor_matches_lease(value, lease))
             .cloned()
             .ok_or(Self::Error::InvalidResponse)?;
+        if cursor.pending_release.is_some() {
+            return Err(Self::Error::InvalidResponse);
+        }
         let pending = cursor.pending_heartbeat.is_some();
         let request = if let Some(unknown) = cursor.pending_heartbeat.clone() {
             unknown
@@ -1999,6 +2036,7 @@ mod tests {
                     hard_expires_at_ms: 900_000,
                 },
                 pending_heartbeat: None,
+                pending_release: None,
             }),
         });
         let mut first = shared.clone();
@@ -2145,6 +2183,7 @@ mod tests {
                         hard_expires_at_ms: 900_000,
                     },
                     pending_heartbeat: None,
+                    pending_release: None,
                 }),
             };
             let first_error = if initial_status.is_some() {
@@ -2246,6 +2285,7 @@ mod tests {
                         hard_expires_at_ms: 900_000,
                     },
                     pending_heartbeat: None,
+                    pending_release: None,
                 }),
             };
             let uncertain = matches!(status, 408 | 429) || status >= 500;
@@ -2313,6 +2353,7 @@ mod tests {
                     hard_expires_at_ms: 900_000,
                 },
                 pending_heartbeat: None,
+                pending_release: None,
             };
             Ok(Self {
                 coordinator: ControlPlaneCoordinator {
@@ -2579,6 +2620,7 @@ mod tests {
                             hard_expires_at_ms: 900_000,
                         },
                         pending_heartbeat: None,
+                        pending_release: None,
                     }),
                 },
                 lease,
@@ -2645,6 +2687,101 @@ mod tests {
         );
         assert_eq!(refused.transport.requests.len(), 1);
         assert!(refused.cursor.is_some());
+
+        // Both replies may be lost. The live cursor must retain the exact
+        // Release and reject Renew or a change of disposition until resolved.
+        let (mut unknown, unknown_lease) = coordinator(CoordinatorStatusDto::Idle)?;
+        let reply = unknown
+            .transport
+            .responses
+            .pop_front()
+            .ok_or("missing reply")?;
+        let mut replay: CoordinatorResponseDto = serde_json::from_slice(reply.body())?;
+        replay.replayed = true;
+        unknown.transport.responses.extend([
+            MachineHttpResponse::new(503, Vec::new()),
+            MachineHttpResponse::new(503, Vec::new()),
+        ]);
+        assert_eq!(
+            unknown.close_confirmed_save(&unknown_lease),
+            Err(ShippingControlPlaneError::HttpServerUncertain)
+        );
+        assert_eq!(
+            unknown.heartbeat_lease(&unknown_lease),
+            Err(ShippingControlPlaneError::InvalidResponse)
+        );
+        assert_eq!(
+            unknown.close_lease(&unknown_lease),
+            Err(ShippingControlPlaneError::InvalidResponse)
+        );
+        assert_eq!(unknown.transport.requests.len(), 2);
+        unknown
+            .transport
+            .responses
+            .push_back(MachineHttpResponse::new(200, serde_json::to_vec(&replay)?));
+        unknown.close_confirmed_save(&unknown_lease)?;
+        assert!(unknown.cursor.is_none());
+        assert_eq!(unknown.transport.requests.len(), 3);
+        assert_eq!(unknown.transport.requests[0], unknown.transport.requests[1]);
+        assert_eq!(unknown.transport.requests[1], unknown.transport.requests[2]);
+
+        // An unknown Renew must be resolved before Release can consume the
+        // next sequence. A fresh snapshot proves that the replay is current.
+        let (mut closing, closing_lease) = coordinator(CoordinatorStatusDto::Idle)?;
+        let reply = closing
+            .transport
+            .responses
+            .pop_front()
+            .ok_or("missing reply")?;
+        let mut released: CoordinatorResponseDto = serde_json::from_slice(reply.body())?;
+        let mut renewed = released.clone();
+        renewed.outcome = CoordinatorOutcomeDto::HeartbeatAccepted;
+        renewed.replayed = true;
+        renewed.fencing_token = Some(closing_lease.fencing_token().as_str().to_owned());
+        renewed.epoch = Some(closing_lease.epoch());
+        renewed.projection.status = CoordinatorStatusDto::Active;
+        renewed.projection.next_epoch = 8;
+        renewed.projection.active_session_id =
+            Some(closing_lease.session_id().as_str().to_owned());
+        renewed.projection.active_device_id =
+            Some(closing_lease.device_id().as_str().to_owned());
+        renewed.projection.active_epoch = Some(closing_lease.epoch());
+        renewed.projection.idle_expires_at_ms = Some(60_000);
+        renewed.projection.hard_expires_at_ms = Some(900_000);
+        let mut fresh = renewed.clone();
+        fresh.outcome = CoordinatorOutcomeDto::Snapshot;
+        fresh.fencing_token = None;
+        fresh.epoch = None;
+        released.version += 1;
+        released.sequence += 1;
+        released.projection.version = released.version;
+        released.projection.sequence = released.sequence;
+        closing.transport.responses.extend([
+            MachineHttpResponse::new(503, Vec::new()),
+            MachineHttpResponse::new(200, serde_json::to_vec(&renewed)?),
+            MachineHttpResponse::new(200, serde_json::to_vec(&fresh)?),
+            MachineHttpResponse::new(200, serde_json::to_vec(&released)?),
+        ]);
+        assert_eq!(
+            closing.heartbeat_lease(&closing_lease),
+            Err(ShippingControlPlaneError::HttpServerUncertain)
+        );
+        closing.close_confirmed_save(&closing_lease)?;
+        assert!(closing.cursor.is_none());
+        assert_eq!(closing.transport.requests.len(), 4);
+        assert_eq!(closing.transport.requests[0], closing.transport.requests[1]);
+        assert_eq!(closing.transport.requests[2].0, MachineHttpMethod::Get);
+        let release: CoordinatorCommandRequestDto =
+            serde_json::from_slice(&closing.transport.requests[3].2)?;
+        assert_eq!(release.sequence, 15);
+        assert_eq!(release.expected_version, 12);
+        assert!(matches!(
+            release.command,
+            CoordinatorCommandDto::Release {
+                disposition: CoordinatorReleaseDispositionDto::Clean,
+                ..
+            }
+        ));
 
         let (mut cancelled, cancelled_lease) = coordinator(CoordinatorStatusDto::Idle)?;
         cancelled.close_without_browser_use(&cancelled_lease)?;
