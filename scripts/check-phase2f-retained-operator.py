@@ -142,7 +142,7 @@ def check_sources(sources: dict[str, str]) -> list[str]:
         if required not in cli:
             failures.append(f"shipping Bridge CLI lost single native Open/Sync dispatch: {required}")
 
-    initial = function_body(shipping, "pub fn run_initial(")
+    initial = function_body(shipping, "fn run_initial_attempt(")
     local_open = initial.find("crate::local_browser_open::open_with_before_launch_and_after_close(")
     # The outer shipping operation admission and exact cloud lease survive
     # native writer release; Save is still admitted only by a proven Close.
@@ -250,7 +250,7 @@ def check_sources(sources: dict[str, str]) -> list[str]:
         not guarded_effects(ready, ready_effects)
         or not guarded_effect(publish_ready, "finish_pending_sync_under_writer(root, &active",
                               require_native_gate=True)
-        or not (0 <= publish_ready.find(".finish()")
+        or not (0 <= publish_ready.find(".quiesce()")
                 < publish_ready.find("finish_pending_sync_under_writer("))
         or ready.count("publish_prepared_ready_snapshot(") != 2
     ):
@@ -346,7 +346,7 @@ def check_sources(sources: dict[str, str]) -> list[str]:
         or "current.base_generation_id() != observed.base_generation_id()" in recheck
     ):
         failures.append("local Open must accept the latest valid local marker without a pre-Open cloud Sync")
-    initial = function_body(shipping, "pub fn run_initial(")
+    initial = function_body(shipping, "fn run_initial_attempt(")
     before_open = initial.split("crate::local_browser_open::open_with_before_launch_and_after_close(", 1)[0]
     if "run_closed_sync(" in before_open or "run_closed_sync_with_admission(" in before_open:
         failures.append("ordinary local Open must not trigger a pre-launch cloud Sync")
@@ -358,6 +358,7 @@ def check_sources(sources: dict[str, str]) -> list[str]:
     clean_release = re.search(r"owner\s*\.finish\(confirmed\.is_some\(\)\)", initial)
     if clean_release is None or not (
         sync_handoff < clean_release.start() < initial.find("drop(operation)")
+        < initial.find(".finish()", initial.find("drop(operation)"))
     ):
         failures.append("confirmed Save must precede clean ownership release")
     for required in ("read_open_current(intent, &mut transport)", "matches_open_current(",

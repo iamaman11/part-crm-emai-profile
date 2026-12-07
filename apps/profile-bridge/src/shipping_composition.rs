@@ -1941,7 +1941,7 @@ mod windows {
         // No local receipt, retry or lease transfer can race the accepted
         // native reopen. The network publication used only the sealed file.
         reopen
-            .finish()
+            .quiesce()
             .map_err(|_| ClosedReadySyncError::Unconfirmed)?;
         outcome?;
         if !scope.is_healthy() {
@@ -2050,7 +2050,7 @@ mod windows {
                         reopen.sealed();
                         Ok(())
                     }
-                    ClosedSnapshotBoundary::PublicationFinished => reopen.finish().map_err(|_| {
+                    ClosedSnapshotBoundary::PublicationFinished => reopen.quiesce().map_err(|_| {
                         crate::generation_initialization::InitialProfileError::SavedRecovery
                     }),
                 },
@@ -2058,7 +2058,7 @@ mod windows {
             // A reopened browser without verified Close is terminal for
             // automatic Save; never enter cloud recovery or retry in this case.
             reopen
-                .finish()
+                .quiesce()
                 .map_err(ShippingCompositionError::LocalOpen)?;
             let outcome = match initial {
                 Ok(progress) => Ok(progress),
@@ -2804,6 +2804,7 @@ mod windows {
             &root,
             &config.control_plane_origin,
             None,
+            &mut SaveReopenGate::default(),
         )?;
         // A no-op closed recovery can still have an uncertain previous
         // Release. Verify the existing cloud copy and recover only through
@@ -2845,6 +2846,7 @@ mod windows {
         root: &MaterializationRoot,
         origin: &str,
         retained: Option<&ProfileSessionLease>,
+        reopen: &mut SaveReopenGate,
     ) -> Result<Option<(GenerationId, u64)>, ShippingCompositionError> {
         let mut retry_delay_seconds = 2_u64;
         let mut attempt = 0_u64;
@@ -2910,11 +2912,11 @@ mod windows {
             if retained.is_some_and(|scope| !scope.is_healthy()) {
                 return Err(ShippingCompositionError::SyncUnconfirmed);
             }
-            let mut reopen = start_reopen_gate(&effective, binding, root, retained);
+            reopen.begin_attempt();
             let outcome =
-                sync_after_native_close(&effective, binding, root, origin, retained, &mut reopen);
+                sync_after_native_close(&effective, binding, root, origin, retained, reopen);
             reopen
-                .finish()
+                .quiesce()
                 .map_err(ShippingCompositionError::LocalOpen)?;
             if matches!(outcome, Err(ShippingCompositionError::SyncLeaseConflict)) {
                 report::record_current(
@@ -3411,6 +3413,13 @@ mod windows {
     pub fn run_initial(
         intent: &crate::generation_initialization::InitialProfileOpen,
     ) -> Result<(), ShippingCompositionError> {
+        run_initial_attempt(intent, true)
+    }
+
+    fn run_initial_attempt(
+        intent: &crate::generation_initialization::InitialProfileOpen,
+        retry_after_release: bool,
+    ) -> Result<(), ShippingCompositionError> {
         // The CRM URI selects a profile, not authoritative cloud bytes.
         if recover_delivery_before_open()? {
             return Ok(());
@@ -3443,14 +3452,17 @@ mod windows {
                 if request_reopen(&pipe_name(&root, intent, binding.device_id())) {
                     return Ok(());
                 }
-                if ClosedSyncAdmission::try_acquire(workspace)
+                let available = ClosedSyncAdmission::try_acquire(workspace)
                     .map_err(|_| ShippingCompositionError::SyncUnconfirmed)?
-                    .is_none()
-                {
-                    return Err(ShippingCompositionError::LocalOpen(
-                        crate::local_browser_open::LocalOpenError::OperationInProgress,
-                    ));
+                    .is_some();
+                if available && retry_after_release {
+                    // The prior owner completed while this request was in
+                    // the pipe. Start once with fresh local and cloud CURRENT.
+                    return run_initial_attempt(intent, false);
                 }
+                return Err(ShippingCompositionError::LocalOpen(
+                    crate::local_browser_open::LocalOpenError::OperationInProgress,
+                ));
             }
         }
         let application = WindowsDeviceApplication::from_system(
@@ -3565,6 +3577,12 @@ mod windows {
                 if request_reopen(&pipe_name(&root, intent, binding.device_id())) {
                     return Ok(());
                 }
+                let available = ClosedSyncAdmission::try_acquire(&workspace)
+                    .map_err(|_| ShippingCompositionError::SyncUnconfirmed)?
+                    .is_some();
+                if available && retry_after_release {
+                    return run_initial_attempt(intent, false);
+                }
                 return Err(ShippingCompositionError::LocalOpen(
                     crate::local_browser_open::LocalOpenError::OperationInProgress,
                 ));
@@ -3620,6 +3638,7 @@ mod windows {
             owner.reopen_runtime = Some((delivery.runtime_root().to_path_buf(), transport.clone()));
         }
         let mut saved = None;
+        let mut reopen = SaveReopenGate::default();
         let result = crate::local_browser_open::open_with_before_launch_and_after_close(
             &root,
             &effective,
@@ -3631,12 +3650,14 @@ mod windows {
                 // The native writer has been released. Only the existing closed
                 // Sync owner may publish and confirm a new cloud generation.
                 if native_close_admits_automatic_sync(&open_result) {
+                    reopen = start_reopen_gate(&effective, &binding, &root, retained.as_ref());
                     saved = Some(run_closed_sync_with_admission(
                         &effective,
                         &binding,
                         &root,
                         &config.control_plane_origin,
                         retained.as_ref(),
+                        &mut reopen,
                     ));
                 }
             },
@@ -3649,6 +3670,11 @@ mod windows {
                 .map_err(closed_ready_error)?;
         }
         drop(operation);
+        // Only now may a waiting pipe client retry normal Open against a
+        // freshly read CURRENT. There is no second owner or timed pause.
+        reopen
+            .finish()
+            .map_err(ShippingCompositionError::LocalOpen)?;
         if let Some((generation, version)) = confirmed {
             try_admit_retirement_after_confirmed_save(
                 &effective,
@@ -3923,6 +3949,7 @@ mod windows {
                 &root,
                 "https://127.0.0.1:1",
                 None,
+                &mut SaveReopenGate::default(),
             );
             assert!(
                 matches!(
@@ -4010,6 +4037,7 @@ mod windows {
                 &root,
                 "https://staging.alegria.by",
                 None,
+                &mut SaveReopenGate::default(),
             )?
             .ok_or("dirty closed STAGING test did not confirm a new Save")?;
             let after = root.open_profile_current(binding.tenant_id(), &profile_id)?;
@@ -4377,6 +4405,7 @@ mod windows {
                 &root,
                 "https://staging.alegria.by",
                 None,
+                &mut SaveReopenGate::default(),
             )?;
             assert!(
                 ack.proved(),
@@ -4428,6 +4457,7 @@ mod windows {
                 &root,
                 "https://staging.alegria.by",
                 None,
+                &mut SaveReopenGate::default(),
             )?;
             let still_current = read_only.download_capability(binding.tenant_id(), &profile_id)?;
             let still_local = root.open_profile_current(binding.tenant_id(), &profile_id)?;
@@ -4537,6 +4567,7 @@ mod windows {
                 &root,
                 "https://staging.alegria.by",
                 None,
+                &mut SaveReopenGate::default(),
             )?;
             let after = root.open_profile_current(binding.tenant_id(), &profile_id)?;
             assert_eq!(after.profile_version(), version + 1);

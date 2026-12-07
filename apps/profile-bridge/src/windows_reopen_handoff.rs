@@ -6,7 +6,7 @@ use crate::local_profile::MaterializationRoot;
 use profile_platform_primitives::DeviceId;
 use sha2::{Digest, Sha256};
 use std::os::windows::ffi::OsStrExt;
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -23,6 +23,7 @@ const REQUEST_DEADLINE: Duration = Duration::from_secs(120);
 enum SavePhase {
     Capturing,
     Sealed,
+    Finalizing,
     Finished,
 }
 
@@ -79,12 +80,15 @@ pub(crate) fn request_reopen(name: &str) -> bool {
     })
 }
 
-/// One short-lived request receiver per closed snapshot attempt. It cannot
-/// mint or release a lease, read browser files, or publish a generation.
+/// One short-lived request receiver for the entire closed Save operation.
+/// It cannot mint or release a lease, read browser files, or publish a generation.
 #[derive(Default)]
 pub(crate) struct SaveReopenGate {
     phase: Option<watch::Sender<SavePhase>>,
     worker: Option<thread::JoinHandle<Result<(), LocalOpenError>>>,
+    // Serializes the accepted native launch with receipt reconciliation.
+    // The existing native writer still protects the actual Firefox bytes.
+    activity: Arc<Mutex<Option<LocalOpenError>>>,
     failure: Option<LocalOpenError>,
 }
 
@@ -96,9 +100,11 @@ impl SaveReopenGate {
     ) -> Self {
         let (phase, receiver) = watch::channel(SavePhase::Capturing);
         let (started, ready) = mpsc::sync_channel(1);
+        let activity = Arc::new(Mutex::new(None));
+        let worker_activity = Arc::clone(&activity);
         let Ok(worker) = thread::Builder::new()
             .name("profile-reopen".to_owned())
-            .spawn(move || serve(&name, receiver, started, authorize, reopen))
+            .spawn(move || serve(&name, receiver, started, &worker_activity, authorize, reopen))
         else {
             return Self::default();
         };
@@ -109,7 +115,16 @@ impl SaveReopenGate {
         Self {
             phase: Some(phase),
             worker: Some(worker),
+            activity,
             failure: None,
+        }
+    }
+
+    /// Begin the next sequential Save without recreating the pipe or losing
+    /// a request that arrived while the previous receipt was finalized.
+    pub(crate) fn begin_attempt(&self) {
+        if let Some(phase) = &self.phase {
+            phase.send_replace(SavePhase::Capturing);
         }
     }
 
@@ -122,9 +137,22 @@ impl SaveReopenGate {
         }
     }
 
-    /// Stop admitting new Opens and join any native browser already accepted.
-    /// The original owner must do this BEFORE reconciling its local receipt,
-    /// retrying a failed publication, or releasing the shared cloud lease.
+    /// Stop admitting new native launches before receipt reconciliation.
+    /// Join the already admitted browser, but keep the receiver alive.
+    /// A request arriving now waits for the next seal or owner completion.
+    pub(crate) fn quiesce(&self) -> Result<(), LocalOpenError> {
+        if let Some(phase) = &self.phase {
+            phase.send_replace(SavePhase::Finalizing);
+        }
+        let activity = self
+            .activity
+            .lock()
+            .map_err(|_| LocalOpenError::BrowserNotClosedCleanly)?;
+        (*activity).map_or(Ok(()), Err)
+    }
+
+    /// Stop the receiver after final ownership release (or failed operation).
+    /// A waiting caller must independently obtain native admission again.
     pub(crate) fn finish(&mut self) -> Result<(), LocalOpenError> {
         if let Some(phase) = self.phase.take() {
             phase.send_replace(SavePhase::Finished);
@@ -161,7 +189,7 @@ async fn wait_sealed(phase: &mut watch::Receiver<SavePhase>) -> bool {
         match *phase.borrow_and_update() {
             SavePhase::Sealed => return true,
             SavePhase::Finished => return false,
-            SavePhase::Capturing => {}
+            SavePhase::Capturing | SavePhase::Finalizing => {}
         }
         if phase.changed().await.is_err() {
             return false;
@@ -173,6 +201,7 @@ fn serve<A>(
     name: &str,
     mut phase: watch::Receiver<SavePhase>,
     started: mpsc::SyncSender<bool>,
+    activity: &Mutex<Option<LocalOpenError>>,
     mut authorize: impl FnMut() -> Option<A>,
     mut reopen: impl FnMut(A) -> Result<(), LocalOpenError>,
 ) -> Result<(), LocalOpenError> {
@@ -215,33 +244,49 @@ fn serve<A>(
                     matches!(result, Ok(Ok(_)))
                 }
             };
-            read && command == [OPEN_REQUEST] && wait_sealed(&mut phase).await
+            read && command == [OPEN_REQUEST]
         });
-        // The owner reauthorizes the exact profile with its existing
-        // machine-bound application session outside the Tokio I/O runtime.
-        let authority = if requested && *phase.borrow() == SavePhase::Sealed {
-            authorize()
-        } else {
-            None
-        };
-        let accepted = authority.is_some() && *phase.borrow() == SavePhase::Sealed;
-        let reply = if accepted {
-            OPEN_ACCEPTED
-        } else {
-            OPEN_REFUSED
-        };
-        let delivered = runtime.block_on(async {
-            matches!(
-                tokio::time::timeout(PIPE_IO_DEADLINE, pipe.write_all(&[reply])).await,
-                Ok(Ok(()))
-            )
-        });
-        if accepted && delivered {
-            if let Some(authority) = authority {
-                // Keep the sole pipe instance connected while Firefox runs.
-                // A duplicate Open cannot queue behind a live browser.
-                reopen(authority)?;
+        let mut replied = false;
+        while requested && runtime.block_on(wait_sealed(&mut phase)) {
+            let mut active = activity
+                .lock()
+                .map_err(|_| LocalOpenError::BrowserNotClosedCleanly)?;
+            // quiesce() publishes Finalizing before acquiring this same
+            // mutex. A request that lost the race waits for the next seal;
+            // one that won may finish under the still retained cloud lease.
+            if *phase.borrow() != SavePhase::Sealed {
+                continue;
             }
+            // Reauthorize the exact profile using the existing machine session.
+            let authority = authorize();
+            let reply = if authority.is_some() {
+                OPEN_ACCEPTED
+            } else {
+                OPEN_REFUSED
+            };
+            let delivered = runtime.block_on(async {
+                matches!(
+                    tokio::time::timeout(PIPE_IO_DEADLINE, pipe.write_all(&[reply])).await,
+                    Ok(Ok(()))
+                )
+            });
+            replied = true;
+            if let Some(authority) = authority.filter(|_| delivered) {
+                // One connected instance: no duplicate request can launch
+                // while this Firefox owns the independent native writer.
+                if let Err(error) = reopen(authority) {
+                    *active = Some(error);
+                    return Err(error);
+                }
+            }
+            break;
+        }
+        if !replied {
+            // On completion the client rechecks the OS operation lock and
+            // reloads authoritative CURRENT; this is never launch authority.
+            let _ = runtime.block_on(async {
+                tokio::time::timeout(PIPE_IO_DEADLINE, pipe.write_all(&[OPEN_REFUSED])).await
+            });
         }
         if pipe.disconnect().is_err() {
             return Ok(());
@@ -292,6 +337,49 @@ mod tests {
         close.send(())?;
         gate.finish()?;
         assert!(!request_reopen(&name));
+        Ok(())
+    }
+
+    #[test]
+    fn finalization_keeps_the_request_receiver_for_the_next_snapshot()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let name = test_name();
+        let (opened, observed) = mpsc::channel();
+        let mut gate = SaveReopenGate::start(
+            name.clone(),
+            || Some(()),
+            move |()| {
+                opened
+                    .send(())
+                    .map_err(|_| LocalOpenError::LaunchConfirmation)
+            },
+        );
+        assert!(gate.worker.is_some());
+        gate.sealed();
+        gate.quiesce()?;
+        let (connected, connection) = mpsc::channel();
+        let client = thread::spawn(move || -> Result<bool, std::io::Error> {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            runtime.block_on(async {
+                let mut pipe = ClientOptions::new().open(&name)?;
+                pipe.write_all(&[OPEN_REQUEST]).await?;
+                connected.send(()).map_err(std::io::Error::other)?;
+                let mut reply = [OPEN_REFUSED];
+                tokio::time::timeout(Duration::from_secs(5), pipe.read_exact(&mut reply))
+                    .await??;
+                Ok(reply == [OPEN_ACCEPTED])
+            })
+        });
+        connection.recv_timeout(Duration::from_secs(5))?;
+        assert!(observed.try_recv().is_err());
+        gate.begin_attempt();
+        gate.sealed();
+        assert!(client.join().map_err(|_| "client panicked")??);
+        observed.recv_timeout(Duration::from_secs(5))?;
+        gate.quiesce()?;
+        gate.finish()?;
         Ok(())
     }
 
