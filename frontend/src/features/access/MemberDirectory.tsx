@@ -1,16 +1,18 @@
-import { useQuery } from '@tanstack/react-query';
+import { useInfiniteQuery } from '@tanstack/react-query';
 import { useTenant } from '../../app/TenantContext';
 import { listMembers } from './api';
 import { StatusMessage } from '../../shared/ui/StatusMessage';
 
 export function MemberDirectory() {
   const { tenantId } = useTenant();
-  const query = useQuery({
+  const query = useInfiniteQuery({
     queryKey: ['operator-query', tenantId, 'members'],
-    queryFn: ({ signal }) => listMembers(tenantId, signal),
+    initialPageParam: null as string | null,
+    queryFn: ({ signal, pageParam }) => listMembers(tenantId, signal, pageParam),
+    getNextPageParam: (page) => page.nextCursor ?? undefined,
     enabled: tenantId.length > 0,
   });
-  const members = query.data?.members ?? [];
+  const members = query.data?.pages.flatMap((page) => page.members) ?? [];
 
   return (
     <section className="panel full-span" aria-labelledby="member-directory-title">
@@ -42,8 +44,10 @@ export function MemberDirectory() {
           </table>
         </div>
       )}
-      {query.data?.nextCursor && (
-        <p className="muted">More members are available through the bounded server cursor.</p>
+      {query.hasNextPage && (
+        <button type="button" disabled={query.isFetchingNextPage} onClick={() => { void query.fetchNextPage(); }}>
+          {query.isFetchingNextPage ? 'Loading members…' : 'Load more members'}
+        </button>
       )}
     </section>
   );
