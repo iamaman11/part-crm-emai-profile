@@ -488,17 +488,18 @@ where
         };
         // A lost response is not a new Release. Replay only this exact
         // request, including its idempotency key and fenced sequence.
-        let (response, retried) = match self.command(&cursor.tenant_id, &cursor.profile_id, &request) {
-            Ok(response) => (response, false),
-            Err(
-                ShippingControlPlaneError::Transport
-                | ShippingControlPlaneError::HttpServerUncertain,
-            ) => (
-                self.command(&cursor.tenant_id, &cursor.profile_id, &request)?,
-                true,
-            ),
-            Err(error) => return Err(error),
-        };
+        let (response, retried) =
+            match self.command(&cursor.tenant_id, &cursor.profile_id, &request) {
+                Ok(response) => (response, false),
+                Err(
+                    ShippingControlPlaneError::Transport
+                    | ShippingControlPlaneError::HttpServerUncertain,
+                ) => (
+                    self.command(&cursor.tenant_id, &cursor.profile_id, &request)?,
+                    true,
+                ),
+                Err(error) => return Err(error),
+            };
         validate_released_response(&response, &cursor, sequence, disposition, retried)?;
         self.cursor = None;
         Ok(())
@@ -2601,7 +2602,11 @@ mod tests {
         // An unknown response must replay exactly the same request. The
         // returned projection must still describe the confirmed release.
         let (mut retried, retried_lease) = coordinator(CoordinatorStatusDto::Idle)?;
-        let reply = retried.transport.responses.pop_front().ok_or("missing reply")?;
+        let reply = retried
+            .transport
+            .responses
+            .pop_front()
+            .ok_or("missing reply")?;
         let mut replay: CoordinatorResponseDto = serde_json::from_slice(reply.body())?;
         replay.replayed = true;
         retried.transport.responses.extend([
@@ -2630,7 +2635,10 @@ mod tests {
 
         let (mut refused, refused_lease) = coordinator(CoordinatorStatusDto::Idle)?;
         refused.transport.responses.clear();
-        refused.transport.responses.push_back(MachineHttpResponse::new(409, Vec::new()));
+        refused
+            .transport
+            .responses
+            .push_back(MachineHttpResponse::new(409, Vec::new()));
         assert_eq!(
             refused.close_confirmed_save(&refused_lease),
             Err(ShippingControlPlaneError::HttpStatus)

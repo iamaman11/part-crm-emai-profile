@@ -443,7 +443,9 @@ impl ProfileCoordinator {
                 .map_err(adapter_error)?;
             let deadline = coordinator.active_lease().map(|lease| {
                 let deadline = lease.idle_expires_at().min(lease.hard_expires_at());
-                coordinator.drain_deadline().map_or(deadline, |drain| deadline.min(drain))
+                coordinator
+                    .drain_deadline()
+                    .map_or(deadline, |drain| deadline.min(drain))
             });
             // An alarm may be the recovery caller; restore the normal
             // lease deadline even if it is already due.
@@ -976,4 +978,121 @@ fn adapter_error(error: CoordinatorAdapterError) -> Error {
 
 fn domain_error(error: session_domain::coordinator::CoordinatorError) -> Error {
     Error::RustError(error.to_string())
+}
+
+#[cfg(test)]
+mod initial_commit_renewal_tests {
+    use super::*;
+    use application_ports::profile_generation_successor::ProfileGenerationWriterAuthorityRequest;
+    use control_plane_contract::generation_initialization_api::{
+        InitialGenerationRequest, InitialGenerationWriter,
+    };
+    use profile_platform_primitives::{ActorContext, CorrelationId, TenantScope};
+
+    #[test]
+    fn only_the_live_reserved_initial_writer_can_renew()
+    -> core::result::Result<(), Box<dyn std::error::Error>> {
+        let tenant = TenantId::parse("tenant_initial_gate_test")?;
+        let profile = ProfileId::parse("profile_initial_gate_test")?;
+        let actor_id = ActorId::parse("actor_initial_gate_test")?;
+        let device = DeviceId::parse("device_initial_gate_test")?;
+        let session = SessionId::parse("session_initial_gate_test")?;
+        let fence = FencingToken::parse("fence_initial_gate_test")?;
+        let mut document = StoredCoordinatorDocument::new(
+            &tenant,
+            &profile,
+            CoordinatorConfig::new(30, 100, 20)?,
+        );
+        document.apply(StoredCoordinatorEnvelope::new(
+            "idem_initial_gate_issue",
+            1,
+            1,
+            StoredCoordinatorCommand::IssueLaunchIntent {
+                launch_intent_id: "intent_initial_gate_test".to_owned(),
+                actor_id: actor_id.as_str().to_owned(),
+                device_id: device.as_str().to_owned(),
+                now_ms: 10,
+                expires_at_ms: 20,
+            },
+        ))?;
+        document.apply(StoredCoordinatorEnvelope::new(
+            "idem_initial_gate_claim",
+            2,
+            2,
+            StoredCoordinatorCommand::Claim {
+                launch_intent_id: "intent_initial_gate_test".to_owned(),
+                actor_id: actor_id.as_str().to_owned(),
+                device_id: device.as_str().to_owned(),
+                session_id: session.as_str().to_owned(),
+                fencing_token: fence.as_str().to_owned(),
+                now_ms: 11,
+            },
+        ))?;
+        let actor = ActorContext::new(
+            TenantScope::new(tenant),
+            actor_id,
+            CorrelationId::parse("corr_initial_gate_test")?,
+        );
+        let authority = ProfileGenerationWriterAuthorityRequest::new(
+            device,
+            profile,
+            session.clone(),
+            fence.clone(),
+            1,
+        );
+        let command = InitialGenerationRequest::Commit {
+            generation_id: "generation_initial_gate_test".to_owned(),
+            expected_profile_version: 1,
+            writer: InitialGenerationWriter {
+                session_id: session.as_str().to_owned(),
+                epoch: 1,
+                fencing_token: fence.as_str().to_owned(),
+            },
+            metadata_digest: "a".repeat(64),
+            container_digest: "b".repeat(64),
+            container_bytes: 4096,
+        };
+        let mut gate = StoredGenerationCommitGate::new(
+            "digest".to_owned(),
+            command.generation_id(),
+            UnixMillis::new(12),
+        );
+        let renewal = CoordinatorCommand::RenewLease {
+            session_id: session.clone(),
+            epoch: 1,
+            fencing_token: fence.clone(),
+            now: UnixMillis::new(13),
+        };
+        let coordinator = document.replay()?;
+        assert!(!gate.allows_initial_renewal(&coordinator, &renewal));
+        gate.initial_commit = Some(InitialCommitInternalRequest::from_domain(
+            &actor, &authority, command,
+        ));
+        assert!(gate.allows_initial_renewal(&coordinator, &renewal));
+        assert!(!gate.allows_initial_renewal(
+            &coordinator,
+            &CoordinatorCommand::RenewLease {
+                session_id: session.clone(),
+                epoch: 2,
+                fencing_token: fence.clone(),
+                now: UnixMillis::new(13),
+            },
+        ));
+        assert!(!gate.allows_initial_renewal(
+            &coordinator,
+            &CoordinatorCommand::RenewLease {
+                session_id: session,
+                epoch: 1,
+                fencing_token: fence,
+                now: UnixMillis::new(41),
+            },
+        ));
+        assert!(!gate.allows_initial_renewal(
+            &coordinator,
+            &CoordinatorCommand::Tick {
+                now: UnixMillis::new(41),
+            },
+        ));
+        Ok(())
+    }
 }

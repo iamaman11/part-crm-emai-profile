@@ -488,8 +488,9 @@ fn bridge_command_policy(
             device_id: claimed_device,
             ..
         } if claimed_device == device_id.as_str() => Ok(BridgeCommandPolicy::Claim),
-        CoordinatorCommandDto::Heartbeat { .. }
-        | CoordinatorCommandDto::RenewLease { .. } => Ok(BridgeCommandPolicy::ActiveSession),
+        CoordinatorCommandDto::Heartbeat { .. } | CoordinatorCommandDto::RenewLease { .. } => {
+            Ok(BridgeCommandPolicy::ActiveSession)
+        }
         CoordinatorCommandDto::Release { .. } => Ok(BridgeCommandPolicy::Release),
         CoordinatorCommandDto::IssueLaunchIntent { .. }
         | CoordinatorCommandDto::Claim { .. }
