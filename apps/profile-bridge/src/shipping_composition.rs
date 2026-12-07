@@ -202,8 +202,8 @@ mod windows {
     };
     use crate::shipping_control_plane::SyncEnrollmentPort;
     use crate::shipping_control_plane::{
-        ControlPlaneCoordinator, ControlPlaneEnrollment, SharedControlPlaneCoordinator,
-        ShippingControlPlaneError,
+        ClosedOwnershipObservation, ControlPlaneCoordinator, ControlPlaneEnrollment,
+        SharedControlPlaneCoordinator, ShippingControlPlaneError,
     };
     #[cfg(test)]
     use crate::shipping_control_plane::{MachineHttpMethod, MachineHttpPort, MachineHttpResponse};
@@ -933,6 +933,17 @@ mod windows {
                     .as_ref()
                     .is_some_and(RetainedSaveHeartbeat::is_healthy),
             )
+        }
+
+        fn finish_without_browser_use(mut self) -> Result<(), ClosedReadySyncError> {
+            if !self.is_healthy() {
+                return Err(ClosedReadySyncError::Unconfirmed);
+            }
+            drop(self.heartbeat.take());
+            self.release_attempted = true;
+            self.coordinator
+                .close_without_browser_use(&self.lease)
+                .map_err(classify_control_plane_refusal)
         }
 
         fn finish(mut self, confirmed: bool) -> Result<(), ClosedReadySyncError> {
@@ -2568,6 +2579,121 @@ mod windows {
         Ok(())
     }
 
+    /// Called only by the existing exclusive closed-operation owner. Local
+    /// clean evidence is necessary but does not by itself prove cloud CURRENT
+    /// or permission to clear another machine's lease.
+    fn exact_clean_local_current(
+        root: &MaterializationRoot,
+        intent: &InitialProfileOpen,
+    ) -> Result<(GenerationId, u64), ShippingCompositionError> {
+        let workspace = root
+            .open_profile_current(&intent.tenant_id, &intent.profile_id)
+            .map_err(|_| ShippingCompositionError::SyncUnconfirmed)?;
+        if workspace.pending_sync().is_some()
+            || !matches!(
+                std::fs::symlink_metadata(workspace.path().join(".local-unsynced")),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            )
+            || !matches!(
+                crate::browser_execution::browser_writer_locks_absent(&workspace),
+                Ok(true)
+            )
+        {
+            return Err(ShippingCompositionError::SyncUnconfirmed);
+        }
+        let generation = workspace
+            .base_generation_id()
+            .cloned()
+            .ok_or(ShippingCompositionError::SyncUnconfirmed)?;
+        Ok((generation, workspace.profile_version()))
+    }
+
+    /// Recover clean ownership after process death without persisting a
+    /// fencing credential. The server's existing original-device recovery
+    /// claim is authoritative; a still-live owner is never displaced.
+    fn recover_clean_cloud_ownership(
+        intent: &InitialProfileOpen,
+        binding: &WindowsDeviceApplicationBinding,
+        root: &MaterializationRoot,
+        origin: &str,
+    ) -> Result<ClosedOwnershipObservation, ShippingCompositionError> {
+        let (generation, version) = exact_clean_local_current(root, intent)?;
+        let application = WindowsDeviceApplication::from_system(origin.to_owned(), binding.clone())
+            .map_err(|_| ShippingCompositionError::SyncUnconfirmed)?;
+        let mut transport = application.transport();
+        let authority = OpenCurrentAuthority::Ready {
+            generation: generation.clone(),
+            version,
+            device_authorized: true,
+        };
+        if read_open_current(intent, &mut transport)
+            .map_err(|_| ShippingCompositionError::SyncUnconfirmed)?
+            != authority
+        {
+            return Err(ShippingCompositionError::SyncVersionConflict);
+        }
+        let actor = profile_platform_primitives::ActorContext::new(
+            profile_platform_primitives::TenantScope::new(intent.tenant_id.clone()),
+            intent.actor_id.clone(),
+            profile_platform_primitives::CorrelationId::parse("corr_clean_owner_recovery")
+                .map_err(|_| ShippingCompositionError::Configuration)?,
+        );
+        let mut observer = ControlPlaneCoordinator::new(transport.clone());
+        let observed = observer
+            .observe_closed_ownership(&actor, &intent.profile_id)
+            .map_err(classify_control_plane_refusal)
+            .map_err(closed_ready_error)?;
+        if observed != ClosedOwnershipObservation::RecoveryRequired {
+            return Ok(observed);
+        }
+
+        let mut effective = intent.clone();
+        effective.status = InitialProfileStatus::Ready;
+        effective.expected_version = version;
+        let owner = match ProfileSessionLease::acquire(
+            &effective,
+            binding.device_id(),
+            &generation,
+            &mut transport,
+        ) {
+            Ok(owner) => owner,
+            Err(ClosedReadySyncError::LeaseConflict) => {
+                return Ok(ClosedOwnershipObservation::Blocked);
+            }
+            Err(error) => return Err(closed_ready_error(error)),
+        };
+        // Reconfirm both exact identities under the fresh recovered lease.
+        // No Firefox launch, R2 transfer, or generation mutation is needed.
+        if read_open_current(&effective, &mut transport)
+            .map_err(|_| ShippingCompositionError::SyncUnconfirmed)?
+            != authority
+            || exact_clean_local_current(root, &effective)? != (generation, version)
+        {
+            return Err(ShippingCompositionError::SyncVersionConflict);
+        }
+        owner
+            .finish_without_browser_use()
+            .map_err(closed_ready_error)?;
+        Ok(ClosedOwnershipObservation::Free)
+    }
+
+    fn observe_clean_cloud_ownership(
+        intent: &InitialProfileOpen,
+        binding: &WindowsDeviceApplicationBinding,
+        root: &MaterializationRoot,
+        origin: &str,
+    ) -> Result<ClosedOwnershipObservation, ShippingCompositionError> {
+        let workspace = root
+            .open_profile_current(&intent.tenant_id, &intent.profile_id)
+            .map_err(|_| ShippingCompositionError::SyncUnconfirmed)?;
+        let Some(_operation) = ClosedSyncAdmission::try_acquire(&workspace)
+            .map_err(|_| ShippingCompositionError::SyncUnconfirmed)?
+        else {
+            return Ok(ClosedOwnershipObservation::Blocked);
+        };
+        recover_clean_cloud_ownership(intent, binding, root, origin)
+    }
+
     pub(super) fn show_profile_save_status(
         intent: &InitialProfileOpen,
     ) -> Result<(), ShippingCompositionError> {
@@ -2578,14 +2704,28 @@ mod windows {
         if binding.tenant_id() != &intent.tenant_id || binding.actor_id() != &intent.actor_id {
             return Err(ShippingCompositionError::Configuration);
         }
-        let status = match MaterializationRoot::open_existing(&config.materialization_root) {
-            Ok(root) => observe_local_save(&root, intent)
-                .map_err(|_| ShippingCompositionError::SyncUnconfirmed)?,
-            Err(LocalProfileError::Io(std::io::ErrorKind::NotFound)) => {
-                ProfileSaveStatus::NoLocalCopy
-            }
-            Err(_) => return Err(ShippingCompositionError::SyncUnconfirmed),
-        };
+        let (status, ownership) =
+            match MaterializationRoot::open_existing(&config.materialization_root) {
+                Ok(root) => {
+                    let status = observe_local_save(&root, intent)
+                        .map_err(|_| ShippingCompositionError::SyncUnconfirmed)?;
+                    let ownership = if status == ProfileSaveStatus::CloudVersionConfirmed {
+                        Some(observe_clean_cloud_ownership(
+                            intent,
+                            &binding,
+                            &root,
+                            &config.control_plane_origin,
+                        ))
+                    } else {
+                        None
+                    };
+                    (status, ownership)
+                }
+                Err(LocalProfileError::Io(std::io::ErrorKind::NotFound)) => {
+                    (ProfileSaveStatus::NoLocalCopy, None)
+                }
+                Err(_) => return Err(ShippingCompositionError::SyncUnconfirmed),
+            };
         let message = match status {
             ProfileSaveStatus::NoLocalCopy => {
                 "No local copy of this profile was found on this computer."
@@ -2596,9 +2736,20 @@ mod windows {
             ProfileSaveStatus::Pending => {
                 "Changes remain on this computer. Saving them to the cloud has not been confirmed.\n\nRetry saving now?"
             }
-            ProfileSaveStatus::CloudVersionConfirmed => {
-                "There are no pending changes on this computer. The local version was confirmed in the cloud."
-            }
+            ProfileSaveStatus::CloudVersionConfirmed => match ownership {
+                Some(Ok(ClosedOwnershipObservation::Free)) => {
+                    "No pending local changes. The cloud copy matches and ownership was available at the last check."
+                }
+                Some(Ok(_)) => {
+                    "No pending local changes were found. Cloud ownership is busy or requires recovery."
+                }
+                Some(Err(ShippingCompositionError::SyncVersionConflict)) => {
+                    "No pending local changes were found. The local version does not match the confirmed cloud CURRENT; the next Open will check and refresh it."
+                }
+                _ => {
+                    "No pending local changes were found. The last cloud version is recorded, but current cloud status could not be confirmed."
+                }
+            },
             ProfileSaveStatus::NoCloudConfirmation => {
                 "There are no pending changes on this computer. A cloud copy has not been confirmed."
             }
@@ -2654,6 +2805,20 @@ mod windows {
             &config.control_plane_origin,
             None,
         )?;
+        // A no-op closed recovery can still have an uncertain previous
+        // Release. Verify the existing cloud copy and recover only through
+        // the same original-device Coordinator owner, without a new Save.
+        if confirmed.is_none() && initial.base_generation_id().is_some() {
+            if recover_clean_cloud_ownership(
+                intent,
+                &binding,
+                &root,
+                &config.control_plane_origin,
+            )? != ClosedOwnershipObservation::Free
+            {
+                return Err(ShippingCompositionError::SyncLeaseConflict);
+            }
+        }
         // The expensive optional cold GET must not hold the per-profile Sync
         // admission. The next Close can now commit without waiting for it.
         drop(sync_owner);

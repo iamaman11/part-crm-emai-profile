@@ -343,6 +343,16 @@ struct CoordinatorCursor {
     pending_release: Option<CoordinatorCommandRequestDto>,
 }
 
+/// Read-only observation of the existing DO. RecoveryRequired never
+/// grants a lease: the original actor/device must still obtain a fresh claim.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ClosedOwnershipObservation {
+    Free,
+    RecoveryRequired,
+    Blocked,
+}
+
 pub struct ControlPlaneCoordinator<T> {
     transport: T,
     cursor: Option<CoordinatorCursor>,
@@ -399,6 +409,16 @@ where
             )
             .map_err(|_| ShippingControlPlaneError::Transport)?;
         decode_coordinator_response(response)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn observe_closed_ownership(
+        &mut self,
+        actor: &ActorContext,
+        profile_id: &ProfileId,
+    ) -> Result<ClosedOwnershipObservation, ShippingControlPlaneError> {
+        let response = self.snapshot(actor, profile_id)?;
+        classify_closed_ownership(&response, actor.tenant_scope().tenant_id(), profile_id)
     }
 
     /// An idempotency replay confirms a historical command result, NOT
@@ -1433,6 +1453,41 @@ fn decode_coordinator_response(
 ) -> Result<CoordinatorResponseDto, ShippingControlPlaneError> {
     let response = accepted_response(response)?;
     serde_json::from_slice(response.body()).map_err(|_| ShippingControlPlaneError::InvalidResponse)
+}
+
+#[cfg(any(windows, test))]
+fn classify_closed_ownership(
+    response: &CoordinatorResponseDto,
+    tenant_id: &TenantId,
+    profile_id: &ProfileId,
+) -> Result<ClosedOwnershipObservation, ShippingControlPlaneError> {
+    let projection = &response.projection;
+    if response.outcome != CoordinatorOutcomeDto::Snapshot
+        || response.version == 0
+        || projection.tenant_id != tenant_id.as_str()
+        || projection.profile_id != profile_id.as_str()
+        || projection.version != response.version
+        || projection.sequence != response.sequence
+        || response.fencing_token.is_some()
+        || response.epoch.is_some()
+    {
+        return Err(ShippingControlPlaneError::InvalidResponse);
+    }
+    // A read never cancels a live writer or pending claim. Even a historical
+    // clean receipt cannot release a newer writer on another device.
+    if projection.active_session_id.is_some()
+        || projection.active_device_id.is_some()
+        || projection.active_epoch.is_some()
+        || projection.pending_launch_intent_id.is_some()
+        || projection.pending_intent_expires_at_ms.is_some()
+    {
+        return Ok(ClosedOwnershipObservation::Blocked);
+    }
+    Ok(match projection.status {
+        CoordinatorStatusDto::Idle => ClosedOwnershipObservation::Free,
+        CoordinatorStatusDto::Uncertain => ClosedOwnershipObservation::RecoveryRequired,
+        _ => ClosedOwnershipObservation::Blocked,
+    })
 }
 
 fn validate_snapshot(
@@ -2474,6 +2529,33 @@ mod tests {
                 Err(ShippingControlPlaneError::InvalidResponse)
             );
         }
+
+        assert_eq!(
+            classify_closed_ownership(&snapshot, &tenant_id, &profile_id)?,
+            ClosedOwnershipObservation::Blocked
+        );
+        let mut closed = snapshot.clone();
+        closed.projection.pending_launch_intent_id = None;
+        closed.projection.pending_intent_expires_at_ms = None;
+        assert_eq!(
+            classify_closed_ownership(&closed, &tenant_id, &profile_id)?,
+            ClosedOwnershipObservation::Free
+        );
+        closed.projection.status = CoordinatorStatusDto::Uncertain;
+        assert_eq!(
+            classify_closed_ownership(&closed, &tenant_id, &profile_id)?,
+            ClosedOwnershipObservation::RecoveryRequired
+        );
+        closed.projection.active_device_id = Some(device_id.as_str().to_owned());
+        assert_eq!(
+            classify_closed_ownership(&closed, &tenant_id, &profile_id)?,
+            ClosedOwnershipObservation::Blocked
+        );
+        closed.projection.profile_id = "profile_foreign".to_owned();
+        assert_eq!(
+            classify_closed_ownership(&closed, &tenant_id, &profile_id),
+            Err(ShippingControlPlaneError::InvalidResponse)
+        );
 
         let mut claimed = snapshot;
         claimed.outcome = CoordinatorOutcomeDto::LeaseClaimed;
