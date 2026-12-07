@@ -335,8 +335,10 @@ def check_sources(sources: dict[str, str]) -> list[str]:
     if "run_closed_sync(" in before_open or "run_closed_sync_with_admission(" in before_open:
         failures.append("ordinary local Open must not trigger a pre-launch cloud Sync")
     if not (0 <= initial.find("ClosedSyncAdmission::try_acquire(&workspace)")
-            < initial.find("ReadyProfileLease::acquire(") < local_open):
-        failures.append("shipping Open must retain one native operation admission and READY lease")
+            < initial.find("ProfileSessionLease::acquire(") < local_open):
+        failures.append("shipping Open must retain one native operation admission and profile lease")
+    if "ProfileSessionLease::acquire_draft(" not in before_open:
+        failures.append("DRAFT must use the same Coordinator lifetime owner")
     if not (sync_handoff < initial.find("owner.finish(confirmed.is_some())")
             < initial.find("drop(operation)")):
         failures.append("confirmed Save must precede clean ownership release")

@@ -25,6 +25,7 @@ use bridge_domain::{BridgePortError, ClaimUri};
 use browser_execution_domain::{BrowserIdentityManifest, MaterializationBinding};
 use control_plane_contract::generation_initialization_api::{
     InitialGenerationCommitted, InitialGenerationPrepared, InitialGenerationRequest as Request,
+    InitialGenerationWriter,
 };
 use control_plane_contract::profile_generation_api::BridgeGenerationUploadCapabilityResponse;
 #[cfg(any(windows, test))]
@@ -197,7 +198,7 @@ fn hex(bytes: &[u8]) -> String {
 fn post<T: MachineHttpPort>(
     transport: &mut T,
     path: &str,
-    request: &Request,
+    request: &impl serde::Serialize,
 ) -> Result<MachineHttpResponse, InitialProfileError> {
     let body = serde_json::to_vec(request).map_err(|_| InitialProfileError::Authorization)?;
     let id = CorrelationId::parse(format!(
@@ -233,6 +234,47 @@ fn decode<D: serde::de::DeserializeOwned>(
         return Err(InitialProfileError::Authorization);
     }
     serde_json::from_slice(response.body()).map_err(|_| InitialProfileError::Authorization)
+}
+
+#[cfg(windows)]
+pub(crate) fn request_draft_open<T: MachineHttpPort>(
+    intent: &InitialProfileOpen,
+    transport: &mut T,
+) -> Result<profile_platform_primitives::LaunchIntentId, InitialProfileError> {
+    use control_plane_contract::profile_generation_api::{
+        BRIDGE_PROFILE_DRAFT_OPEN_PATH_TEMPLATE, BridgeDraftOpenRequest, BridgeDraftOpenResponse,
+    };
+    if intent.status != InitialProfileStatus::Draft {
+        return Err(InitialProfileError::Authorization);
+    }
+    let path = BRIDGE_PROFILE_DRAFT_OPEN_PATH_TEMPLATE
+        .replace("{tenantId}", intent.tenant_id.as_str())
+        .replace("{profileId}", intent.profile_id.as_str());
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| InitialProfileError::Authorization)?
+        .as_nanos();
+    let attempt_id = format!(
+        "launch_draft_{}_{}_{}",
+        std::process::id(),
+        stamp,
+        SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    );
+    let observed: BridgeDraftOpenResponse = decode(post(
+        transport,
+        &path,
+        &BridgeDraftOpenRequest {
+            profile_version: intent.expected_version,
+            attempt_id,
+        },
+    )?)?;
+    if observed.profile_id != intent.profile_id.as_str()
+        || observed.profile_version != intent.expected_version
+    {
+        return Err(InitialProfileError::Authorization);
+    }
+    profile_platform_primitives::LaunchIntentId::parse(observed.launch_intent_id)
+        .map_err(|_| InitialProfileError::Authorization)
 }
 
 /// Reuse the existing authenticated server Prepare owner for both DRAFT
@@ -316,7 +358,7 @@ pub fn initialize<
     bundles: &mut B,
     transport: &mut T,
     uploader: &mut U,
-) -> Result<ClaimUri, InitialProfileError>
+) -> Result<Option<ClaimUri>, InitialProfileError>
 where
     F: FnOnce(
         &GenerationWorkspace,
@@ -329,6 +371,7 @@ where
     match prepared {
         InitialGenerationPrepared::Launch { launch } => {
             return ClaimUri::parse(&launch.launch_uri)
+                .map(Some)
                 .map_err(|_| InitialProfileError::Authorization);
         }
         InitialGenerationPrepared::Initialize {
@@ -379,7 +422,7 @@ where
         {
             return Err(InitialProfileError::Snapshot);
         }
-        let (container_digest, receipt) = seal_upload_commit_initial(
+        let (container_digest, _receipt) = seal_upload_commit_initial(
             &intent.tenant_id,
             &intent.profile_id,
             &generation,
@@ -402,7 +445,7 @@ where
         .map_err(|_| InitialProfileError::SavedRecovery)?;
         persist_materialization_binding(&workspace, &binding)
             .map_err(|_| InitialProfileError::SavedRecovery)?;
-        ClaimUri::parse(&receipt.launch.launch_uri).map_err(|_| InitialProfileError::Commit)
+        Ok(None)
     })();
     let released = writer.release();
     if committed && (result.is_err() || released.is_err()) {
@@ -428,6 +471,7 @@ pub fn sync_closed_local_draft<T: MachineHttpPort, U: SignedGenerationObjectStre
     actor: &ActorContext,
     device: &DeviceId,
     root: &MaterializationRoot,
+    writer_authority: &InitialGenerationWriter,
     transport: &mut T,
     uploader: &mut U,
 ) -> Result<(), InitialProfileError> {
@@ -555,6 +599,7 @@ pub fn sync_closed_local_draft<T: MachineHttpPort, U: SignedGenerationObjectStre
         transport,
         &path,
         &Request::WriteAdmission {
+            writer: writer_authority.clone(),
             generation_id: generation.as_str().to_owned(),
             expected_profile_version: intent.expected_version,
             plaintext_digest: hex(&digest),
@@ -601,6 +646,7 @@ pub fn sync_closed_local_draft<T: MachineHttpPort, U: SignedGenerationObjectStre
     let container_digest = hex(&encrypted.container_digest());
     let container_bytes = encrypted.container_bytes();
     let descriptor = Request::UploadCapability {
+        writer: writer_authority.clone(),
         generation_id: generation.as_str().to_owned(),
         expected_profile_version: intent.expected_version,
         metadata_digest: metadata_digest.clone(),
@@ -625,6 +671,7 @@ pub fn sync_closed_local_draft<T: MachineHttpPort, U: SignedGenerationObjectStre
         transport,
         &path,
         &Request::Commit {
+            writer: writer_authority.clone(),
             generation_id: generation.as_str().to_owned(),
             expected_profile_version: intent.expected_version,
             metadata_digest,
@@ -748,6 +795,7 @@ fn seal_upload_commit_initial<T: MachineHttpPort, U: SignedGenerationObjectPutPo
         transport,
         &path,
         &Request::WriteAdmission {
+            writer: fixture_initial_writer(),
             generation_id: generation_id.clone(),
             expected_profile_version,
             plaintext_digest: hex(&digest),
@@ -788,6 +836,7 @@ fn seal_upload_commit_initial<T: MachineHttpPort, U: SignedGenerationObjectPutPo
     #[cfg(windows)]
     let upload_started = std::time::Instant::now();
     let upload = Request::UploadCapability {
+        writer: fixture_initial_writer(),
         generation_id: generation_id.clone(),
         expected_profile_version,
         metadata_digest: metadata_digest.clone(),
@@ -813,6 +862,7 @@ fn seal_upload_commit_initial<T: MachineHttpPort, U: SignedGenerationObjectPutPo
         transport,
         &path,
         &Request::Commit {
+            writer: fixture_initial_writer(),
             generation_id: generation_id.clone(),
             expected_profile_version,
             metadata_digest,
@@ -832,6 +882,15 @@ fn seal_upload_commit_initial<T: MachineHttpPort, U: SignedGenerationObjectPutPo
         upload_started.elapsed().as_millis()
     );
     Ok((container_digest, receipt))
+}
+
+#[cfg(test)]
+fn fixture_initial_writer() -> InitialGenerationWriter {
+    InitialGenerationWriter {
+        session_id: "session_initial_test".to_owned(),
+        epoch: 1,
+        fencing_token: "fence_initial_test".to_owned(),
+    }
 }
 
 #[cfg(test)]
@@ -962,7 +1021,9 @@ mod tests {
         let workspace =
             root.create_profile_current(&intent.tenant_id, &intent.profile_id, &local_id, 1)?;
         let sync = |transport: &mut NoTransport, uploader: &mut NoUpload| {
-            sync_closed_local_draft(&intent, &actor, &device, &root, transport, uploader)
+            sync_closed_local_draft(
+                &intent, &actor, &device, &root, &fixture_initial_writer(), transport, uploader,
+            )
         };
         assert_eq!(
             sync(&mut NoTransport, &mut NoUpload),
@@ -1036,6 +1097,7 @@ mod tests {
                 &actor,
                 &device,
                 &root,
+                &fixture_initial_writer(),
                 &mut NoTransport,
                 &mut NoUpload
             ),
@@ -1098,10 +1160,6 @@ mod tests {
                             "generationId": generation_id,
                             "profileVersion": expected_profile_version + 1,
                             "replayed": false,
-                            "launch": {
-                                "launchUri": "profilebridge://claim/claim_ready_0123456789abcdef0123456789",
-                                "expiresAtMs": 1000,
-                            },
                         })
                     }
                 };
@@ -1168,6 +1226,7 @@ mod tests {
             &actor,
             &device,
             &root,
+            &fixture_initial_writer(),
             &mut transport,
             &mut NoUpload,
         )?;
@@ -1505,10 +1564,6 @@ mod tests {
                             "generationId": generation_id,
                             "profileVersion": expected_profile_version + 1,
                             "replayed": false,
-                            "launch": {
-                                "launchUri": "profilebridge://claim/claim_ready_0123456789abcdef0123456789",
-                                "expiresAtMs": 1000,
-                            },
                         })
                     }
                 };
@@ -1641,7 +1696,9 @@ mod tests {
         .map_err(|_| std::io::Error::other("replayed committed launch was rejected"))?;
         assert_eq!(
             replay,
-            ClaimUri::parse("profilebridge://claim/claim_ready_0123456789abcdef0123456789")?,
+            Some(ClaimUri::parse(
+                "profilebridge://claim/claim_ready_0123456789abcdef0123456789"
+            )?),
         );
         assert!(workspace.path().exists());
         fs::remove_dir_all(&root_path)?;
@@ -1953,6 +2010,7 @@ mod tests {
             &actor,
             &device,
             &root,
+            &fixture_initial_writer(),
             &mut transport,
             &mut NoUpload,
         );

@@ -1,4 +1,4 @@
-mod initialization;
+pub(crate) mod initialization;
 
 use crate::access_session::problem;
 use crate::capability_gate::RuntimeCapabilityContext;

@@ -1,3 +1,7 @@
+use crate::profile_generation_successor_ingress::initialization::{
+    INITIAL_COMMIT_PATH, InitialCommitInternalRequest, commit_authority_digest,
+    execute_fenced_initial_commit, failure as initial_generation_failure,
+};
 use application_ports::device_generation_commit::{
     DeviceGenerationCommitError, DeviceGenerationCommitErrorClass, DeviceGenerationCommitRequest,
 };
@@ -69,6 +73,9 @@ impl DurableObject for ProfileCoordinator {
             }
             (Method::Post, PROFILE_GENERATION_SUCCESSOR_COMMIT_PATH) => {
                 self.profile_generation_successor(&mut request).await
+            }
+            (Method::Post, INITIAL_COMMIT_PATH) => {
+                self.profile_initial_generation_commit(&mut request).await
             }
             _ => Response::error("Not Found", 404),
         }
@@ -276,6 +283,80 @@ impl ProfileCoordinator {
             coordinator_version: coordinator.version().value(),
             coordinator_sequence: coordinator.last_sequence(),
         })
+    }
+
+    async fn profile_initial_generation_commit(&self, request: &mut Request) -> Result<Response> {
+        use use_cases::generations::GenerationOperationError as E;
+        let internal = request.json::<InitialCommitInternalRequest>().await?;
+        let (actor, authority, command) = match internal.into_domain() {
+            Ok(value) => value,
+            Err(_) => return Response::error("Invalid initial commit", 400),
+        };
+        let digest = commit_authority_digest(&actor, &authority, &command)?;
+        let existing_gate = self.load_generation_commit_gate().await?;
+        let observed_at = existing_gate.as_ref().map_or_else(
+            || UnixMillis::new(Date::now().as_millis()),
+            |gate| UnixMillis::new(gate.authorized_at_ms),
+        );
+        let document = self
+            .load_document(actor.tenant_scope().tenant_id(), authority.profile_id())
+            .await?;
+        let coordinator = document.replay().map_err(adapter_error)?;
+        let provenance = document
+            .active_claim_matches(actor.actor_id(), authority.device_id(), authority.session_id())
+            .map_err(adapter_error)?;
+        if !provenance
+            || !coordinator_generation_authority_is_live(
+                &coordinator,
+                authority.device_id(),
+                authority.session_id(),
+                authority.epoch(),
+                authority.fencing_token(),
+                coordinator.version().value(),
+                coordinator.last_sequence(),
+                observed_at,
+            )
+        {
+            return initial_generation_failure(&actor, E::VersionConflict);
+        }
+        match existing_gate {
+            Some(gate) => {
+                if !gate.matches(&digest, command.generation_id()) {
+                    return initial_generation_failure(&actor, E::VersionConflict);
+                }
+            }
+            None => {
+                let gate = StoredGenerationCommitGate::new(
+                    digest,
+                    command.generation_id(),
+                    observed_at,
+                );
+                self.state
+                    .storage()
+                    .put(GENERATION_COMMIT_GATE_KEY, &gate)
+                    .await?;
+            }
+        }
+
+        match execute_fenced_initial_commit(&self.env, request, &actor, &authority, &command).await {
+            Ok(receipt) => {
+                self.clear_generation_commit_gate().await?;
+                let mut response = Response::from_json(&receipt)?;
+                response.headers_mut().set("cache-control", "no-store")?;
+                Ok(response)
+            }
+            Err(error) => {
+                if matches!(
+                    error,
+                    E::NotFound | E::InvalidRequest | E::VersionConflict | E::InvalidState | E::Conflict
+                ) {
+                    self.clear_generation_commit_gate().await?;
+                } else {
+                    schedule_gate_retry_alarm(&self.state).await?;
+                }
+                initial_generation_failure(&actor, error)
+            }
+        }
     }
 
     async fn profile_generation_successor(&self, request: &mut Request) -> Result<Response> {

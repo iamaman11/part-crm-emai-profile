@@ -716,7 +716,8 @@ def main() -> int:
     # before the sole native launch; a matching local copy needs no R2 body.
     assert "run_closed_sync_with_admission(" in run_initial
     assert "ClosedSyncAdmission::try_acquire(&workspace)" in run_initial
-    assert "ReadyProfileLease::acquire(" in run_initial
+    assert "ProfileSessionLease::acquire(" in run_initial
+    assert "ProfileSessionLease::acquire_draft(" in run_initial
     assert "owner.finish(confirmed.is_some())" in run_initial
     assert "run_closed_sync_with_admission(" in composition
     assert "read_open_current(intent, &mut transport)" in run_initial
