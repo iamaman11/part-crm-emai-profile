@@ -3,4 +3,4 @@ export type { AssignProfileInput, DetachProfileInput, ProfileProjection } from '
 export { invokeProfileBridgeLaunch } from './launchBridge';
 export { ProfileOpenAction } from './ProfileOpenAction';
 export { reconcileObservedProfile, useProfileObservation } from './useProfileObservation';
-export { createProfilesRoutes } from './route';
+export { createProfilesRoutes, ProfileDirectoryPreferences } from './route';

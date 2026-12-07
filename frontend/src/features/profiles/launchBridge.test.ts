@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { localProfileDeleteUri, localProfileOpenUri, localReadyCopyEvictionUri } from './launchBridge';
+import { localProfileDeleteUri, localProfileOpenUri, localReadyCopyEvictionUri, profileSaveStatusUri } from './launchBridge';
 
 describe('local native ProfileBridge Open', () => {
   it('uses exactly the installed v2 URI and needs no network prefetch', () => {
@@ -23,6 +23,15 @@ describe('local native ProfileBridge Open', () => {
       expect(() => ready('tenant_test', bad, 'profile_test', 7)).toThrow();
       expect(() => ready('tenant_test', 'actor_test', bad, 7)).toThrow();
     }
+  });
+});
+
+describe('native save status', () => {
+  it('uses the dedicated status action and rejects malformed profile context', () => {
+    expect(profileSaveStatusUri('tenant_test', 'actor_test', 'profile_test', 7, 'READY'))
+      .toBe('profilebridge://save-status/v1/tenant_test/actor_test/profile_test/7/READY');
+    expect(() => profileSaveStatusUri('tenant_test', 'actor_test', 'profile/other', 7, 'READY')).toThrow();
+    expect(() => profileSaveStatusUri('tenant_test', 'actor_test', 'profile_test', 0, 'DRAFT')).toThrow();
   });
 });
 

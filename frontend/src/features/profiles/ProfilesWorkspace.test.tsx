@@ -384,14 +384,45 @@ describe('ProfilesWorkspace generation refresh (#802 F06)', () => {
     expect(localOpen).toHaveBeenCalledWith(
       'tenant_test', 'actor_test', 'profile_test', 7, 'READY',
     );
-    expect(screen.getByText('Open requested. The first launch can take more than a minute.')).toBeTruthy();
+    expect(screen.getByText('Open requested. Look for the browser window.')).toBeTruthy();
     expect(screen.getByText('Cloud copy available')).toBeTruthy();
     expect(profileLookup).toHaveBeenCalledTimes(2); // initial projection + read-only observation after handoff
+    fireEvent.click(open);
+    expect(localOpen).toHaveBeenCalledTimes(1);
+
+    profileLookup.mockResolvedValue({
+      profileId: 'profile_test', displayName: 'profile_test', status: 'READY', version: 8, metadataVersion: 7,
+      linkedClientId: null, canOperate: true, activeGenerationId: 'generation_confirmed',
+    });
+    const check = screen.getByRole('button', { name: 'Check status' }) as HTMLButtonElement;
+    await waitFor(() => expect(check.disabled).toBe(false));
+    fireEvent.click(check);
+    await waitFor(() => expect(open.disabled).toBe(false));
 
     localOpen.mockImplementationOnce(() => { throw new Error('protocol unavailable'); });
     fireEvent.click(open);
     expect(screen.getByRole('alert').textContent).toContain('Could not hand off');
     expect(screen.queryByText(/Open requested/)).toBeNull();
+  });
+
+  it('lets the operator retry the first profile load after a temporary failure', async () => {
+    profileLookup.mockRejectedValueOnce(new Error('Service temporarily unavailable')).mockResolvedValue({
+      profileId: 'profile_test', displayName: 'Recovered profile', status: 'DRAFT', version: 1,
+      metadataVersion: 1, canOperate: true, activeGenerationId: null,
+    });
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <TenantProvider loadTenantContexts={async () => ({
+          tenants: [{ tenantId: 'tenant_test', displayName: 'Test tenant', actorId: 'actor_test', role: 'TENANT_OWNER' }],
+        })}>
+          <ProfilesWorkspace selectedProfileId="profile_test" onProfileSelected={() => undefined} />
+        </TenantProvider>
+      </QueryClientProvider>,
+    );
+    fireEvent.click(await screen.findByRole('button', { name: 'Retry loading profile' }));
+    expect(await screen.findByRole('heading', { name: 'Recovered profile' })).toBeTruthy();
+    expect(profileLookup).toHaveBeenCalledTimes(2);
+    expect(localOpen).not.toHaveBeenCalled();
   });
 
   beforeEach(() => {

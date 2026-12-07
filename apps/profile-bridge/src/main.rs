@@ -6,7 +6,9 @@ use profile_bridge::device_pairing::{
     DevicePairingBootstrapError, DevicePairingCompleteUri, DevicePairingStartUri,
     PAIRING_COMPLETE_URI_PREFIX, PAIRING_START_URI_PREFIX, run_pairing_complete, run_pairing_start,
 };
-use profile_bridge::generation_initialization::{INITIAL_OPEN_URI_PREFIX, InitialProfileOpen};
+use profile_bridge::generation_initialization::{
+    INITIAL_OPEN_URI_PREFIX, InitialProfileOpen, SAVE_STATUS_URI_PREFIX,
+};
 use profile_bridge::installed_connection::ControlPlaneOrigin;
 use profile_bridge::local_profile_delete::{
     READY_LOCAL_COPY_URI_PREFIX, ReadyLocalCopyEviction, TERMINAL_DELETE_URI_PREFIX,
@@ -120,6 +122,7 @@ where
         }
         BridgeCommand::InitialProfile(_) => Stage::OpenRequested,
         BridgeCommand::SyncClosed(_) => Stage::CloudSaveAttempt,
+        BridgeCommand::SaveStatus(_) => Stage::CloudSaveAttempt,
         BridgeCommand::TerminalDelete(_) | BridgeCommand::ReadyLocalCopyEviction(_) => {
             Stage::LocalDelete
         }
@@ -132,7 +135,9 @@ where
     };
     let report_operation = !matches!(
         &command,
-        BridgeCommand::CopyDiagnostics | BridgeCommand::ReadOnlyS1(..)
+        BridgeCommand::CopyDiagnostics
+            | BridgeCommand::ReadOnlyS1(..)
+            | BridgeCommand::SaveStatus(_)
     );
     let observe = |outcome, cause, elapsed| {
         if let Some(root) = &installation_root {
@@ -192,6 +197,10 @@ where
         }
         BridgeCommand::SyncClosed(intent) => {
             run_closed_profile_sync(&intent).map_err(BridgeCliError::LaunchFailed)
+        }
+        BridgeCommand::SaveStatus(intent) => {
+            profile_bridge::shipping_composition::show_profile_save_status(&intent)
+                .map_err(BridgeCliError::LaunchFailed)
         }
         BridgeCommand::TerminalDelete(intent) => {
             profile_bridge::shipping_composition::run_terminal_profile_delete(&intent)
@@ -325,6 +334,7 @@ enum BridgeCommand {
     ReadOnlyS1(PathBuf, PathBuf, Option<PathBuf>),
     InitialProfile(InitialProfileOpen),
     SyncClosed(InitialProfileOpen),
+    SaveStatus(InitialProfileOpen),
     TerminalDelete(TerminalProfileDelete),
     ReadyLocalCopyEviction(ReadyLocalCopyEviction),
     PairingStart(DevicePairingStartUri),
@@ -418,6 +428,11 @@ where
         value if value.starts_with(INITIAL_OPEN_URI_PREFIX) => InitialProfileOpen::parse(value)
             .map(BridgeCommand::InitialProfile)
             .map_err(|_| BridgeCliError::InvalidClaimUri),
+        value if value.starts_with(SAVE_STATUS_URI_PREFIX) => {
+            InitialProfileOpen::parse_save_status(value)
+                .map(BridgeCommand::SaveStatus)
+                .map_err(|_| BridgeCliError::InvalidClaimUri)
+        }
         value if value.starts_with(TERMINAL_DELETE_URI_PREFIX) => {
             TerminalProfileDelete::parse(value)
                 .map(BridgeCommand::TerminalDelete)
@@ -682,6 +697,26 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn save_status_uri_cannot_dispatch_open_or_internal_sync() {
+        let uri =
+            "profilebridge://save-status/v1/tenant_01JSYNC/actor_01JSYNC/profile_01JSYNC/7/READY";
+        assert!(matches!(
+            parse_command(["profile-bridge".into(), uri.into()]),
+            Ok(BridgeCommand::SaveStatus(intent)) if intent.expected_version == 7
+        ));
+        assert!(
+            parse_command(["profile-bridge".into(), "--sync-closed".into(), uri.into()]).is_err()
+        );
+        for invalid in [
+            "profilebridge://save-status/v1/tenant_01JSYNC/actor_01JSYNC/profile_01JSYNC/0/READY",
+            "profilebridge://save-status/v1/tenant_01JSYNC/actor_01JSYNC/profile_01JSYNC/7/DELETED",
+            "profilebridge://save-status/v1/tenant_01JSYNC/actor_01JSYNC/profile_01JSYNC/7/READY?retry=1",
+        ] {
+            assert!(parse_command(["profile-bridge".into(), invalid.into()]).is_err());
+        }
     }
 
     #[test]

@@ -93,7 +93,7 @@ export function useProfileObservation({ tenantId, profile, onRead }: Observation
       if (!activeWindow) return false;
       const error = read.state.error;
       if (error instanceof ApiProblem && (error.status === 403 || error.status === 404)) return false;
-      const current = read.state.data;
+      const current = safeReadback(read.state.data, profile);
       if (current && (
         ['SUSPENDED', 'QUARANTINED', 'DELETING', 'DELETED'].includes(current.status)
         || (current.activeGenerationId !== null
@@ -198,6 +198,7 @@ export function useProfileObservation({ tenantId, profile, onRead }: Observation
     checking: query.isFetching,
     problem: query.error ? 'Status unavailable' : null,
     polling,
+    cloudCopyUpdated: hasNewPointer,
     observing: activeWindow !== null && !terminal,
     requiresDiagnostics: query.error !== null || (activeWindow !== null && (paused || accessLost)),
   };

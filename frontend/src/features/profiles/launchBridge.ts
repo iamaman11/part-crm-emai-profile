@@ -28,6 +28,27 @@ export function invokeProfileBridgeLaunch(launchUri: string): void {
   globalThis.location.assign(launchUri);
 }
 
+export function profileSaveStatusUri(
+  tenantId: string,
+  actorId: string,
+  profileId: string,
+  version: number,
+  status: 'DRAFT' | 'READY',
+): string {
+  const uri = localProfileOpenUri(tenantId, actorId, profileId, version, status);
+  return uri.replace('profilebridge://open/v2/', 'profilebridge://save-status/v1/');
+}
+
+export function openProfileSaveStatus(
+  tenantId: string,
+  actorId: string,
+  profileId: string,
+  version: number,
+  status: 'DRAFT' | 'READY',
+): void {
+  globalThis.location.assign(profileSaveStatusUri(tenantId, actorId, profileId, version, status));
+}
+
 /** A terminal D1 receipt is not deletion authority. The installed Bridge
  * re-verifies DELETED using its own signed device-session GET and checks the
  * OS native lock before removing only the selected local CURRENT.

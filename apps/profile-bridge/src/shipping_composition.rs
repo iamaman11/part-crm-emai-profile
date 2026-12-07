@@ -104,7 +104,21 @@ pub fn run_closed_profile_sync(
 ) -> Result<(), ShippingCompositionError> {
     #[cfg(windows)]
     {
-        windows::run_closed_sync(intent)
+        windows::run_closed_sync(intent).map(|_| ())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = intent;
+        Err(ShippingCompositionError::UnsupportedPlatform)
+    }
+}
+
+pub fn show_profile_save_status(
+    intent: &crate::generation_initialization::InitialProfileOpen,
+) -> Result<(), ShippingCompositionError> {
+    #[cfg(windows)]
+    {
+        windows::show_profile_save_status(intent)
     }
     #[cfg(not(windows))]
     {
@@ -170,7 +184,7 @@ mod windows {
     };
     use crate::dirty_generation::{GenerationWriteAdmissionPort, closed_current_candidate_id};
     use crate::generation_initialization::{
-        InitialProfileStatus, finish_pending_sync_under_writer,
+        InitialProfileOpen, InitialProfileStatus, finish_pending_sync_under_writer,
         reauthorize_current_ready_generation, sync_closed_local_draft,
     };
     use crate::generation_reopen::{
@@ -181,7 +195,8 @@ mod windows {
         digest_closed_workspace_streaming, seal_closed_workspace_streaming,
     };
     use crate::local_profile::{
-        ClosedSyncAdmission, DeliveryActivationGuard, MaterializationRoot, PendingSyncDescriptor,
+        ClosedSyncAdmission, DeliveryActivationGuard, LocalProfileError, MaterializationRoot,
+        PendingSyncDescriptor, QuiescentProfileCurrentGuard,
     };
     use crate::shipping_control_plane::SyncEnrollmentPort;
     use crate::shipping_control_plane::{
@@ -2127,9 +2142,139 @@ mod windows {
             .map_err(ShippingCompositionError::LocalDelete)
     }
 
-    pub fn run_closed_sync(
-        intent: &crate::generation_initialization::InitialProfileOpen,
+    #[derive(Debug, Eq, PartialEq)]
+    enum ProfileSaveStatus {
+        NoLocalCopy,
+        Busy,
+        Pending,
+        CloudVersionConfirmed,
+        NoCloudConfirmation,
+    }
+
+    fn observe_local_save(
+        root: &MaterializationRoot,
+        intent: &InitialProfileOpen,
+    ) -> Result<ProfileSaveStatus, LocalProfileError> {
+        let workspace = match root.open_profile_current(&intent.tenant_id, &intent.profile_id) {
+            Ok(workspace) => workspace,
+            Err(LocalProfileError::Io(std::io::ErrorKind::NotFound)) => {
+                return Ok(ProfileSaveStatus::NoLocalCopy);
+            }
+            Err(error) => return Err(error),
+        };
+        let _guard = match QuiescentProfileCurrentGuard::acquire(&workspace) {
+            Ok(guard) => guard,
+            Err(LocalProfileError::LockBusy) => return Ok(ProfileSaveStatus::Busy),
+            Err(error) => return Err(error),
+        };
+        let workspace = root.open_profile_current(&intent.tenant_id, &intent.profile_id)?;
+        match std::fs::symlink_metadata(workspace.path().join(".local-unsynced")) {
+            Ok(_) => return Ok(ProfileSaveStatus::Pending),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(if workspace.pending_sync().is_some() {
+            ProfileSaveStatus::Pending
+        } else if workspace.base_generation_id().is_some() {
+            ProfileSaveStatus::CloudVersionConfirmed
+        } else {
+            ProfileSaveStatus::NoCloudConfirmation
+        })
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn local_save_status_distinguishes_busy_pending_and_confirmed_copies()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = MaterializationRoot::open_or_create(directory.path())?;
+        let intent = InitialProfileOpen::parse(
+            "profilebridge://open/v2/tenant_status/actor_status/profile_status/1/DRAFT",
+        )?;
+        assert_eq!(
+            observe_local_save(&root, &intent)?,
+            ProfileSaveStatus::NoLocalCopy
+        );
+        let generation = GenerationId::parse("generation_status")?;
+        let workspace =
+            root.create_profile_current(&intent.tenant_id, &intent.profile_id, &generation, 1)?;
+        assert_eq!(
+            observe_local_save(&root, &intent)?,
+            ProfileSaveStatus::NoCloudConfirmation
+        );
+        let dirty = workspace.path().join(".local-unsynced");
+        std::fs::write(&dirty, b"local-unsynced-v2")?;
+        assert_eq!(
+            observe_local_save(&root, &intent)?,
+            ProfileSaveStatus::Pending
+        );
+        let sync = ClosedSyncAdmission::try_acquire(&workspace)?.expect("fixture Sync admission");
+        assert_eq!(observe_local_save(&root, &intent)?, ProfileSaveStatus::Busy);
+        drop(sync);
+        root.update_profile_current_sync_base(&workspace, &generation, 2)?;
+        assert_eq!(
+            observe_local_save(&root, &intent)?,
+            ProfileSaveStatus::Pending
+        );
+        std::fs::remove_file(dirty)?;
+        assert_eq!(
+            observe_local_save(&root, &intent)?,
+            ProfileSaveStatus::CloudVersionConfirmed
+        );
+        Ok(())
+    }
+
+    pub(super) fn show_profile_save_status(
+        intent: &InitialProfileOpen,
     ) -> Result<(), ShippingCompositionError> {
+        let config = ShippingConfig::from_installation()?;
+        let binding =
+            WindowsDeviceApplicationBinding::open(&config.device_application_binding_path)
+                .map_err(|_| ShippingCompositionError::Configuration)?;
+        if binding.tenant_id() != &intent.tenant_id || binding.actor_id() != &intent.actor_id {
+            return Err(ShippingCompositionError::Configuration);
+        }
+        let status = match MaterializationRoot::open_existing(&config.materialization_root) {
+            Ok(root) => observe_local_save(&root, intent)
+                .map_err(|_| ShippingCompositionError::SyncUnconfirmed)?,
+            Err(LocalProfileError::Io(std::io::ErrorKind::NotFound)) => {
+                ProfileSaveStatus::NoLocalCopy
+            }
+            Err(_) => return Err(ShippingCompositionError::SyncUnconfirmed),
+        };
+        let message = match status {
+            ProfileSaveStatus::NoLocalCopy => {
+                "No local copy of this profile was found on this computer."
+            }
+            ProfileSaveStatus::Busy => {
+                "This profile is open or being saved. Check again after the browser closes and saving finishes."
+            }
+            ProfileSaveStatus::Pending => {
+                "Changes remain on this computer. Saving them to the cloud has not been confirmed.\n\nRetry saving now?"
+            }
+            ProfileSaveStatus::CloudVersionConfirmed => {
+                "There are no pending changes on this computer. The local version was confirmed in the cloud."
+            }
+            ProfileSaveStatus::NoCloudConfirmation => {
+                "There are no pending changes on this computer. A cloud copy has not been confirmed."
+            }
+        };
+        if windows_desktop_ui::show_profile_save_status(
+            message,
+            status == ProfileSaveStatus::Pending,
+        ) {
+            let saved = run_closed_sync(intent)?;
+            let result = if saved {
+                "Saved in the cloud. The local copy is up to date."
+            } else {
+                "There were no pending changes to save."
+            };
+            windows_desktop_ui::show_profile_save_status(result, false);
+        }
+        Ok(())
+    }
+
+    pub fn run_closed_sync(intent: &InitialProfileOpen) -> Result<bool, ShippingCompositionError> {
         // One short-lived process owns explicit closed-profile recovery.
         // The same bounded Sync code runs inline after normal native Close.
         // Dirty/pending evidence survives exhausted retries and process death.
@@ -2163,6 +2308,7 @@ mod windows {
         // The expensive optional cold GET must not hold the per-profile Sync
         // admission. The next Close can now commit without waiting for it.
         drop(sync_owner);
+        let saved = confirmed.is_some();
         if let Some((generation, version)) = confirmed {
             try_admit_retirement_after_confirmed_save(
                 intent,
@@ -2173,7 +2319,7 @@ mod windows {
                 version,
             );
         }
-        Ok(())
+        Ok(saved)
     }
 
     // Called only with the profile admission already held by either the normal

@@ -118,10 +118,14 @@ describe('Bounded profile status observation', () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(<QueryClientProvider client={client}><CompactAction /></QueryClientProvider>);
     expect(screen.queryByRole('button', { name: 'Check status for Status test' })).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: 'Open browser for Status test' }));
+    const open = screen.getByRole('button', { name: 'Open browser for Status test' });
+    fireEvent.click(open);
+    fireEvent.click(open);
+    expect(dispatchOpen).toHaveBeenCalledTimes(1);
     await act(async () => { await vi.advanceTimersByTimeAsync(180_001); });
     expect(screen.getByText('Automatic checks paused. Use Check status to continue.')).toBeTruthy();
     expect(screen.queryByText(/Open requested/)).toBeNull();
+    expect((screen.getByRole('button', { name: 'Retry opening Status test' }) as HTMLButtonElement).disabled).toBe(false);
     const reads = vi.mocked(getProfile).mock.calls.length;
     fireEvent.click(screen.getByRole('button', { name: 'Check status for Status test' }));
     await act(async () => { await vi.advanceTimersByTimeAsync(1); });

@@ -66,7 +66,7 @@ function idleObservation(profile: Parameters<typeof useProfileObservation>[0]['p
     statusLabel: profile.status === 'DRAFT' ? 'Draft' : 'Ready',
     cloudCopyLabel: profile.activeGenerationId ? 'Cloud copy available' : 'Cloud copy not confirmed',
     lastCheckedAt: null, feedback: null, checking: false, problem: null,
-    polling: false, observing: false, requiresDiagnostics: false,
+    polling: false, cloudCopyUpdated: false, observing: false, requiresDiagnostics: false,
   } as ReturnType<typeof useProfileObservation>;
 }
 
@@ -81,6 +81,7 @@ function useConfirmedProfileObservation({ profile }: Parameters<typeof useProfil
     } : null,
     feedback: confirmed ? 'Cloud copy available. The saving browser session is not confirmed.' : null,
     cloudCopyLabel: confirmed ? 'Cloud copy available' : base.cloudCopyLabel,
+    cloudCopyUpdated: confirmed,
   } as ReturnType<typeof useProfileObservation>;
 }
 
@@ -473,7 +474,7 @@ describe('ClientProfilesPanel relationship and native Open navigation', () => {
     );
     fireEvent.click(screen.getByRole('button', { name: `Open browser for ${profileId}` }));
     expect(mockedOpen).toHaveBeenCalledExactlyOnceWith(tenantId, actorId, profileId, 4, 'READY');
-    expect(screen.getByText(/Open requested. The first launch can take more than a minute/)).toBeTruthy();
+    expect(screen.getByText('Open requested. Look for the browser window.')).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Copy diagnostics' })).toBeNull();
     expect(invokeProfileBridgeDiagnostics).not.toHaveBeenCalled();
     expect(mockedOpen).toHaveBeenCalledTimes(1);

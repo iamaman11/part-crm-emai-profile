@@ -565,6 +565,12 @@ export function ProfilesWorkspace({
         </form>
         </details>
         <StatusMessage state={lookup.error ?? (lookup.isPending ? 'Loading profile…' : null)} />
+        {lookup.error && enabled && profileId && (
+          <button type="button" className="secondary"
+            onClick={() => lookup.mutate({ tenantId, profileId })}>
+            Retry loading profile
+          </button>
+        )}
         {selectedProfileId && !lookup.isPending && !profile && !lookup.error && (
           <p>The selected profile is not visible to the active actor.</p>
         )}

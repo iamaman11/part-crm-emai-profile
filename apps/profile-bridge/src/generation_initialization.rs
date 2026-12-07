@@ -39,6 +39,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const INITIAL_OPEN_URI_PREFIX: &str = "profilebridge://open/v2/";
+pub const SAVE_STATUS_URI_PREFIX: &str = "profilebridge://save-status/v1/";
 static SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -57,8 +58,16 @@ pub struct InitialProfileOpen {
 }
 impl InitialProfileOpen {
     pub fn parse(uri: &str) -> Result<Self, BridgePortError> {
+        Self::parse_for_prefix(uri, INITIAL_OPEN_URI_PREFIX)
+    }
+
+    pub fn parse_save_status(uri: &str) -> Result<Self, BridgePortError> {
+        Self::parse_for_prefix(uri, SAVE_STATUS_URI_PREFIX)
+    }
+
+    fn parse_for_prefix(uri: &str, prefix: &str) -> Result<Self, BridgePortError> {
         let rest = uri
-            .strip_prefix(INITIAL_OPEN_URI_PREFIX)
+            .strip_prefix(prefix)
             .ok_or(BridgePortError::InvalidResponse)?;
         let parts: Vec<_> = rest.split('/').collect();
         if parts.len() != 5

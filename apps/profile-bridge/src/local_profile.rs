@@ -15,7 +15,7 @@ pub use lifecycle::{
 };
 #[cfg(any(windows, test))]
 pub(crate) use quiescence::ClosedSyncAdmission;
-pub(crate) use quiescence::ProfileCurrentRemovalGuard;
+pub(crate) use quiescence::QuiescentProfileCurrentGuard;
 #[cfg(windows)]
 pub(crate) use quiescence::native_child_launch_guard_stdout;
 pub use quiescence::{BridgeWorkspaceLock, DeliveryActivationGuard};

@@ -7,7 +7,7 @@ import { createAuditRoute } from '../features/audit';
 import { createClientsRoutes } from '../features/clients';
 import { createDevicesRoute } from '../features/devices';
 import { createMailboxesRoute } from '../features/mailboxes';
-import { createProfilesRoutes } from '../features/profiles';
+import { createProfilesRoutes, ProfileDirectoryPreferences } from '../features/profiles';
 import { createSessionRoute, SessionPanel } from '../features/session';
 import { createSettingsRoute } from '../features/settings';
 import { NetworkStatusBanner } from '../shared/ui/NetworkStatusBanner';
@@ -45,7 +45,7 @@ function Shell() {
       </nav>
       <main id="main-content">
         <Suspense fallback={<p role="status">Loading page…</p>}>
-          <Outlet />
+          <ProfileDirectoryPreferences><Outlet /></ProfileDirectoryPreferences>
         </Suspense>
       </main>
       <footer><span>Profile Operations · Secure workspace</span><span>Technical details are available in the relevant settings.</span></footer>

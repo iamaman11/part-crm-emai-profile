@@ -1,6 +1,6 @@
 //! Exact, machine-confirmed terminal Profile cleanup in the existing local file owner.
 //! A browser URI is a request, never authorization to erase local native data.
-use crate::local_profile::{LocalProfileError, MaterializationRoot, ProfileCurrentRemovalGuard};
+use crate::local_profile::{LocalProfileError, MaterializationRoot, QuiescentProfileCurrentGuard};
 use crate::shipping_control_plane::{MachineHttpMethod, MachineHttpPort};
 use bridge_domain::BridgePortError;
 use control_plane_contract::profile_generation_api::{
@@ -161,7 +161,7 @@ pub fn cleanup_clean_ready_current(
     // Exclude the selected Profile's Open/Sync, inherited native launch and
     // Firefox writer without blocking an unrelated live Camoufox window.
     // Hold the OS admissions through the actual filesystem removal.
-    let _guard = ProfileCurrentRemovalGuard::acquire(&initial)
+    let _guard = QuiescentProfileCurrentGuard::acquire(&initial)
         .map_err(|_| TerminalDeleteError::LocalBusy)?;
     // Sync may have advanced CURRENT between the optimistic path lookup and
     // obtaining our per-profile admissions. Read the live marker again UNDER
@@ -248,7 +248,7 @@ pub fn cleanup_confirmed_current(
     };
     // A live/unknown native writer of the selected CURRENT must fail closed;
     // other profiles retain their independent admission and browser windows.
-    let _guard = ProfileCurrentRemovalGuard::acquire(&initial)
+    let _guard = QuiescentProfileCurrentGuard::acquire(&initial)
         .map_err(|_| TerminalDeleteError::LocalBusy)?;
     // CURRENT can change before the per-profile locks are acquired. Never
     // authorize removal using the optimistic path read above.
