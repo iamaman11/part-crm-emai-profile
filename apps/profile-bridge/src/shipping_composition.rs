@@ -184,7 +184,7 @@ mod windows {
     };
     use crate::dirty_generation::{GenerationWriteAdmissionPort, closed_current_candidate_id};
     use crate::generation_initialization::{
-        InitialProfileOpen, InitialProfileStatus, OpenCurrentAuthority,
+        ClosedSaveProgress, InitialProfileOpen, InitialProfileStatus, OpenCurrentAuthority,
         finish_pending_sync_under_writer, read_open_current, reauthorize_current_ready_generation,
         request_draft_open, sync_closed_local_draft,
     };
@@ -1387,7 +1387,7 @@ mod windows {
         origin: &str,
         allow_same_device_rebase: bool,
         retained: Option<&ProfileSessionLease>,
-    ) -> Result<(), ClosedReadySyncError> {
+    ) -> Result<ClosedSaveProgress, ClosedReadySyncError> {
         use crate::browser_execution::browser_writer_locks_absent;
         use crate::local_profile::BridgeWorkspaceLock;
         use std::fs;
@@ -1423,11 +1423,7 @@ mod windows {
                 let unlocked = guard.release().map_err(|_| ());
                 let unchanged = applied?;
                 unlocked?;
-                return if unchanged {
-                    Ok(())
-                } else {
-                    Err(ClosedReadySyncError::Unconfirmed)
-                };
+                return Ok(ClosedSaveProgress::from_unchanged(unchanged));
             }
             // Old CURRENT may be a stale read while the original candidate
             // is still committing: leave pending intact for exact replay.
@@ -1498,6 +1494,7 @@ mod windows {
                 &mut control,
                 &mut downloader,
             )
+            .map(|()| ClosedSaveProgress::CurrentConfirmed)
             .map_err(|_| ClosedReadySyncError::Unconfirmed);
         };
         if fs::read(workspace.path().join(".local-unsynced")).map_err(|_| ())?
@@ -1597,6 +1594,7 @@ mod windows {
                 &mut read_only,
                 &mut downloader,
             )
+            .map(|()| ClosedSaveProgress::CurrentConfirmed)
             .map_err(|_| ClosedReadySyncError::Unconfirmed);
         }
         if current.generation_id() != &base {
@@ -1793,13 +1791,12 @@ mod windows {
         let unlocked = guard.release().map_err(|_| ());
         let unchanged = applied?;
         unlocked?;
-        if !unchanged {
-            return Err(ClosedReadySyncError::Unconfirmed);
-        }
         if let Some(owned) = owned {
-            owned.finish(true)?;
+            // A standalone recovery must never transfer ownership when
+            // local edits still differ from the committed snapshot.
+            owned.finish(unchanged)?;
         }
-        Ok(())
+        Ok(ClosedSaveProgress::from_unchanged(unchanged))
     }
 
     /// The SAME post-close handler runs after normal Open and READY restore.
@@ -1810,7 +1807,7 @@ mod windows {
         root: &MaterializationRoot,
         origin: &str,
         retained: Option<&ProfileSessionLease>,
-    ) -> Result<(), ShippingCompositionError> {
+    ) -> Result<ClosedSaveProgress, ShippingCompositionError> {
         if intent.status == InitialProfileStatus::Ready {
             sync_closed_ready_with_rebase(intent, binding, root, origin, true, retained)
                 .map_err(closed_ready_error)
@@ -1874,7 +1871,7 @@ mod windows {
                 &mut transport,
                 &mut uploader,
             ) {
-                Ok(()) => Ok(()),
+                Ok(progress) => Ok(progress),
                 Err(error) => {
                     if error == crate::generation_initialization::InitialProfileError::LeaseConflict
                     {
@@ -1914,11 +1911,13 @@ mod windows {
                     )
                 }
             };
-            outcome?;
+            let progress = outcome?;
             if let Some(owner) = owned {
-                owner.finish(true).map_err(closed_ready_error)?;
+                owner
+                    .finish(progress == ClosedSaveProgress::CurrentConfirmed)
+                    .map_err(closed_ready_error)?;
             }
-            Ok(())
+            Ok(progress)
         }
     }
 
@@ -2614,7 +2613,7 @@ mod windows {
                     0,
                 );
             }
-            if outcome.is_ok() {
+            if let Ok(progress) = outcome {
                 let latest = root
                     .open_profile_current(&intent.tenant_id, &intent.profile_id)
                     .map_err(|_| ShippingCompositionError::SyncUnconfirmed)?;
@@ -2627,6 +2626,28 @@ mod windows {
                     // Re-enter the clean branch to attempt independent,
                     // non-critical retirement admission exactly once.
                     saved_in_this_sync = true;
+                    continue;
+                }
+                if progress == ClosedSaveProgress::NewerLocalEdits {
+                    // Confirmed progress is not a failed network attempt.
+                    // The next Save must use the advanced base, without a
+                    // backoff or releasing the retained session authority.
+                    let advanced = latest.profile_version() > workspace.profile_version()
+                        || workspace.pending_sync().is_some_and(|pending| {
+                            latest.base_generation_id() == Some(pending.candidate_generation_id())
+                        });
+                    if !advanced
+                        || latest.base_generation_id().is_none()
+                        || latest.pending_sync().is_some()
+                        || std::fs::read(&dirty)
+                            .map_err(|_| ShippingCompositionError::SyncUnconfirmed)?
+                            != b"local-unsynced-v2"
+                    {
+                        return Err(ShippingCompositionError::SyncUnconfirmed);
+                    }
+                    saved_in_this_sync = true;
+                    attempt = 0;
+                    retry_delay_seconds = 2;
                     continue;
                 }
             }

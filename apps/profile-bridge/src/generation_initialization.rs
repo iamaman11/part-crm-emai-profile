@@ -459,6 +459,24 @@ where
     result
 }
 
+/// The exact snapshot has committed. This is separate from the state of
+/// newer native edits that may still require the next sequential Save.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClosedSaveProgress {
+    CurrentConfirmed,
+    NewerLocalEdits,
+}
+
+impl ClosedSaveProgress {
+    pub(crate) const fn from_unchanged(unchanged: bool) -> Self {
+        if unchanged {
+            Self::CurrentConfirmed
+        } else {
+            Self::NewerLocalEdits
+        }
+    }
+}
+
 /// Retryable first Sync of a CLOSED local DRAFT. This is deliberately not
 /// part of browser Open/Close, and uses the existing generation-initialization
 /// Prepare -> Seal -> signed R2 PUT -> verified D1 Commit contract unchanged.
@@ -474,7 +492,7 @@ pub fn sync_closed_local_draft<T: MachineHttpPort, U: SignedGenerationObjectStre
     writer_authority: &InitialGenerationWriter,
     transport: &mut T,
     uploader: &mut U,
-) -> Result<(), InitialProfileError> {
+) -> Result<ClosedSaveProgress, InitialProfileError> {
     use crate::browser_execution::browser_writer_locks_absent;
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -709,10 +727,7 @@ pub fn sync_closed_local_draft<T: MachineHttpPort, U: SignedGenerationObjectStre
         .map_err(|_| InitialProfileError::SavedRecovery);
     let unchanged = applied?;
     unlocked?;
-    if !unchanged {
-        return Err(InitialProfileError::SavedRecovery);
-    }
-    Ok(())
+    Ok(ClosedSaveProgress::from_unchanged(unchanged))
 }
 
 /// Complete the existing local Sync checkpoint after the caller has
@@ -1373,6 +1388,32 @@ mod tests {
         assert_eq!(
             std::fs::read(recovered.path().join(".local-unsynced"))?,
             b"local-unsynced-v2"
+        );
+        // The next closed snapshot must become the next CURRENT, not be
+        // skipped because the preceding upload was already confirmed.
+        let last = GenerationId::parse("generation_pending_ready_last")?;
+        let (bytes, digest) =
+            digest_closed_workspace_streaming(&recovered, &recovered.inventory()?)?;
+        let next =
+            PendingSyncDescriptor::new(last.clone(), [0x53; 32], [0x64; 32], 8192, digest, bytes)?;
+        let prepared = root.set_profile_current_pending_sync(&recovered, next)?;
+        let writer = BridgeWorkspaceLock::acquire(&prepared, &device, 3)?;
+        assert!(finish_pending_sync_under_writer(
+            &root,
+            &prepared,
+            prepared
+                .pending_sync()
+                .ok_or("last pending checkpoint missing")?,
+        )?);
+        writer.release()?;
+        let confirmed = root.open_profile_current(&tenant, &profile)?;
+        assert_eq!(confirmed.base_generation_id(), Some(&last));
+        assert_eq!(confirmed.profile_version(), 4);
+        assert!(confirmed.pending_sync().is_none());
+        assert!(!confirmed.path().join(".local-unsynced").exists());
+        assert_eq!(
+            std::fs::read(confirmed.path().join("user_data/cookies.sqlite"))?,
+            b"new user edits"
         );
         std::fs::remove_dir_all(path)?;
         Ok(())
