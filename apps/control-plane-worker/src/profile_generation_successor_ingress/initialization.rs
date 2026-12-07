@@ -110,12 +110,9 @@ pub(crate) async fn execute_fenced_initial_commit(
         container_digest,
         container_bytes,
     );
-    let evidence = crate::command_evidence::from_reserved_initial_commit(
-        actor,
-        &generation,
-        &identity,
-    )
-    .map_err(|_| GenerationOperationError::IntegrityFailure)?;
+    let evidence =
+        crate::command_evidence::from_reserved_initial_commit(actor, &generation, &identity)
+            .map_err(|_| GenerationOperationError::IntegrityFailure)?;
     let outcome = execute_initialize_generation(
         actor,
         role,

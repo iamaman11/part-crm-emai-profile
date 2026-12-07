@@ -25,9 +25,9 @@ use cloudflare_adapters::profile_coordinator::{
 use cloudflare_adapters::profile_generation_successor_runtime::{
     INITIAL_COMMIT_PATH, InitialCommitInternalRequest, PROFILE_GENERATION_SUCCESSOR_COMMIT_PATH,
     PROFILE_GENERATION_WRITER_AUTHORITY_PATH, ProfileGenerationSuccessorInternalErrorClass,
-    ProfileGenerationSuccessorInternalErrorResponse,
-    ProfileGenerationSuccessorInternalOutcome, ProfileGenerationSuccessorInternalRequest,
-    ProfileGenerationSuccessorInternalResponse, ProfileGenerationWriterAuthorityInternalRequest,
+    ProfileGenerationSuccessorInternalErrorResponse, ProfileGenerationSuccessorInternalOutcome,
+    ProfileGenerationSuccessorInternalRequest, ProfileGenerationSuccessorInternalResponse,
+    ProfileGenerationWriterAuthorityInternalRequest,
     ProfileGenerationWriterAuthorityInternalResponse,
 };
 use control_plane_contract::D1_CATALOG_BINDING;
@@ -90,7 +90,7 @@ impl DurableObject for ProfileCoordinator {
                 if self.load_generation_commit_gate().await?.is_some() {
                     schedule_gate_retry_alarm(&self.state).await?;
                 }
-                return response;
+                return Ok(response);
             }
             schedule_gate_retry_alarm(&self.state).await?;
             return Response::ok("generation commit reserved");
@@ -361,7 +361,8 @@ impl ProfileCoordinator {
 
         match execute_fenced_initial_commit(&self.env, &actor, &authority, &command).await {
             Ok(receipt) => {
-                self.finish_initial_commit_gate(&digest, &coordinator).await?;
+                self.finish_initial_commit_gate(&digest, &coordinator)
+                    .await?;
                 let mut response = Response::from_json(&receipt)?;
                 response.headers_mut().set("cache-control", "no-store")?;
                 Ok(response)
@@ -375,7 +376,8 @@ impl ProfileCoordinator {
                         | E::InvalidState
                         | E::Conflict
                 ) {
-                    self.finish_initial_commit_gate(&digest, &coordinator).await?;
+                    self.finish_initial_commit_gate(&digest, &coordinator)
+                        .await?;
                 } else {
                     schedule_gate_retry_alarm(&self.state).await?;
                 }
@@ -391,13 +393,15 @@ impl ProfileCoordinator {
     ) -> Result<()> {
         // A delayed exact replay may finish after another request has
         // already resolved its reservation. Never delete a different gate.
-        if self.load_generation_commit_gate().await?.is_some_and(|gate| {
-            gate.initial_commit.is_some() && gate.authority_digest == digest
-        }) {
+        if self
+            .load_generation_commit_gate()
+            .await?
+            .is_some_and(|gate| gate.initial_commit.is_some() && gate.authority_digest == digest)
+        {
             self.clear_generation_commit_gate().await?;
-            let deadline = coordinator.active_lease().map(|lease| {
-                lease.idle_expires_at().min(lease.hard_expires_at())
-            });
+            let deadline = coordinator
+                .active_lease()
+                .map(|lease| lease.idle_expires_at().min(lease.hard_expires_at()));
             // An alarm may be the recovery caller; restore the normal
             // lease deadline even if it is already due.
             schedule_alarm(&self.state, deadline).await?;

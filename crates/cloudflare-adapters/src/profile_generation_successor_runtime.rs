@@ -31,7 +31,9 @@ impl InitialCommitInternalRequest {
         command: InitialGenerationRequest,
     ) -> Self {
         Self {
-            authority: ProfileGenerationWriterAuthorityInternalRequest::from_domain(actor, authority),
+            authority: ProfileGenerationWriterAuthorityInternalRequest::from_domain(
+                actor, authority,
+            ),
             command,
         }
     }

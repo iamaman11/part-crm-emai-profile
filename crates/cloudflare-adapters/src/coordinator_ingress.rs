@@ -14,10 +14,10 @@ use crate::profile_coordinator::{
 };
 use crate::profile_generation_successor_runtime::{
     INITIAL_COMMIT_PATH, InitialCommitInternalRequest, PROFILE_GENERATION_SUCCESSOR_COMMIT_PATH,
-    PROFILE_GENERATION_WRITER_AUTHORITY_PATH,
-    ProfileGenerationSuccessorInternalErrorClass, ProfileGenerationSuccessorInternalErrorResponse,
-    ProfileGenerationSuccessorInternalOutcome, ProfileGenerationSuccessorInternalRequest,
-    ProfileGenerationSuccessorInternalResponse, ProfileGenerationWriterAuthorityInternalRequest,
+    PROFILE_GENERATION_WRITER_AUTHORITY_PATH, ProfileGenerationSuccessorInternalErrorClass,
+    ProfileGenerationSuccessorInternalErrorResponse, ProfileGenerationSuccessorInternalOutcome,
+    ProfileGenerationSuccessorInternalRequest, ProfileGenerationSuccessorInternalResponse,
+    ProfileGenerationWriterAuthorityInternalRequest,
     ProfileGenerationWriterAuthorityInternalResponse,
 };
 use application_ports::ClockPort;
