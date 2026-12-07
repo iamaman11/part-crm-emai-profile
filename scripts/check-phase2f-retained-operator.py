@@ -339,8 +339,10 @@ def check_sources(sources: dict[str, str]) -> list[str]:
         failures.append("shipping Open must retain one native operation admission and profile lease")
     if "ProfileSessionLease::acquire_draft(" not in before_open:
         failures.append("DRAFT must use the same Coordinator lifetime owner")
-    if not (sync_handoff < initial.find("owner.finish(confirmed.is_some())")
-            < initial.find("drop(operation)")):
+    clean_release = re.search(r"owner\s*\.finish\(confirmed\.is_some\(\)\)", initial)
+    if clean_release is None or not (
+        sync_handoff < clean_release.start() < initial.find("drop(operation)")
+    ):
         failures.append("confirmed Save must precede clean ownership release")
     for required in ("read_open_current(intent, &mut transport)", "matches_open_current(",
                      "clean_current_refresh_eligible(", "refresh_authoritative_current("):

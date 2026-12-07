@@ -13,7 +13,8 @@ use crate::profile_coordinator::{
     StoredReleaseDisposition,
 };
 use crate::profile_generation_successor_runtime::{
-    PROFILE_GENERATION_SUCCESSOR_COMMIT_PATH, PROFILE_GENERATION_WRITER_AUTHORITY_PATH,
+    INITIAL_COMMIT_PATH, InitialCommitInternalRequest, PROFILE_GENERATION_SUCCESSOR_COMMIT_PATH,
+    PROFILE_GENERATION_WRITER_AUTHORITY_PATH,
     ProfileGenerationSuccessorInternalErrorClass, ProfileGenerationSuccessorInternalErrorResponse,
     ProfileGenerationSuccessorInternalOutcome, ProfileGenerationSuccessorInternalRequest,
     ProfileGenerationSuccessorInternalResponse, ProfileGenerationWriterAuthorityInternalRequest,
@@ -35,6 +36,7 @@ use application_ports::profile_generation_successor::{
     ProfileGenerationSuccessorCommitRequest, ProfileGenerationWriterAuthority,
     ProfileGenerationWriterAuthorityPort, ProfileGenerationWriterAuthorityRequest,
 };
+use control_plane_contract::generation_initialization_api::InitialGenerationRequest;
 use identity_access_domain::MembershipRole;
 use profile_platform_primitives::{
     ActorContext, AggregateVersion, DeviceId, FencingToken, LaunchIntentId, OutboxEventId,
@@ -219,6 +221,35 @@ impl<'a> CloudflareProfileGenerationSuccessorCommitPort<'a> {
             env,
             coordinator_binding,
         }
+    }
+}
+
+impl CloudflareProfileGenerationSuccessorCommitPort<'_> {
+    /// The same outer Coordinator adapter transports a first-generation
+    /// command. The DO owns the exact reservation and D1 Commit; this
+    /// adapter cannot mutate D1 or invent writer authority.
+    pub async fn commit_initial_generation(
+        &self,
+        actor: &ActorContext,
+        authority: &ProfileGenerationWriterAuthorityRequest,
+        command: InitialGenerationRequest,
+    ) -> worker::Result<worker::Response> {
+        let body = InitialCommitInternalRequest::from_domain(actor, authority, command);
+        let payload = serde_json::to_string(&body)
+            .map_err(|error| worker::Error::RustError(error.to_string()))?;
+        let headers = Headers::new();
+        headers.set("content-type", "application/json")?;
+        let mut init = RequestInit::new();
+        init.with_method(Method::Post)
+            .with_headers(headers)
+            .with_body(Some(JsValue::from_str(&payload)));
+        let request = Request::new_with_init(
+            &format!("https://profile-coordinator.internal{INITIAL_COMMIT_PATH}"),
+            &init,
+        )?;
+        let namespace = self.env.durable_object(self.coordinator_binding)?;
+        let id = namespace.id_from_name(&coordinator_object_name(authority.profile_id()))?;
+        id.get_stub()?.fetch_with_request(request).await
     }
 }
 

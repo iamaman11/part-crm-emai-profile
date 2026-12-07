@@ -1022,7 +1022,13 @@ mod tests {
             root.create_profile_current(&intent.tenant_id, &intent.profile_id, &local_id, 1)?;
         let sync = |transport: &mut NoTransport, uploader: &mut NoUpload| {
             sync_closed_local_draft(
-                &intent, &actor, &device, &root, &fixture_initial_writer(), transport, uploader,
+                &intent,
+                &actor,
+                &device,
+                &root,
+                &fixture_initial_writer(),
+                transport,
+                uploader,
             )
         };
         assert_eq!(

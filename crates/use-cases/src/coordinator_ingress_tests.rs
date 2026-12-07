@@ -336,13 +336,15 @@ fn machine_draft_access_requires_operate_and_no_active_generation()
         Err(CoordinatorIngressOperationError::Conflict)
     );
     port.context.status = ProfileStatus::Ready;
-    assert!(block_on(prepare_machine_coordinator_ingress(
-        &actor,
-        MembershipRole::Member,
-        &profile,
-        &port,
-    ))
-    .is_ok());
+    assert!(
+        block_on(prepare_machine_coordinator_ingress(
+            &actor,
+            MembershipRole::Member,
+            &profile,
+            &port,
+        ))
+        .is_ok()
+    );
     port.context.status = ProfileStatus::Deleted;
     assert_eq!(
         block_on(prepare_machine_coordinator_ingress(

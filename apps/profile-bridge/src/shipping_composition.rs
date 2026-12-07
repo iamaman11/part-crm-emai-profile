@@ -222,13 +222,13 @@ mod windows {
     use application_ports::{ProfileCoordinatorPort, ProfileCoordinatorRuntimePort};
     #[cfg(test)]
     use bridge_domain::BridgePortError;
+    use control_plane_contract::generation_initialization_api::InitialGenerationWriter;
     #[cfg(test)]
     use control_plane_contract::profile_generation_api::{
         BRIDGE_PROFILE_GENERATION_COMMIT_PATH_TEMPLATE,
         BRIDGE_PROFILE_GENERATION_OBSERVE_PATH_TEMPLATE, BridgeGenerationSuccessorCommitOutcomeDto,
         BridgeGenerationSuccessorCommitResponse, BridgeGenerationSuccessorObserveResponse,
     };
-    use control_plane_contract::generation_initialization_api::InitialGenerationWriter;
     use encrypted_generation_domain::inspect_generation_metadata_prelude;
     #[cfg(test)]
     use profile_platform_primitives::CorrelationId;
@@ -869,7 +869,13 @@ mod windows {
             {
                 return Err(ClosedReadySyncError::VersionConflict);
             }
-            Self::claim(intent, enrolled.actor(), device, enrolled.launch_intent_id(), transport)
+            Self::claim(
+                intent,
+                enrolled.actor(),
+                device,
+                enrolled.launch_intent_id(),
+                transport,
+            )
         }
 
         fn acquire_draft(
@@ -1825,10 +1831,14 @@ mod windows {
                 match read_open_current(intent, &mut transport)
                     .map_err(|_| ShippingCompositionError::SyncUnconfirmed)?
                 {
-                    OpenCurrentAuthority::Draft { version } if version == intent.expected_version => {
+                    OpenCurrentAuthority::Draft { version }
+                        if version == intent.expected_version =>
+                    {
                         Some(
                             ProfileSessionLease::acquire_draft(
-                                intent, binding.device_id(), &mut transport,
+                                intent,
+                                binding.device_id(),
+                                &mut transport,
                             )
                             .map_err(closed_ready_error)?,
                         )
@@ -3191,7 +3201,9 @@ mod windows {
             }
             OpenCurrentAuthority::Draft { version } => {
                 let owner = ProfileSessionLease::acquire_draft(
-                    &effective, binding.device_id(), &mut transport,
+                    &effective,
+                    binding.device_id(),
+                    &mut transport,
                 )
                 .map_err(closed_ready_error)?;
                 let observed = read_open_current(intent, &mut transport)

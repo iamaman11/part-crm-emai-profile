@@ -718,7 +718,7 @@ def main() -> int:
     assert "ClosedSyncAdmission::try_acquire(&workspace)" in run_initial
     assert "ProfileSessionLease::acquire(" in run_initial
     assert "ProfileSessionLease::acquire_draft(" in run_initial
-    assert "owner.finish(confirmed.is_some())" in run_initial
+    assert "owner.finish(confirmed.is_some())" in "".join(run_initial.split())
     assert "run_closed_sync_with_admission(" in composition
     assert "read_open_current(intent, &mut transport)" in run_initial
     assert "refresh_authoritative_current(" in run_initial

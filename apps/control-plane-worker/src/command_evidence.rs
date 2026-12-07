@@ -50,7 +50,7 @@ pub(crate) fn from_reserved_initial_commit<T: Serialize>(
     generation_id: &profile_platform_primitives::GenerationId,
     payload: &T,
 ) -> Result<CommandExecutionEvidence> {
-    let path = crate::profile_generation_successor_ingress::initialization::INITIAL_COMMIT_PATH;
+    let path = cloudflare_adapters::profile_generation_successor_runtime::INITIAL_COMMIT_PATH;
     profile_initialization_evidence(
         actor,
         generation_id,

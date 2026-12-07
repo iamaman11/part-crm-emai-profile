@@ -130,7 +130,8 @@ mod tests {
         assert!(serde_json::from_str::<InitialGenerationRequest>(missing).is_err());
         let present = r#"{"operation":"writeAdmission","generationId":"generation_01","expectedProfileVersion":1,"plaintextDigest":"digest","writer":{"sessionId":"session_01","epoch":1,"fencingToken":"fence_01"}}"#;
         assert!(serde_json::from_str::<InitialGenerationRequest>(present).is_ok());
-        let prepare = r#"{"operation":"prepare","generationId":"generation_01","expectedProfileVersion":1}"#;
+        let prepare =
+            r#"{"operation":"prepare","generationId":"generation_01","expectedProfileVersion":1}"#;
         assert!(serde_json::from_str::<InitialGenerationRequest>(prepare).is_ok());
     }
 }

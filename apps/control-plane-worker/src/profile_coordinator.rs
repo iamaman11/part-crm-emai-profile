@@ -1,6 +1,5 @@
 use crate::profile_generation_successor_ingress::initialization::{
-    INITIAL_COMMIT_PATH, InitialCommitInternalRequest, commit_authority_digest,
-    execute_fenced_initial_commit, failure as initial_generation_failure,
+    commit_authority_digest, execute_fenced_initial_commit, failure as initial_generation_failure,
 };
 use application_ports::device_generation_commit::{
     DeviceGenerationCommitError, DeviceGenerationCommitErrorClass, DeviceGenerationCommitRequest,
@@ -24,8 +23,9 @@ use cloudflare_adapters::profile_coordinator::{
     StoredCoordinatorDocument, StoredCoordinatorEnvelope, outcome_name,
 };
 use cloudflare_adapters::profile_generation_successor_runtime::{
-    PROFILE_GENERATION_SUCCESSOR_COMMIT_PATH, PROFILE_GENERATION_WRITER_AUTHORITY_PATH,
-    ProfileGenerationSuccessorInternalErrorClass, ProfileGenerationSuccessorInternalErrorResponse,
+    INITIAL_COMMIT_PATH, InitialCommitInternalRequest, PROFILE_GENERATION_SUCCESSOR_COMMIT_PATH,
+    PROFILE_GENERATION_WRITER_AUTHORITY_PATH, ProfileGenerationSuccessorInternalErrorClass,
+    ProfileGenerationSuccessorInternalErrorResponse,
     ProfileGenerationSuccessorInternalOutcome, ProfileGenerationSuccessorInternalRequest,
     ProfileGenerationSuccessorInternalResponse, ProfileGenerationWriterAuthorityInternalRequest,
     ProfileGenerationWriterAuthorityInternalResponse,
@@ -319,7 +319,11 @@ impl ProfileCoordinator {
             .await?;
         let coordinator = document.replay().map_err(adapter_error)?;
         let provenance = document
-            .active_claim_matches(actor.actor_id(), authority.device_id(), authority.session_id())
+            .active_claim_matches(
+                actor.actor_id(),
+                authority.device_id(),
+                authority.session_id(),
+            )
             .map_err(adapter_error)?;
         if !provenance
             || !coordinator_generation_authority_is_live(
@@ -365,7 +369,11 @@ impl ProfileCoordinator {
             Err(error) => {
                 if matches!(
                     error,
-                    E::NotFound | E::InvalidRequest | E::VersionConflict | E::InvalidState | E::Conflict
+                    E::NotFound
+                        | E::InvalidRequest
+                        | E::VersionConflict
+                        | E::InvalidState
+                        | E::Conflict
                 ) {
                     self.finish_initial_commit_gate(&digest, &coordinator).await?;
                 } else {

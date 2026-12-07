@@ -4,6 +4,7 @@ use application_ports::profile_generation_successor::{
     ProfileGenerationSuccessorCommitErrorClass, ProfileGenerationSuccessorCommitRequest,
     ProfileGenerationWriterAuthorityRequest,
 };
+use control_plane_contract::generation_initialization_api::InitialGenerationRequest;
 use profile_platform_primitives::{
     ActorContext, ActorId, AggregateVersion, CorrelationId, DeviceId, FencingToken, GenerationId,
     ProfileId, SessionId, TenantId, TenantScope, UnixMillis,
@@ -11,8 +12,53 @@ use profile_platform_primitives::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub const INITIAL_COMMIT_PATH: &str = "/profile-initial-generation-commit";
 pub const PROFILE_GENERATION_SUCCESSOR_COMMIT_PATH: &str = "/profile-generation-successor";
 pub const PROFILE_GENERATION_WRITER_AUTHORITY_PATH: &str = "/profile-generation-writer-authority";
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct InitialCommitInternalRequest {
+    authority: ProfileGenerationWriterAuthorityInternalRequest,
+    command: InitialGenerationRequest,
+}
+
+impl InitialCommitInternalRequest {
+    #[must_use]
+    pub fn from_domain(
+        actor: &ActorContext,
+        authority: &ProfileGenerationWriterAuthorityRequest,
+        command: InitialGenerationRequest,
+    ) -> Self {
+        Self {
+            authority: ProfileGenerationWriterAuthorityInternalRequest::from_domain(actor, authority),
+            command,
+        }
+    }
+
+    pub fn into_domain(
+        self,
+    ) -> Result<
+        (
+            ActorContext,
+            ProfileGenerationWriterAuthorityRequest,
+            InitialGenerationRequest,
+        ),
+        ProfileGenerationSuccessorCommitError,
+    > {
+        let (actor, authority) = self.authority.into_domain()?;
+        let InitialGenerationRequest::Commit { writer, .. } = &self.command else {
+            return Err(integrity_failure());
+        };
+        if writer.session_id != authority.session_id().as_str()
+            || writer.epoch != authority.epoch()
+            || writer.fencing_token != authority.fencing_token().as_str()
+        {
+            return Err(integrity_failure());
+        }
+        Ok((actor, authority, self.command))
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]

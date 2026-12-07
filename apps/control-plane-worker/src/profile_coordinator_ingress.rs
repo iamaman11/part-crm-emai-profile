@@ -147,7 +147,11 @@ async fn dispatch_bridge(
         };
         let profiles = crate::composition::profile_generation_application(env)?;
         match use_cases::generation_initialization::authorize_initial_generation(
-            &actor, role, &profile_id, version, &profiles,
+            &actor,
+            role,
+            &profile_id,
+            version,
+            &profiles,
         )
         .await
         {
@@ -155,15 +159,23 @@ async fn dispatch_bridge(
             Err(use_cases::generations::GenerationOperationError::NotFound) => {
                 return neutral_not_found(actor.correlation_id().as_str());
             }
-            Err(use_cases::generations::GenerationOperationError::VersionConflict
-                | use_cases::generations::GenerationOperationError::InvalidState) => {
-                return problem(actor.correlation_id().as_str(), 409, "version_conflict",
-                    "Profile changed; refresh the application");
+            Err(
+                use_cases::generations::GenerationOperationError::VersionConflict
+                | use_cases::generations::GenerationOperationError::InvalidState,
+            ) => {
+                return problem(
+                    actor.correlation_id().as_str(),
+                    409,
+                    "version_conflict",
+                    "Profile changed; refresh the application",
+                );
             }
-            Err(_) => return operation_error(
-                CoordinatorIngressOperationError::DependencyUnavailable,
-                actor.correlation_id().as_str(),
-            ),
+            Err(_) => {
+                return operation_error(
+                    CoordinatorIngressOperationError::DependencyUnavailable,
+                    actor.correlation_id().as_str(),
+                );
+            }
         }
         let material = format!(
             "draft-open-v1\n{}\n{}\n{}\n{}\n{}\n{}",

@@ -1,58 +1,20 @@
 use super::*;
 use application_ports::generation_initialization::InitialGenerationWrite;
+use application_ports::identity::ActiveMembershipPort;
+use cloudflare_adapters::d1_active_membership::D1ActiveMembership;
+use control_plane_contract::D1_CATALOG_BINDING;
 use control_plane_contract::generation_initialization_api::{
     InitialGenerationCommitted, InitialGenerationPrepared, InitialGenerationRequest,
     InitialGenerationWriter,
 };
 use identity_access_domain::MembershipRole;
-use application_ports::identity::ActiveMembershipPort;
-use cloudflare_adapters::d1_active_membership::D1ActiveMembership;
-use cloudflare_adapters::profile_generation_successor_runtime::ProfileGenerationWriterAuthorityInternalRequest;
-use control_plane_contract::{D1_CATALOG_BINDING, PROFILE_COORDINATOR_BINDING};
 use profile_platform_primitives::AggregateVersion;
-use serde::{Deserialize, Serialize};
-use session_domain::coordinator::coordinator_object_name;
 use sha2::{Digest, Sha256};
-use worker::wasm_bindgen::JsValue;
-use worker::{Headers, RequestInit};
 use use_cases::generation_initialization::{
     authorize_initial_generation, authorize_initial_generation_access,
     execute_initialize_generation, validate_initial_generation_object,
 };
 use use_cases::generations::GenerationOperationError;
-
-pub(crate) const INITIAL_COMMIT_PATH: &str = "/profile-initial-generation-commit";
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct InitialCommitInternalRequest {
-    authority: ProfileGenerationWriterAuthorityInternalRequest,
-    command: InitialGenerationRequest,
-}
-
-impl InitialCommitInternalRequest {
-    pub(crate) fn into_domain(
-        self,
-    ) -> core::result::Result<
-        (ActorContext, ProfileGenerationWriterAuthorityRequest, InitialGenerationRequest),
-        GenerationOperationError,
-    > {
-        let (actor, authority) = self
-            .authority
-            .into_domain()
-            .map_err(|_| GenerationOperationError::IntegrityFailure)?;
-        let InitialGenerationRequest::Commit { writer, .. } = &self.command else {
-            return Err(GenerationOperationError::InvalidRequest);
-        };
-        if writer.session_id != authority.session_id().as_str()
-            || writer.epoch != authority.epoch()
-            || writer.fencing_token != authority.fencing_token().as_str()
-        {
-            return Err(GenerationOperationError::IntegrityFailure);
-        }
-        Ok((actor, authority, self.command))
-    }
-}
 
 pub(crate) fn commit_authority_digest(
     actor: &ActorContext,
@@ -91,33 +53,6 @@ fn writer_authority(
     ))
 }
 
-async fn forward_initial_commit(
-    env: &Env,
-    actor: &ActorContext,
-    authority: &ProfileGenerationWriterAuthorityRequest,
-    command: InitialGenerationRequest,
-) -> Result<Response> {
-    let payload = serde_json::to_string(&InitialCommitInternalRequest {
-        authority: ProfileGenerationWriterAuthorityInternalRequest::from_domain(actor, authority),
-        command,
-    })
-    .map_err(|error| worker::Error::RustError(error.to_string()))?;
-    let headers = Headers::new();
-    headers.set("content-type", "application/json")?;
-    let mut init = RequestInit::new();
-    init.with_method(Method::Post)
-        .with_headers(headers)
-        .with_body(Some(JsValue::from_str(&payload)));
-    let request = Request::new_with_init(
-        &format!("https://profile-coordinator.internal{INITIAL_COMMIT_PATH}"),
-        &init,
-    )?;
-    let namespace = env.durable_object(PROFILE_COORDINATOR_BINDING)?;
-    let id = namespace.id_from_name(&coordinator_object_name(authority.profile_id()))?;
-    let stub = id.get_stub()?;
-    stub.fetch_with_request(request).await
-}
-
 /// Runs only inside the existing Coordinator's reserved commit boundary.
 /// Lease renewal/release/turnover cannot race this exact D1 initialization.
 pub(crate) async fn execute_fenced_initial_commit(
@@ -137,8 +72,8 @@ pub(crate) async fn execute_fenced_initial_commit(
     else {
         return Err(GenerationOperationError::InvalidRequest);
     };
-    let generation = GenerationId::parse(generation_id)
-        .map_err(|_| GenerationOperationError::InvalidRequest)?;
+    let generation =
+        GenerationId::parse(generation_id).map_err(|_| GenerationOperationError::InvalidRequest)?;
     let version = AggregateVersion::new(*expected_profile_version)
         .map_err(|_| GenerationOperationError::InvalidRequest)?;
     let memberships = D1ActiveMembership::new(
@@ -176,7 +111,9 @@ pub(crate) async fn execute_fenced_initial_commit(
         container_bytes,
     );
     let evidence = crate::command_evidence::from_reserved_initial_commit(
-        actor, &generation, &identity,
+        actor,
+        &generation,
+        &identity,
     )
     .map_err(|_| GenerationOperationError::IntegrityFailure)?;
     let outcome = execute_initialize_generation(
@@ -257,7 +194,9 @@ pub(super) async fn dispatch(
         if matches!(body, InitialGenerationRequest::Commit { .. }) {
             // The DO owns the commit gate and checks the live writer before
             // executing the existing D1 initialization use case.
-            return forward_initial_commit(env, actor, &authority, body).await;
+            return profile_generation_successor_commit(env)
+                .commit_initial_generation(actor, &authority, body)
+                .await;
         }
         if let Err(error) = profile_generation_successor_commit(env)
             .prove_profile_generation_writer_authority(actor, &authority)
