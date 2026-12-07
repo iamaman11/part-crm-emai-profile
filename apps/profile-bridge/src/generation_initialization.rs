@@ -931,7 +931,7 @@ mod tests {
                 &intent,
                 &mut Reply(MachineHttpResponse::new(
                     200,
-                    serde_json::to_vec(reply).unwrap(),
+                    serde_json::to_vec(reply).map_err(|_| InitialProfileError::Authorization)?,
                 )),
             )
         };
