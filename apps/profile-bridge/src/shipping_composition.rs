@@ -221,7 +221,8 @@ mod windows {
     use crate::windows_generation_get::WindowsSignedGenerationObjectGet;
     use crate::windows_generation_put::WindowsSignedGenerationObjectPut;
     use crate::windows_reopen_handoff::{SaveReopenGate, pipe_name, request_reopen};
-    use application_ports::{ProfileCoordinatorPort, ProfileCoordinatorRuntimePort};
+    use application_ports::ProfileCoordinatorPort;
+    use control_plane_contract::coordinator_api::CoordinatorNativeActivityDto as NativeActivity;
     #[cfg(test)]
     use bridge_domain::BridgePortError;
     use control_plane_contract::generation_initialization_api::InitialGenerationWriter;
@@ -239,7 +240,7 @@ mod windows {
     use std::env;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, mpsc};
+    use std::sync::{Arc, Mutex, mpsc};
     use std::thread;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -750,24 +751,79 @@ mod windows {
     /// A scoped helper for the existing one-shot Sync's long native-seal/R2-PUT path.
     /// It shares that Sync's coordinator cursor; it creates no second writer or
     /// persisted state. Dropping the scope joins the heartbeat before exit.
+    enum HeartbeatSignal {
+        ActivityChanged,
+        Stop,
+    }
+
+    /// The one existing lease owner reports native milestones. Updating a
+    /// milestone never waits for cloud I/O or becomes launch authority.
+    #[derive(Clone)]
+    struct NativeActivityReporter {
+        current: Arc<Mutex<Option<NativeActivity>>>,
+        wake: mpsc::Sender<HeartbeatSignal>,
+    }
+
+    impl NativeActivityReporter {
+        fn set(&self, next: Option<NativeActivity>) {
+            if let Ok(mut current) = self.current.lock()
+                && *current != next
+            {
+                *current = next;
+                let _ = self.wake.send(HeartbeatSignal::ActivityChanged);
+            }
+        }
+
+        fn ready(&self, opening: NativeActivity, ready: NativeActivity) {
+            if let Ok(mut current) = self.current.lock()
+                && *current == Some(opening)
+            {
+                *current = Some(ready);
+                let _ = self.wake.send(HeartbeatSignal::ActivityChanged);
+            }
+        }
+
+        fn activity(&self) -> Option<NativeActivity> {
+            self.current.lock().ok().and_then(|current| *current)
+        }
+
+        fn ready_callback(
+            &self,
+            opening: NativeActivity,
+            ready: NativeActivity,
+        ) -> crate::local_browser_open::NativeReadyObservation {
+            let reporter = self.clone();
+            Box::new(move || reporter.ready(opening, ready))
+        }
+
+        fn closed(&self, result: &Result<(), crate::local_browser_open::LocalOpenError>) {
+            self.set(result.is_ok().then_some(NativeActivity::Saving));
+        }
+    }
+
     struct RetainedSaveHeartbeat {
-        stop: mpsc::Sender<()>,
+        activity: NativeActivityReporter,
         thread: Option<thread::JoinHandle<()>>,
         healthy: Arc<AtomicBool>,
     }
 
     impl RetainedSaveHeartbeat {
         fn start(
-            mut coordinator: SharedControlPlaneCoordinator<WindowsApplicationSessionHttp>,
+            coordinator: SharedControlPlaneCoordinator<WindowsApplicationSessionHttp>,
             lease: ProfileLease,
         ) -> Self {
-            let (stop, receiver) = mpsc::channel();
+            let (wake, receiver) = mpsc::channel();
+            let activity = NativeActivityReporter {
+                current: Arc::new(Mutex::new(None)),
+                wake,
+            };
+            let reporter = activity.clone();
             let healthy = Arc::new(AtomicBool::new(true));
             let observed = Arc::clone(&healthy);
             let thread = thread::spawn(move || {
                 while matches!(
                     receiver.recv_timeout(Duration::from_millis(SAVE_HEARTBEAT_PERIOD_MS)),
-                    Err(mpsc::RecvTimeoutError::Timeout)
+                    Ok(HeartbeatSignal::ActivityChanged) | Err(mpsc::RecvTimeoutError::Timeout)
                 ) {
                     match (coordinator.runtime_timing(), now()) {
                         (Ok(timing), Ok(observed_at))
@@ -785,7 +841,8 @@ mod windows {
                     // The shared coordinator retains the same command and
                     // proves a replay against fresh DO state; no guessed
                     // authority or second sequence is ever minted.
-                    let acknowledged = match coordinator.heartbeat_lease(&lease) {
+                    let phase = reporter.activity();
+                    let acknowledged = match coordinator.renew_native_lease(&lease, phase) {
                         Ok(()) => true,
                         Err(
                             ShippingControlPlaneError::Transport
@@ -800,7 +857,7 @@ mod windows {
                                         timing.hard_expires_at_ms(),
                                         observed_at,
                                     )
-                            ) && coordinator.heartbeat_lease(&lease).is_ok()
+                            ) && coordinator.renew_native_lease(&lease, phase).is_ok()
                         }
                         Err(_) => false,
                     };
@@ -816,7 +873,7 @@ mod windows {
                 }
             });
             Self {
-                stop,
+                activity,
                 thread: Some(thread),
                 healthy,
             }
@@ -829,7 +886,7 @@ mod windows {
 
     impl Drop for RetainedSaveHeartbeat {
         fn drop(&mut self) {
-            let _ = self.stop.send(());
+            let _ = self.activity.wake.send(HeartbeatSignal::Stop);
             if let Some(task) = self.thread.take() {
                 let _ = task.join();
             }
@@ -916,6 +973,12 @@ mod windows {
                 reopen_runtime: None,
                 release_attempted: false,
             })
+        }
+
+        fn report_activity(&self, activity: NativeActivity) {
+            if let Some(heartbeat) = &self.heartbeat {
+                heartbeat.activity.set(Some(activity));
+            }
         }
 
         fn initial_writer(&self) -> InitialGenerationWriter {
@@ -1016,6 +1079,7 @@ mod windows {
         let mut auth_transport = transport.clone();
         let reopen_coordinator = scope.coordinator.clone();
         let reopen_healthy = Arc::clone(&heartbeat.healthy);
+        let reopen_activity = heartbeat.activity.clone();
         let reopen_root = root.clone();
         let reopen_intent = intent.clone();
         let runtime = runtime.clone();
@@ -1050,8 +1114,10 @@ mod windows {
             move |authority| {
                 let coordinator = reopen_coordinator.clone();
                 let healthy = Arc::clone(&reopen_healthy);
+                let launching = reopen_activity.clone();
                 let before_launch: crate::local_browser_open::BeforeLaunch = Box::new(move || {
                     if confirmed_lease_window(&coordinator, healthy.load(Ordering::Acquire)) {
+                        launching.set(Some(NativeActivity::Reopening));
                         Ok(None)
                     } else {
                         Err(())
@@ -1063,8 +1129,12 @@ mod windows {
                     &device,
                     &runtime,
                     Some(before_launch),
+                    Some(reopen_activity.ready_callback(
+                        NativeActivity::Reopening,
+                        NativeActivity::BrowserOpenDuringSave,
+                    )),
                     Some(&authority),
-                    |_| {},
+                    |result| reopen_activity.closed(&result),
                 )
             },
         )
@@ -1809,6 +1879,7 @@ mod windows {
         if !scope.is_healthy() {
             return Err(ClosedReadySyncError::Unconfirmed);
         }
+        scope.report_activity(NativeActivity::Saving);
         let coordinator = &scope.coordinator;
         report::record_generation_phase(Stage::SyncAdmission, admission_started);
         let prepared = (|| {
@@ -1904,6 +1975,7 @@ mod windows {
         if !scope.is_healthy() {
             return Err(ClosedReadySyncError::Unconfirmed);
         }
+        scope.report_activity(NativeActivity::Saving);
         let candidate = pending.candidate_generation_id();
         let lease = &scope.lease;
         reopen.sealed();
@@ -2037,6 +2109,7 @@ mod windows {
             if !scope.is_healthy() {
                 return Err(ShippingCompositionError::SyncUnconfirmed);
             }
+            scope.report_activity(NativeActivity::Saving);
             let initial = sync_closed_local_draft(
                 intent,
                 &actor,
@@ -3633,6 +3706,13 @@ mod windows {
         if let Some(owner) = retained.as_mut() {
             owner.reopen_runtime = Some((delivery.runtime_root().to_path_buf(), transport.clone()));
         }
+        let activity = retained
+            .as_ref()
+            .and_then(|owner| owner.heartbeat.as_ref())
+            .map(|heartbeat| heartbeat.activity.clone());
+        if let Some(activity) = &activity {
+            activity.set(Some(NativeActivity::Opening));
+        }
         let mut saved = None;
         let mut reopen = SaveReopenGate::default();
         let result = crate::local_browser_open::open_with_before_launch_and_after_close(
@@ -3641,8 +3721,14 @@ mod windows {
             binding.device_id(),
             delivery.runtime_root(),
             delivery_health_before_launch(delivery.pending_health_confirmation()),
+            activity.as_ref().map(|activity| {
+                activity.ready_callback(NativeActivity::Opening, NativeActivity::BrowserOpen)
+            }),
             Some(&authority),
             |open_result| {
+                if let Some(activity) = &activity {
+                    activity.closed(&open_result);
+                }
                 // The native writer has been released. Only the existing closed
                 // Sync owner may publish and confirm a new cloud generation.
                 if native_close_admits_automatic_sync(&open_result) {

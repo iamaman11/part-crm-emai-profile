@@ -41,6 +41,7 @@ const IDENTITY_ACK: &[u8] = b"camouhost-identity-persisted\n";
 #[cfg(windows)]
 const NATIVE_STARTUP_PROOF_TIMEOUT: Duration = Duration::from_secs(30);
 
+pub(crate) type NativeReadyObservation = Box<dyn FnOnce() + Send + 'static>;
 pub(crate) type ReadyConfirmation = Box<dyn FnOnce() -> bool + Send + 'static>;
 pub(crate) type BeforeLaunch =
     Box<dyn FnOnce() -> Result<Option<ReadyConfirmation>, ()> + Send + 'static>;
@@ -345,6 +346,7 @@ fn run_python(
     folder: &Path,
     action: &str,
     before_launch: Option<BeforeLaunch>,
+    ready_observation: Option<NativeReadyObservation>,
 ) -> Result<NativeBrowserCompletion, LocalOpenError> {
     // Never invoke a user-selected executable, shell or remote path.
     for relative in [PYTHON, ENTRYPOINT, LOCK] {
@@ -378,6 +380,7 @@ fn run_python(
             folder,
             action,
             before_launch,
+            ready_observation,
             Some(&input),
             first_identity,
         );
@@ -388,6 +391,7 @@ fn run_python(
         folder,
         action,
         before_launch,
+        ready_observation,
         None,
         false,
     )
@@ -628,6 +632,7 @@ fn run_python_with_executable(
         action,
         before_launch,
         None,
+        None,
         false,
     )
 }
@@ -817,12 +822,14 @@ fn await_adapter_or_native_release(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_python_with_input(
     executable: &Path,
     runtime_root: &Path,
     folder: &Path,
     action: &str,
     before_launch: Option<BeforeLaunch>,
+    mut ready_observation: Option<NativeReadyObservation>,
     stdin_payload: Option<&[u8]>,
     generate_identity: bool,
 ) -> Result<NativeBrowserCompletion, LocalOpenError> {
@@ -923,6 +930,9 @@ fn run_python_with_input(
             if line == CAMOUHOST_LAUNCH_READY_EVENT && !native_ready_observed {
                 native_ready_observed = true;
                 ready_seen_by_reader.store(true, Ordering::Release);
+                if let Some(observe) = ready_observation.take() {
+                    observe();
+                }
                 let duration = u64::try_from(native_started.elapsed().as_millis())
                     .unwrap_or(u64::MAX)
                     .min(86_400_000);
@@ -1122,6 +1132,7 @@ pub(crate) fn open_with_before_launch(
         runtime_root,
         before_launch,
         None,
+        None,
         |_| {},
     )
 }
@@ -1132,12 +1143,14 @@ pub(crate) fn open_with_before_launch(
 /// only touches browser bytes under the existing Bridge writer and native
 /// lock checks. No cloud wait may hold the local browser's startup gate.
 /// The callback must not report Saved until D1 confirms exact CURRENT.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn open_with_before_launch_and_after_close(
     root: &MaterializationRoot,
     intent: &InitialProfileOpen,
     device: &DeviceId,
     runtime_root: &Path,
     before_launch: Option<BeforeLaunch>,
+    ready_observation: Option<NativeReadyObservation>,
     expected_current: Option<&OpenCurrentAuthority>,
     after_close: impl FnOnce(Result<(), LocalOpenError>),
 ) -> Result<(), LocalOpenError> {
@@ -1152,6 +1165,7 @@ pub(crate) fn open_with_before_launch_and_after_close(
         device,
         runtime_root,
         before_launch,
+        ready_observation,
         workspace,
         local_started,
         expected_current,
@@ -1160,12 +1174,14 @@ pub(crate) fn open_with_before_launch_and_after_close(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open_under_profile_admission(
     root: &MaterializationRoot,
     intent: &InitialProfileOpen,
     device: &DeviceId,
     runtime_root: &Path,
     before_launch: Option<BeforeLaunch>,
+    ready_observation: Option<NativeReadyObservation>,
     workspace: crate::local_profile::GenerationWorkspace,
     local_started: Instant,
     expected_current: Option<&OpenCurrentAuthority>,
@@ -1240,6 +1256,7 @@ fn open_under_profile_admission(
         workspace.path(),
         "--local-open",
         before_launch,
+        ready_observation,
     ) {
         Ok(completion) => completion,
         Err(error) => {
@@ -2651,6 +2668,7 @@ sys.stderr.flush()
             &intent,
             &device,
             directory.path(),
+            None,
             None,
             None,
             |open_result| {

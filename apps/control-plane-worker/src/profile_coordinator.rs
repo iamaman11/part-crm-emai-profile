@@ -132,7 +132,16 @@ impl ProfileCoordinator {
         let tenant_id = TenantId::parse(body.tenant_id).map_err(identifier_error)?;
         let profile_id = ProfileId::parse(body.profile_id).map_err(identifier_error)?;
         let document = self.load_document(&tenant_id, &profile_id).await?;
-        let projection = document.projection().map_err(adapter_error)?;
+        let mut projection = document.projection().map_err(adapter_error)?;
+        // An alarm may be delayed by a reserved Commit. Never present an
+        // expired native report as evidence of a currently open browser.
+        let now = Date::now().as_millis();
+        if projection.idle_expires_at_ms.is_none_or(|deadline| deadline <= now)
+            || projection.hard_expires_at_ms.is_none_or(|deadline| deadline <= now)
+            || projection.drain_deadline_ms.is_some_and(|deadline| deadline <= now)
+        {
+            projection.native_activity = None;
+        }
         Response::from_json(&CoordinatorObjectResponse::from_snapshot(projection))
     }
 

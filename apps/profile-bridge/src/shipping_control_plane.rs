@@ -5,8 +5,9 @@ use crate::generation_reopen::{GenerationDownloadCapability, GenerationReopenCon
 use application_ports::{ProfileCoordinatorPort, ProfileCoordinatorRuntimePort};
 use bridge_domain::ClaimUri;
 use control_plane_contract::coordinator_api::{
-    CoordinatorCommandDto, CoordinatorCommandRequestDto, CoordinatorOutcomeDto,
-    CoordinatorReleaseDispositionDto, CoordinatorResponseDto, CoordinatorStatusDto,
+    CoordinatorCommandDto, CoordinatorCommandRequestDto, CoordinatorNativeActivityDto,
+    CoordinatorOutcomeDto, CoordinatorReleaseDispositionDto, CoordinatorResponseDto,
+    CoordinatorStatusDto,
 };
 use control_plane_contract::generation_admission_api::{
     BRIDGE_GENERATION_WRITE_ADMISSION_PATH_TEMPLATE, BridgeGenerationWriteAdmissionRequest,
@@ -454,6 +455,7 @@ where
             || fresh.projection.active_epoch != Some(cursor.epoch)
             || fresh.projection.idle_expires_at_ms != accepted.projection.idle_expires_at_ms
             || fresh.projection.hard_expires_at_ms != accepted.projection.hard_expires_at_ms
+            || fresh.projection.native_activity != accepted.projection.native_activity
         {
             return Err(ShippingControlPlaneError::InvalidResponse);
         }
@@ -680,19 +682,23 @@ where
     }
 }
 
-impl<T> ProfileCoordinatorRuntimePort for ControlPlaneCoordinator<T>
+impl<T> ControlPlaneCoordinator<T>
 where
     T: MachineHttpPort,
 {
-    fn heartbeat_lease(&mut self, lease: &ProfileLease) -> Result<(), Self::Error> {
+    fn renew_native_lease(
+        &mut self,
+        lease: &ProfileLease,
+        native_activity: Option<CoordinatorNativeActivityDto>,
+    ) -> Result<(), ShippingControlPlaneError> {
         let cursor = self
             .cursor
             .as_ref()
             .filter(|value| cursor_matches_lease(value, lease))
             .cloned()
-            .ok_or(Self::Error::InvalidResponse)?;
+            .ok_or(ShippingControlPlaneError::InvalidResponse)?;
         if cursor.pending_release.is_some() {
-            return Err(Self::Error::InvalidResponse);
+            return Err(ShippingControlPlaneError::InvalidResponse);
         }
         let pending = cursor.pending_heartbeat.is_some();
         let request = if let Some(unknown) = cursor.pending_heartbeat.clone() {
@@ -701,7 +707,7 @@ where
             let sequence = cursor
                 .sequence
                 .checked_add(1)
-                .ok_or(Self::Error::InvalidResponse)?;
+                .ok_or(ShippingControlPlaneError::InvalidResponse)?;
             CoordinatorCommandRequestDto {
                 idempotency_key: next_idempotency_key()?.as_str().to_owned(),
                 sequence,
@@ -710,26 +716,34 @@ where
                     session_id: cursor.session_id.as_str().to_owned(),
                     epoch: cursor.epoch,
                     fencing_token: cursor.fencing_token.as_str().to_owned(),
-                    native_activity: None,
+                    native_activity,
                 },
             }
         };
+        // Keep the exact activity, key and sequence before the network effect.
+        // A contradictory or malformed success may also follow an applied Renew.
+        self.cursor
+            .as_mut()
+            .ok_or(ShippingControlPlaneError::InvalidResponse)?
+            .pending_heartbeat = Some(request.clone());
         let response = match self.command(&cursor.tenant_id, &cursor.profile_id, &request) {
             Ok(response) => response,
-            Err(
-                error @ (ShippingControlPlaneError::Transport
-                | ShippingControlPlaneError::HttpServerUncertain),
-            ) => {
-                // Retain the EXACT command for one bounded retry. This also
-                // covers HTTP 408/429/5xx returned after a command might have
-                // applied: do not mint a new idempotency key or silently
-                // extend the last confirmed lease.
-                let current = self.cursor.as_mut().ok_or(Self::Error::InvalidResponse)?;
-                current.pending_heartbeat = Some(request);
+            Err(error) => {
+                if error == ShippingControlPlaneError::HttpStatus {
+                    self.cursor
+                        .as_mut()
+                        .ok_or(ShippingControlPlaneError::InvalidResponse)?
+                        .pending_heartbeat = None;
+                }
                 return Err(error);
             }
-            Err(error) => return Err(error),
         };
+        let CoordinatorCommandDto::RenewLease { native_activity, .. } = &request.command else {
+            return Err(ShippingControlPlaneError::InvalidResponse);
+        };
+        if response.projection.native_activity != *native_activity {
+            return Err(ShippingControlPlaneError::InvalidResponse);
+        }
         let (epoch, timing) = validate_active_projection(
             &response,
             CoordinatorOutcomeDto::HeartbeatAccepted,
@@ -747,17 +761,27 @@ where
                 .as_deref()
                 .is_some_and(|value| value != cursor.fencing_token.as_str())
         {
-            return Err(Self::Error::InvalidResponse);
+            return Err(ShippingControlPlaneError::InvalidResponse);
         }
         if pending && response.replayed {
             self.prove_replayed_heartbeat_is_still_current(&cursor, &response)?;
         }
-        let current = self.cursor.as_mut().ok_or(Self::Error::InvalidResponse)?;
+        let current = self.cursor.as_mut().ok_or(ShippingControlPlaneError::InvalidResponse)?;
         current.version = response.version;
         current.sequence = response.sequence;
         current.timing = timing;
         current.pending_heartbeat = None;
         Ok(())
+    }
+
+}
+
+impl<T> ProfileCoordinatorRuntimePort for ControlPlaneCoordinator<T>
+where
+    T: MachineHttpPort,
+{
+    fn heartbeat_lease(&mut self, lease: &ProfileLease) -> Result<(), Self::Error> {
+        self.renew_native_lease(lease, None)
     }
 
     fn heartbeat_transport_uncertain(&self, error: &Self::Error) -> bool {
@@ -1089,6 +1113,18 @@ impl<T> SharedControlPlaneCoordinator<T> {
 
 #[cfg(any(windows, test))]
 impl<T: MachineHttpPort> SharedControlPlaneCoordinator<T> {
+    #[cfg(windows)]
+    pub(crate) fn renew_native_lease(
+        &self,
+        lease: &ProfileLease,
+        native_activity: Option<CoordinatorNativeActivityDto>,
+    ) -> Result<(), ShippingControlPlaneError> {
+        self.inner
+            .lock()
+            .map_err(|_| ShippingControlPlaneError::InvalidResponse)?
+            .renew_native_lease(lease, native_activity)
+    }
+
     pub fn runtime_timing(&self) -> Result<ControlPlaneLeaseTiming, ShippingControlPlaneError> {
         self.inner
             .lock()
