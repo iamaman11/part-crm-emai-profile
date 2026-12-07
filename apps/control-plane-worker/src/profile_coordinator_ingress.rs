@@ -734,6 +734,18 @@ mod tests {
             Ok(BridgeCommandPolicy::ActiveSession)
         );
         assert_eq!(
+            bridge_command_policy(
+                &CoordinatorCommandDto::Release {
+                    session_id: "session_01JBRIDGE".to_owned(),
+                    epoch: 1,
+                    fencing_token: "fence_01JBRIDGE".to_owned(),
+                    disposition: CoordinatorReleaseDispositionDto::Clean,
+                },
+                &device,
+            ),
+            Ok(BridgeCommandPolicy::Release)
+        );
+        assert_eq!(
             bridge_command_policy(&CoordinatorCommandDto::BeginDrain, &device),
             Err(())
         );

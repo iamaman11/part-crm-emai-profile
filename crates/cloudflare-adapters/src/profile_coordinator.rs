@@ -217,8 +217,22 @@ impl StoredCoordinatorDocument {
 
     pub fn apply(
         &mut self,
-        envelope: StoredCoordinatorEnvelope,
+        mut envelope: StoredCoordinatorEnvelope,
     ) -> Result<CoordinatorApplied, CoordinatorAdapterError> {
+        // The authenticated HTTP ingress supplies a new server timestamp on
+        // each request. Recover the exact timestamp of a known lease command
+        // before domain replay; every client-controlled field must still match.
+        if let Some(original) = self
+            .journal
+            .iter()
+            .find(|original| original.idempotency_key == envelope.idempotency_key)
+            && envelope.command.reuse_lease_command_time(&original.command)
+            && envelope != *original
+        {
+            return Err(CoordinatorAdapterError::Domain(
+                CoordinatorError::IdempotencyConflict,
+            ));
+        }
         let mut state = self.replay()?;
         if let StoredCoordinatorCommand::IssueLaunchIntent {
             actor_id,
@@ -543,6 +557,20 @@ pub enum StoredCoordinatorCommand {
 }
 
 impl StoredCoordinatorCommand {
+    /// Only lease commands have a server-generated time and no other
+    /// generated value. The original command remains the sole replay input.
+    fn reuse_lease_command_time(&mut self, original: &Self) -> bool {
+        match (self, original) {
+            (Self::Heartbeat { now_ms, .. }, Self::Heartbeat { now_ms: old, .. })
+            | (Self::RenewLease { now_ms, .. }, Self::RenewLease { now_ms: old, .. })
+            | (Self::Release { now_ms, .. }, Self::Release { now_ms: old, .. }) => {
+                *now_ms = *old;
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn to_domain(&self) -> Result<CoordinatorCommand, CoordinatorAdapterError> {
         Ok(match self {
             Self::IssueLaunchIntent {
@@ -884,6 +912,91 @@ mod tests {
             &device,
             &SessionId::parse("session_02JADAPTER")?,
         )?);
+        Ok(())
+    }
+
+    #[test]
+    fn release_and_renew_replay_reuse_server_time_but_not_changed_client_fields()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut document = document()?;
+        document.apply(StoredCoordinatorEnvelope::new(
+            "idem_issue_replay_01",
+            1,
+            1,
+            StoredCoordinatorCommand::IssueLaunchIntent {
+                launch_intent_id: "intent_replay_01".to_owned(),
+                actor_id: "actor_replay_01".to_owned(),
+                device_id: "device_replay_01".to_owned(),
+                now_ms: 10,
+                expires_at_ms: 50,
+            },
+        ))?;
+        document.apply(StoredCoordinatorEnvelope::new(
+            "idem_claim_replay_01",
+            2,
+            2,
+            StoredCoordinatorCommand::Claim {
+                launch_intent_id: "intent_replay_01".to_owned(),
+                actor_id: "actor_replay_01".to_owned(),
+                device_id: "device_replay_01".to_owned(),
+                session_id: "session_replay_01".to_owned(),
+                fencing_token: "fence_replay_01".to_owned(),
+                now_ms: 11,
+            },
+        ))?;
+        let renew = |now_ms| {
+            StoredCoordinatorEnvelope::new(
+                "idem_renew_replay_01",
+                3,
+                3,
+                StoredCoordinatorCommand::RenewLease {
+                    session_id: "session_replay_01".to_owned(),
+                    epoch: 1,
+                    fencing_token: "fence_replay_01".to_owned(),
+                    now_ms,
+                },
+            )
+        };
+        let first = document.apply(renew(12))?;
+        let replay = document.apply(renew(16))?;
+        assert!(!replay.appended());
+        assert_eq!(first.decision(), replay.decision());
+
+        let release = |now_ms, disposition| {
+            StoredCoordinatorEnvelope::new(
+                "idem_release_replay_01",
+                4,
+                4,
+                StoredCoordinatorCommand::Release {
+                    session_id: "session_replay_01".to_owned(),
+                    epoch: 1,
+                    fencing_token: "fence_replay_01".to_owned(),
+                    disposition,
+                    now_ms,
+                },
+            )
+        };
+        let first = document.apply(release(17, StoredReleaseDisposition::Clean))?;
+        let actor = ActorId::parse("actor_replay_01")?;
+        let device = DeviceId::parse("device_replay_01")?;
+        let session = SessionId::parse("session_replay_01")?;
+        assert!(!document.active_claim_matches(&actor, &device, &session)?);
+        assert!(document.last_claim_session_matches(&actor, &device, &session));
+        assert!(!document.last_claim_session_matches(
+            &actor,
+            &DeviceId::parse("device_foreign")?,
+            &session,
+        ));
+        let replay = document.apply(release(90, StoredReleaseDisposition::Clean))?;
+        assert!(!replay.appended());
+        assert_eq!(first.decision(), replay.decision());
+        assert!(matches!(
+            document.apply(release(91, StoredReleaseDisposition::Uncertain)),
+            Err(CoordinatorAdapterError::Domain(
+                session_domain::coordinator::CoordinatorError::IdempotencyConflict
+            ))
+        ));
+        assert_eq!(document.projection()?.sequence, 4);
         Ok(())
     }
 
