@@ -95,6 +95,11 @@ fn bridge_profile_coordinator_route(method: &str, path: &str) -> bool {
                 "delete-readback" | "local-copy-readback" | "open-readback"
             ]
         ))
+        || (method == "POST"
+            && matches!(
+                segments.as_slice(),
+                ["bridge", "v1", "tenants", _, "profiles", _, "draft-open"]
+            ))
 }
 
 #[must_use]
@@ -220,6 +225,19 @@ mod tests {
                 RouteClass::BridgeDeniedByDefault
             );
         }
+    }
+
+    #[test]
+    fn only_exact_machine_draft_open_post_is_routed() {
+        let path = "/bridge/v1/tenants/tenant_01/profiles/profile_01/draft-open";
+        assert_eq!(classify("POST", path), RouteClass::ProfileCoordinatorApi);
+        for method in ["GET", "DELETE", "PUT"] {
+            assert_eq!(classify(method, path), RouteClass::BridgeDeniedByDefault);
+        }
+        assert_eq!(
+            classify("POST", &(path.to_owned() + "/extra")),
+            RouteClass::BridgeDeniedByDefault
+        );
     }
 
     #[test]

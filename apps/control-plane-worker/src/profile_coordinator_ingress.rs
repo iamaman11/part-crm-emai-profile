@@ -20,8 +20,9 @@ use control_plane_contract::coordinator_api::{
     CoordinatorStatusDto,
 };
 use control_plane_contract::profile_generation_api::{
-    BRIDGE_PROFILE_DELETE_READBACK_PATH_TEMPLATE, BRIDGE_PROFILE_LOCAL_COPY_READBACK_PATH_TEMPLATE,
-    BRIDGE_PROFILE_OPEN_READBACK_PATH_TEMPLATE, BridgeProfileOpenReadback,
+    BRIDGE_PROFILE_DELETE_READBACK_PATH_TEMPLATE, BRIDGE_PROFILE_DRAFT_OPEN_PATH_TEMPLATE,
+    BRIDGE_PROFILE_LOCAL_COPY_READBACK_PATH_TEMPLATE, BRIDGE_PROFILE_OPEN_READBACK_PATH_TEMPLATE,
+    BridgeDraftOpenRequest, BridgeDraftOpenResponse, BridgeProfileOpenReadback,
     BridgeReadyLocalCopyReadback, ProfileStatusDto,
 };
 use control_plane_contract::{D1_CATALOG_BINDING, PROFILE_COORDINATOR_BINDING};
@@ -35,6 +36,7 @@ use session_domain::coordinator::{CoordinatorStatus, ReleaseDisposition};
 use use_cases::coordinator_ingress::{
     CoordinatorCommandInput, CoordinatorIngressOperationError, CoordinatorIngressRequest,
     ExecuteCoordinatorCommand, execute_prepared_coordinator_ingress, prepare_coordinator_ingress,
+    prepare_machine_coordinator_ingress,
 };
 use worker::{Env, Error, Method, Request, Response, Result};
 
@@ -124,6 +126,73 @@ async fn dispatch_bridge(
         Ok(None) => return neutral_not_found(actor.correlation_id().as_str()),
         Err(error) => return membership_failure(actor.correlation_id().as_str(), error.class()),
     };
+
+    // DRAFT has no generation to redeem. Authorize the exact version and
+    // issue an intent in the SAME Coordinator as READY, bound to this machine.
+    let draft_path = BRIDGE_PROFILE_DRAFT_OPEN_PATH_TEMPLATE
+        .replace("{tenantId}", tenant_value)
+        .replace("{profileId}", profile_value);
+    if request.method() == Method::Post && request.path() == draft_path {
+        let body = match request.json::<BridgeDraftOpenRequest>().await {
+            Ok(value) => value,
+            Err(_) => return invalid_request(actor.correlation_id().as_str()),
+        };
+        let attempt = match LaunchIntentId::parse(body.attempt_id) {
+            Ok(value) => value,
+            Err(_) => return invalid_request(actor.correlation_id().as_str()),
+        };
+        let version = match AggregateVersion::new(body.profile_version) {
+            Ok(value) => value,
+            Err(_) => return invalid_request(actor.correlation_id().as_str()),
+        };
+        let profiles = crate::composition::profile_generation_application(env)?;
+        match use_cases::generation_initialization::authorize_initial_generation(
+            &actor, role, &profile_id, version, &profiles,
+        )
+        .await
+        {
+            Ok(()) => {}
+            Err(use_cases::generations::GenerationOperationError::NotFound) => {
+                return neutral_not_found(actor.correlation_id().as_str());
+            }
+            Err(use_cases::generations::GenerationOperationError::VersionConflict
+                | use_cases::generations::GenerationOperationError::InvalidState) => {
+                return problem(actor.correlation_id().as_str(), 409, "version_conflict",
+                    "Profile changed; refresh the application");
+            }
+            Err(_) => return operation_error(
+                CoordinatorIngressOperationError::DependencyUnavailable,
+                actor.correlation_id().as_str(),
+            ),
+        }
+        let material = format!(
+            "draft-open-v1\n{}\n{}\n{}\n{}\n{}\n{}",
+            actor.tenant_scope().tenant_id().as_str(),
+            actor.actor_id().as_str(),
+            profile_id.as_str(),
+            machine.device_id().as_str(),
+            version.value(),
+            attempt.as_str(),
+        );
+        let intent =
+            match crate::profiles::profile_launch::profile_launch_coordinator::ensure_bridge_launch_intent(
+                env, &actor, role, &profile_id, machine.device_id(), &material,
+            )
+            .await
+            {
+                Ok(value) => value,
+                Err(error) => return crate::profiles::profile_launch::application_failure(
+                    actor.correlation_id().as_str(), error,
+                ),
+            };
+        let mut response = Response::from_json(&BridgeDraftOpenResponse {
+            profile_id: profile_id.as_str().to_owned(),
+            profile_version: version.value(),
+            launch_intent_id: intent.as_str().to_owned(),
+        })?;
+        response.headers_mut().set("cache-control", "no-store")?;
+        return Ok(response);
+    }
 
     // Read-only state and Profile Operate authorization from the same
     // existing initialization context, including DRAFT without a generation.
@@ -305,7 +374,13 @@ async fn execute_authorized(
         D1_CATALOG_BINDING,
         PROFILE_COORDINATOR_BINDING,
     );
-    let access = match prepare_coordinator_ingress(actor, role, profile_id, &application).await {
+    let prepared = if bridge_device.is_some() && bridge_operation.is_none() {
+        let profiles = crate::composition::profile_generation_application(env)?;
+        prepare_machine_coordinator_ingress(actor, role, profile_id, &profiles).await
+    } else {
+        prepare_coordinator_ingress(actor, role, profile_id, &application).await
+    };
+    let access = match prepared {
         Ok(value) => value,
         Err(error) => return operation_error(error, actor.correlation_id().as_str()),
     };

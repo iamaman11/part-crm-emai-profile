@@ -1,4 +1,4 @@
-mod profile_launch_coordinator;
+pub(crate) mod profile_launch_coordinator;
 
 use self::profile_launch_coordinator::ensure_bridge_launch_intent;
 use crate::access_session::{

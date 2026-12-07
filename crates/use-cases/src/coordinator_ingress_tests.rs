@@ -229,6 +229,133 @@ fn missing_or_non_live_profile_stops_before_runtime() -> Result<(), Box<dyn std:
     Ok(())
 }
 
+struct InitialProfilePort {
+    context: application_ports::generation_initialization::InitialGenerationContext,
+}
+
+impl application_ports::generation_initialization::InitialGenerationApplicationPort
+    for InitialProfilePort
+{
+    async fn initialization_context(
+        &self,
+        _: &ActorContext,
+        _: &ProfileId,
+    ) -> Result<
+        Option<application_ports::generation_initialization::InitialGenerationContext>,
+        application_ports::generations::GenerationPortError,
+    > {
+        Ok(Some(self.context.clone()))
+    }
+
+    async fn initialization_replay(
+        &self,
+        _: &ActorContext,
+        _: &application_ports::CommandExecutionEvidence,
+    ) -> Result<
+        application_ports::generations::GenerationReplayDecision,
+        application_ports::generations::GenerationPortError,
+    > {
+        panic!("coordinator access must not write or replay a generation")
+    }
+
+    async fn initialize_generation(
+        &self,
+        _: &ActorContext,
+        _: &application_ports::generation_initialization::InitialGenerationWrite,
+    ) -> Result<(), application_ports::generations::GenerationPortError> {
+        panic!("coordinator access must not initialize a generation")
+    }
+}
+
+#[test]
+fn machine_draft_access_requires_operate_and_no_active_generation()
+-> Result<(), Box<dyn std::error::Error>> {
+    use application_ports::generation_initialization::InitialGenerationContext;
+    use application_ports::profiles::ProfileStatus;
+    use identity_access_domain::{ProfileGrant, ProfileGrantRole};
+    use profile_platform_primitives::GenerationId;
+
+    let actor = actor()?;
+    let profile = profile_id()?;
+    let tenant = actor.tenant_scope().tenant_id().clone();
+    let mut port = InitialProfilePort {
+        context: InitialGenerationContext {
+            tenant_id: tenant.clone(),
+            profile_id: profile.clone(),
+            grant: None,
+            status: ProfileStatus::Draft,
+            version: AggregateVersion::INITIAL,
+            active_generation_id: None,
+        },
+    };
+    assert_eq!(
+        block_on(prepare_machine_coordinator_ingress(
+            &actor,
+            MembershipRole::Member,
+            &profile,
+            &port,
+        )),
+        Err(CoordinatorIngressOperationError::NotFound)
+    );
+    port.context.grant = Some(ProfileGrant::new(
+        tenant.clone(),
+        actor.actor_id().clone(),
+        profile.clone(),
+        ProfileGrantRole::Viewer,
+    ));
+    assert_eq!(
+        block_on(prepare_machine_coordinator_ingress(
+            &actor,
+            MembershipRole::Member,
+            &profile,
+            &port,
+        )),
+        Err(CoordinatorIngressOperationError::NotFound)
+    );
+    port.context.grant = Some(ProfileGrant::new(
+        tenant,
+        actor.actor_id().clone(),
+        profile.clone(),
+        ProfileGrantRole::Operator,
+    ));
+    let access = block_on(prepare_machine_coordinator_ingress(
+        &actor,
+        MembershipRole::Member,
+        &profile,
+        &port,
+    ))?;
+    assert_eq!(access.profile_id(), &profile);
+    port.context.active_generation_id = Some(GenerationId::parse("generation_01JCOORDINGRESS")?);
+    assert_eq!(
+        block_on(prepare_machine_coordinator_ingress(
+            &actor,
+            MembershipRole::Member,
+            &profile,
+            &port,
+        )),
+        Err(CoordinatorIngressOperationError::Conflict)
+    );
+    port.context.status = ProfileStatus::Ready;
+    assert!(block_on(prepare_machine_coordinator_ingress(
+        &actor,
+        MembershipRole::Member,
+        &profile,
+        &port,
+    ))
+    .is_ok());
+    port.context.status = ProfileStatus::Deleted;
+    assert_eq!(
+        block_on(prepare_machine_coordinator_ingress(
+            &actor,
+            MembershipRole::Member,
+            &profile,
+            &port,
+        )),
+        Err(CoordinatorIngressOperationError::Conflict)
+    );
+    Ok(())
+}
+
 #[test]
 fn snapshot_reads_authority_without_claiming_command_sequence()
 -> Result<(), Box<dyn std::error::Error>> {

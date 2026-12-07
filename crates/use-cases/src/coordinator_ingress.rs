@@ -2,6 +2,8 @@ use application_ports::coordinator_ingress::{
     CoordinatorIngressApplicationPort, CoordinatorIngressClockPort, CoordinatorIngressPortError,
     CoordinatorIngressPortErrorClass, CoordinatorProfileAccess, CoordinatorRuntimeResult,
 };
+use application_ports::generation_initialization::InitialGenerationApplicationPort;
+use application_ports::profiles::ProfileStatus;
 use core::fmt;
 use identity_access_domain::MembershipRole;
 use profile_platform_primitives::{
@@ -132,6 +134,47 @@ pub async fn prepare_coordinator_ingress<P: CoordinatorIngressApplicationPort>(
         .map_err(map_port_error)?
         .ok_or(CoordinatorIngressOperationError::NotFound)?;
     require_coordinatable(&profile)?;
+    Ok(CoordinatorIngressAccess {
+        profile_id: profile_id.clone(),
+    })
+}
+
+/// Machine Open/Close ownership includes a DRAFT with no generation yet.
+/// The human coordinator surface retains its existing READY-only policy.
+pub async fn prepare_machine_coordinator_ingress<P: InitialGenerationApplicationPort>(
+    actor: &ActorContext,
+    role: MembershipRole,
+    profile_id: &ProfileId,
+    port: &P,
+) -> Result<CoordinatorIngressAccess, CoordinatorIngressOperationError> {
+    use crate::generations::GenerationOperationError as E;
+    let context = crate::generation_initialization::authorize_initial_generation_access(
+        actor, role, profile_id, port,
+    )
+    .await
+    .map_err(|error| match error {
+        E::NotFound => CoordinatorIngressOperationError::NotFound,
+        E::InvalidRequest => CoordinatorIngressOperationError::InvalidRequest,
+        E::VersionConflict | E::InvalidState | E::Conflict => {
+            CoordinatorIngressOperationError::Conflict
+        }
+        E::IntegrityFailure => CoordinatorIngressOperationError::IntegrityFailure,
+        E::InternalFailure => CoordinatorIngressOperationError::InternalFailure,
+        E::DependencyUnavailable => CoordinatorIngressOperationError::DependencyUnavailable,
+    })?;
+    if !matches!(
+        (context.status, context.active_generation_id.is_some()),
+        (ProfileStatus::Draft, false)
+            | (
+                ProfileStatus::Ready
+                    | ProfileStatus::InUse
+                    | ProfileStatus::DirtyLocal
+                    | ProfileStatus::Syncing,
+                true,
+            )
+    ) {
+        return Err(CoordinatorIngressOperationError::Conflict);
+    }
     Ok(CoordinatorIngressAccess {
         profile_id: profile_id.clone(),
     })

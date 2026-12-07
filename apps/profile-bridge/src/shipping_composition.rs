@@ -1620,7 +1620,12 @@ mod windows {
         let admission_started = Instant::now();
         let mut transport = application.transport();
         let owned = if retained.is_none() {
-            Some(ReadyProfileLease::acquire(intent, device, &base, &mut transport)?)
+            Some(ReadyProfileLease::acquire(
+                intent,
+                device,
+                &base,
+                &mut transport,
+            )?)
         } else {
             None
         };
@@ -2384,7 +2389,11 @@ mod windows {
             Err(_) => return Err(ShippingCompositionError::SyncUnconfirmed),
         };
         let confirmed = run_closed_sync_with_admission(
-            intent, &binding, &root, &config.control_plane_origin, None,
+            intent,
+            &binding,
+            &root,
+            &config.control_plane_origin,
+            None,
         )?;
         // The expensive optional cold GET must not hold the per-profile Sync
         // admission. The next Close can now commit without waiting for it.
@@ -3138,7 +3147,9 @@ mod windows {
         result.map_err(ShippingCompositionError::LocalOpen)?;
         let confirmed = saved.ok_or(ShippingCompositionError::SyncUnconfirmed)??;
         if let Some(owner) = retained {
-            owner.finish(confirmed.is_some()).map_err(closed_ready_error)?;
+            owner
+                .finish(confirmed.is_some())
+                .map_err(closed_ready_error)?;
         }
         drop(operation);
         if let Some((generation, version)) = confirmed {
@@ -3409,8 +3420,13 @@ mod windows {
             // Intentionally no D1/R2 route: refusal on local loopback. The
             // exact production Sync owner, retry and local checkpoint remain.
             eprintln!("R13_SCOPED_NETWORK_REFUSAL_STARTED");
-            let result =
-                run_closed_sync_with_admission(&intent, &binding, &root, "https://127.0.0.1:1", None);
+            let result = run_closed_sync_with_admission(
+                &intent,
+                &binding,
+                &root,
+                "https://127.0.0.1:1",
+                None,
+            );
             assert!(
                 matches!(
                     result,
@@ -3858,7 +3874,13 @@ mod windows {
             let _sync_owner = ClosedSyncAdmission::try_acquire(&before)?
                 .ok_or("another Sync already owns the K1 fixture")?;
             let ack = TestLostCommitAckArm::arm(&root, &intent)?;
-            run_closed_sync_with_admission(&intent, &binding, &root, "https://staging.alegria.by", None)?;
+            run_closed_sync_with_admission(
+                &intent,
+                &binding,
+                &root,
+                "https://staging.alegria.by",
+                None,
+            )?;
             assert!(
                 ack.proved(),
                 "real signed 2xx Commit ACK was not masked exactly once"
@@ -3903,7 +3925,13 @@ mod windows {
             // same held admission. It must be a no-op, not a second Commit or
             // candidate generation. Re-read D1 rather than trusting the
             // earlier response, and re-open the local persisted marker.
-            run_closed_sync_with_admission(&intent, &binding, &root, "https://staging.alegria.by", None)?;
+            run_closed_sync_with_admission(
+                &intent,
+                &binding,
+                &root,
+                "https://staging.alegria.by",
+                None,
+            )?;
             let still_current = read_only.download_capability(binding.tenant_id(), &profile_id)?;
             let still_local = root.open_profile_current(binding.tenant_id(), &profile_id)?;
             assert_eq!(
@@ -4006,7 +4034,13 @@ mod windows {
                 expected_version: version,
                 status: InitialProfileStatus::Ready,
             };
-            run_closed_sync_with_admission(&intent, &binding, &root, "https://staging.alegria.by", None)?;
+            run_closed_sync_with_admission(
+                &intent,
+                &binding,
+                &root,
+                "https://staging.alegria.by",
+                None,
+            )?;
             let after = root.open_profile_current(binding.tenant_id(), &profile_id)?;
             assert_eq!(after.profile_version(), version + 1);
             assert_eq!(after.base_generation_id(), Some(current.generation_id()));
