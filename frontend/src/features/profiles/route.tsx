@@ -5,8 +5,10 @@ import {
   useNavigate,
   useParams,
 } from '@tanstack/react-router';
-import { ProfileDirectory } from './ProfileDirectory';
-import { ProfilesWorkspace } from './ProfilesWorkspace';
+import { lazy } from 'react';
+
+const ProfileDirectory = lazy(() => import('./ProfileDirectory').then(({ ProfileDirectory }) => ({ default: ProfileDirectory })));
+const ProfilesWorkspace = lazy(() => import('./ProfilesWorkspace').then(({ ProfilesWorkspace }) => ({ default: ProfilesWorkspace })));
 
 function useProfileSelectionNavigation() {
   const navigate = useNavigate();

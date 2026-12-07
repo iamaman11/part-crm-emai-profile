@@ -4,7 +4,9 @@ import {
   useNavigate,
   useParams,
 } from '@tanstack/react-router';
-import { ClientsWorkspace } from './ClientsWorkspace';
+import { lazy } from 'react';
+
+const ClientsWorkspace = lazy(() => import('./ClientsWorkspace').then(({ ClientsWorkspace }) => ({ default: ClientsWorkspace })));
 
 function useClientSelectionNavigation() {
   const navigate = useNavigate();

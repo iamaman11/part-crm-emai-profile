@@ -1,4 +1,5 @@
 import { Link, Outlet, createRootRoute, createRoute, createRouter } from '@tanstack/react-router';
+import { Suspense } from 'react';
 import { CapabilityBoundary, useCapabilities } from './CapabilityContext';
 import { TenantChooser, useTenant } from './TenantContext';
 import { createAccessRoute, OrganizationSetup } from '../features/access';
@@ -42,7 +43,11 @@ function Shell() {
           </>
         ) : null}
       </nav>
-      <main id="main-content"><Outlet /></main>
+      <main id="main-content">
+        <Suspense fallback={<p role="status">Loading page…</p>}>
+          <Outlet />
+        </Suspense>
+      </main>
       <footer><span>Profile Operations · Secure workspace</span><span>Technical details are available in the relevant settings.</span></footer>
     </div>
   );
