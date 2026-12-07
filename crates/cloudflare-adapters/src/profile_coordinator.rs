@@ -360,7 +360,16 @@ impl StoredCoordinatorDocument {
     }
 
     pub fn projection(&self) -> Result<CoordinatorProjection, CoordinatorAdapterError> {
-        Ok(CoordinatorProjection::from_state(&self.replay()?))
+        let state = self.replay()?;
+        let mut projection = CoordinatorProjection::from_state(&state);
+        // An expired recovery intent leaves a durable original-device
+        // reservation even though the internal aggregate is Idle. The live
+        // read projection must not describe it as available to other devices.
+        // Do not change historical applied-command receipts or journal replay.
+        if state.recovery_claim_pending() && state.pending_intent().is_none() {
+            projection.status = status_name(CoordinatorStatus::Uncertain).to_owned();
+        }
+        Ok(projection)
     }
 
     /// The last original Claim must belong to the exact CNG-authenticated
@@ -1267,6 +1276,7 @@ mod tests {
         ))?;
         assert!(reloaded.replay()?.pending_intent().is_none());
         assert!(reloaded.replay()?.recovery_claim_pending());
+        assert_eq!(reloaded.projection()?.status, "uncertain");
         let foreign = StoredCoordinatorEnvelope::new(
             "idem_foreign_after_expiry_01JADAPTER",
             73,

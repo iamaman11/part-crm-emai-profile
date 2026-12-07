@@ -66,7 +66,8 @@ function idleObservation(profile: Parameters<typeof useProfileObservation>[0]['p
     statusLabel: profile.status === 'DRAFT' ? 'Draft' : 'Ready',
     cloudCopyLabel: profile.activeGenerationId ? 'Cloud copy available' : 'Cloud copy not confirmed',
     lastCheckedAt: null, feedback: null, checking: false, problem: null,
-    polling: false, cloudCopyUpdated: false, observing: false, requiresDiagnostics: false,
+    polling: false, cloudCopyUpdated: false, saveObservationComplete: false,
+    ownershipLabel: null, observing: false, requiresDiagnostics: false,
   } as ReturnType<typeof useProfileObservation>;
 }
 
@@ -82,6 +83,7 @@ function useConfirmedProfileObservation({ profile }: Parameters<typeof useProfil
     feedback: confirmed ? 'Cloud copy available. The saving browser session is not confirmed.' : null,
     cloudCopyLabel: confirmed ? 'Cloud copy available' : base.cloudCopyLabel,
     cloudCopyUpdated: confirmed,
+    saveObservationComplete: confirmed,
   } as ReturnType<typeof useProfileObservation>;
 }
 

@@ -245,13 +245,15 @@ fn missing_or_non_live_profile_stops_before_runtime() -> Result<(), Box<dyn std:
         Err(CoordinatorIngressOperationError::Conflict)
     );
     for rejected in [&missing, &draft] {
-        assert!(block_on(prepare_coordinator_snapshot_ingress(
-            &actor()?,
-            MembershipRole::Member,
-            &profile_id()?,
-            rejected,
-        ))
-        .is_err());
+        assert!(
+            block_on(prepare_coordinator_snapshot_ingress(
+                &actor()?,
+                MembershipRole::Member,
+                &profile_id()?,
+                rejected,
+            ))
+            .is_err()
+        );
     }
     assert_eq!(new_draft.execute_calls.get(), 0);
     Ok(())

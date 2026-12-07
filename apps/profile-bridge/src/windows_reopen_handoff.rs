@@ -15,6 +15,7 @@ use tokio::sync::watch;
 
 const OPEN_REQUEST: u8 = 1;
 const OPEN_ACCEPTED: u8 = 1;
+const OPEN_ACK: u8 = 2;
 const OPEN_REFUSED: u8 = 0;
 const PIPE_IO_DEADLINE: Duration = Duration::from_secs(2);
 const REQUEST_DEADLINE: Duration = Duration::from_secs(120);
@@ -71,7 +72,11 @@ pub(crate) fn request_reopen(name: &str) -> bool {
             pipe.write_all(&[OPEN_REQUEST]).await?;
             let mut reply = [OPEN_REFUSED];
             pipe.read_exact(&mut reply).await?;
-            Ok::<_, std::io::Error>(reply == [OPEN_ACCEPTED])
+            if reply != [OPEN_ACCEPTED] {
+                return Ok(false);
+            }
+            pipe.write_all(&[OPEN_ACK]).await?;
+            Ok::<_, std::io::Error>(true)
         };
         matches!(
             tokio::time::timeout(REQUEST_DEADLINE, request).await,
@@ -265,19 +270,30 @@ fn serve<A>(
                 OPEN_REFUSED
             };
             let delivered = runtime.block_on(async {
+                let exchange = async {
+                    pipe.write_all(&[reply]).await?;
+                    if reply != OPEN_ACCEPTED {
+                        return Ok(false);
+                    }
+                    // DisconnectNamedPipe discards unread bytes. The client
+                    // acknowledges admission before the native launch begins.
+                    let mut ack = [0];
+                    pipe.read_exact(&mut ack).await?;
+                    Ok::<_, std::io::Error>(ack == [OPEN_ACK])
+                };
                 matches!(
-                    tokio::time::timeout(PIPE_IO_DEADLINE, pipe.write_all(&[reply])).await,
-                    Ok(Ok(()))
+                    tokio::time::timeout(PIPE_IO_DEADLINE, exchange).await,
+                    Ok(Ok(true))
                 )
             });
             replied = true;
-            if let Some(authority) = authority.filter(|_| delivered) {
-                // One connected instance: no duplicate request can launch
-                // while this Firefox owns the independent native writer.
-                if let Err(error) = reopen(authority) {
-                    *active = Some(error);
-                    return Err(error);
-                }
+            // One connected instance: no duplicate request can launch
+            // while this Firefox owns the independent native writer.
+            if let Some(authority) = authority.filter(|_| delivered)
+                && let Err(error) = reopen(authority)
+            {
+                *active = Some(error);
+                return Err(error);
             }
             break;
         }
@@ -367,9 +383,12 @@ mod tests {
                 pipe.write_all(&[OPEN_REQUEST]).await?;
                 connected.send(()).map_err(std::io::Error::other)?;
                 let mut reply = [OPEN_REFUSED];
-                tokio::time::timeout(Duration::from_secs(5), pipe.read_exact(&mut reply))
-                    .await??;
-                Ok(reply == [OPEN_ACCEPTED])
+                tokio::time::timeout(Duration::from_secs(5), pipe.read_exact(&mut reply)).await??;
+                if reply != [OPEN_ACCEPTED] {
+                    return Ok(false);
+                }
+                pipe.write_all(&[OPEN_ACK]).await?;
+                Ok(true)
             })
         });
         connection.recv_timeout(Duration::from_secs(5))?;

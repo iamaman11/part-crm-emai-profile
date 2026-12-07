@@ -2810,12 +2810,8 @@ mod windows {
         // Release. Verify the existing cloud copy and recover only through
         // the same original-device Coordinator owner, without a new Save.
         if confirmed.is_none() && initial.base_generation_id().is_some() {
-            if recover_clean_cloud_ownership(
-                intent,
-                &binding,
-                &root,
-                &config.control_plane_origin,
-            )? != ClosedOwnershipObservation::Free
+            if recover_clean_cloud_ownership(intent, &binding, &root, &config.control_plane_origin)?
+                != ClosedOwnershipObservation::Free
             {
                 return Err(ShippingCompositionError::SyncLeaseConflict);
             }

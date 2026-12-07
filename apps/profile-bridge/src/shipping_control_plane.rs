@@ -1669,11 +1669,11 @@ pub(crate) fn write_admission_from_response(
 #[cfg(test)]
 mod tests {
     use super::{
-        ControlPlaneCoordinator, ControlPlaneEnrollment, ControlPlaneLeaseTiming,
-        CoordinatorCursor, MAX_SEALING_MATERIAL_RESPONSE_BYTES, MachineHttpMethod, MachineHttpPort,
-        MachineHttpResponse, SharedControlPlaneCoordinator, ShippingControlPlaneError,
-        lease_timing, safe_machine_problem_code, valid_signed_r2_get_url,
-        validate_active_projection, validate_snapshot,
+        ClosedOwnershipObservation, ControlPlaneCoordinator, ControlPlaneEnrollment,
+        ControlPlaneLeaseTiming, CoordinatorCursor, MAX_SEALING_MATERIAL_RESPONSE_BYTES,
+        MachineHttpMethod, MachineHttpPort, MachineHttpResponse, SharedControlPlaneCoordinator,
+        ShippingControlPlaneError, classify_closed_ownership, lease_timing, safe_machine_problem_code,
+        valid_signed_r2_get_url, validate_active_projection, validate_snapshot,
     };
     use crate::dirty_generation::GenerationWriteAdmissionPort;
     use crate::generation_reopen::GenerationReopenControlPort;
