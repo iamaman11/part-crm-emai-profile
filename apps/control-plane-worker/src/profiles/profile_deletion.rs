@@ -91,6 +91,7 @@ pub async fn delete_profile(
 /// Bound the work per tick; a partial or failed exact R2 effect stays DELETING.
 pub(crate) async fn resume_due_frozen_deletes(env: &Env) -> Result<()> {
     const MAX_OBJECTS_PER_PROFILE_PER_TICK: usize = 16;
+    const DELETE_OVERDUE_MS: u64 = 120_000;
     let journal = profile_deletion(env)?;
     let frozen = journal.due_frozen_deletes(Date::now().as_millis()).await?;
     let r2 = generation_object_retention(env)?;
@@ -124,19 +125,37 @@ pub(crate) async fn resume_due_frozen_deletes(env: &Env) -> Result<()> {
                 break;
             }
         }
-        if journal.pending_count(&scope, &profile_id).await? == 0
-            && journal
+        let pending = journal.pending_count(&scope, &profile_id).await?;
+        let completed = if pending == 0 {
+            match journal
                 .complete_frozen(
                     &scope,
                     &profile_id,
-                    &command.command_actor_id,
+                    &command.completion_owner_actor_id,
                     expected_version,
                     Date::now().as_millis(),
                 )
                 .await
-                .is_err()
-        {
-            worker::console_warn!("SCHEDULED_DELETE_D1_COMPLETION_PENDING");
+            {
+                Ok(completed) => completed,
+                Err(_) => {
+                    worker::console_warn!("SCHEDULED_DELETE_D1_COMPLETION_PENDING");
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        let ready_since = u64::try_from(command.ready_since_ms).map_err(|_| {
+            Error::RustError("invalid frozen delete readiness timestamp".to_owned())
+        })?;
+        let ready_lag_ms = Date::now().as_millis().saturating_sub(ready_since);
+        if completed {
+            worker::console_log!("PROFILE_DELETE_COMPLETED ready_lag_ms={ready_lag_ms}");
+        } else if ready_lag_ms >= DELETE_OVERDUE_MS {
+            worker::console_warn!(
+                "PROFILE_DELETE_OVERDUE ready_lag_ms={ready_lag_ms} pending_objects={pending}"
+            );
         }
     }
     Ok(())

@@ -53,26 +53,31 @@ ON CONFLICT(tenant_id,profile_id) DO NOTHING
 // Signed R2 PUTs are recorded in the existing append-only reservation ledger
 // before disclosure. A DELETE has already made the profile non-writable, so
 // no new capability can be issued; empty DRAFT profiles have no expiry to wait
-// for. The same existing Worker cron resumes exact frozen R2 effects.
+// for. The immutable command keeps the initiating owner. Completion needs the
+// current active owner because D1 revalidates that authority at commit time.
 const DUE_FROZEN_DELETES: &str = r#"
-SELECT command.tenant_id, command.profile_id, command.command_actor_id,
-       command.expected_profile_version
+WITH frozen AS (
+SELECT command.tenant_id, command.profile_id, owner.actor_id AS completion_owner_actor_id,
+       command.expected_profile_version, command.requested_at_ms,
+       MAX(command.requested_at_ms, COALESCE((
+           SELECT MAX(reservation.expires_at_ms)
+           FROM profile_generation_upload_reservations AS reservation
+           WHERE reservation.tenant_id = command.tenant_id
+             AND reservation.profile_id = command.profile_id
+       ), 0)) AS ready_since_ms
 FROM profile_delete_commands AS command
 JOIN browser_profiles AS profile
   ON profile.tenant_id=command.tenant_id AND profile.profile_id=command.profile_id
-JOIN memberships AS original_owner
-  ON original_owner.tenant_id=command.tenant_id
- AND original_owner.actor_id=command.command_actor_id
- AND original_owner.status='ACTIVE'
- AND original_owner.role='TENANT_OWNER'
+JOIN memberships AS owner
+  ON owner.tenant_id=command.tenant_id
+ AND owner.status='ACTIVE'
+ AND owner.role='TENANT_OWNER'
 WHERE profile.status='DELETING'
-  AND COALESCE((
-      SELECT MAX(reservation.expires_at_ms)
-      FROM profile_generation_upload_reservations AS reservation
-      WHERE reservation.tenant_id = command.tenant_id
-        AND reservation.profile_id = command.profile_id
-  ), 0) <= ?
-ORDER BY command.requested_at_ms, command.tenant_id, command.profile_id
+)
+SELECT tenant_id, profile_id, completion_owner_actor_id, expected_profile_version, ready_since_ms
+FROM frozen
+WHERE ready_since_ms <= ?
+ORDER BY requested_at_ms, tenant_id, profile_id
 LIMIT 8
 "#;
 const PROFILE_DELETE_STATUS: &str = r#"
@@ -99,8 +104,9 @@ struct Pending {
 pub struct DueProfileDelete {
     pub tenant_id: String,
     pub profile_id: String,
-    pub command_actor_id: String,
+    pub completion_owner_actor_id: String,
     pub expected_profile_version: i64,
+    pub ready_since_ms: i64,
 }
 #[derive(Deserialize)]
 struct StoredStatus {
@@ -256,14 +262,13 @@ impl D1ProfileDeletion {
         .await
     }
 
-    /// The signed owner was frozen by D1 in the original Delete command.
-    /// Scheduled replay is not a new user authorization; the D1 completion
-    /// trigger still verifies that this exact owner is active.
+    /// D1 verifies the active completion owner. The original owner and the
+    /// immutable Delete inventory remain on the initiating command.
     pub async fn complete_frozen(
         &self,
         scope: &TenantScope,
         profile_id: &ProfileId,
-        command_actor_id: &str,
+        completion_owner_actor_id: &str,
         expected_version: u64,
         now_ms: u64,
     ) -> Result<bool> {
@@ -278,7 +283,7 @@ impl D1ProfileDeletion {
             COMPLETE_DELETE,
             scope.tenant_id().as_str(),
             profile_id.as_str(),
-            command_actor_id,
+            completion_owner_actor_id,
             signed(expected_version.checked_add(1).ok_or_else(|| {
                 Error::RustError("profile delete version overflow".to_owned())
             })?)?,
