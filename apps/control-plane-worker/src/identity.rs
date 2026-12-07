@@ -588,9 +588,12 @@ mod tests {
         }"#;
         assert!(serde_json::from_str::<InvitationCreateRequest>(legacy_invitation).is_err());
         assert!(serde_json::from_str::<super::InvitationAcceptRequest>("{}").is_ok());
-        assert!(serde_json::from_str::<super::InvitationAcceptRequest>(
-            r#"{"identityId":"identity_legacy","actorId":"actor_legacy"}"#
-        ).is_err());
+        assert!(
+            serde_json::from_str::<super::InvitationAcceptRequest>(
+                r#"{"identityId":"identity_legacy","actorId":"actor_legacy"}"#
+            )
+            .is_err()
+        );
         let invitation_with_digest = r#"{
             "invitationId":"invitation_01JIDENTITYTRANSPORT",
             "invitedEmail":"person@example.test",

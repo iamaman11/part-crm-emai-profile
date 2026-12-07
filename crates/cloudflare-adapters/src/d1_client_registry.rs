@@ -1,9 +1,8 @@
 use application_ports::client_registry::{
-    CLIENT_DIRECTORY_PAGE_SIZE, ClientDirectoryRequest,
-    ClientRegistryActivityProjection, ClientRegistryAssignmentProjection,
-    ClientRegistryContactProjection, ClientRegistryHistoryProjection, ClientRegistryListItem,
-    ClientRegistryProjectionError, ClientRegistryProjectionErrorClass,
-    ClientRegistryProjectionPort,
+    CLIENT_DIRECTORY_PAGE_SIZE, ClientDirectoryRequest, ClientRegistryActivityProjection,
+    ClientRegistryAssignmentProjection, ClientRegistryContactProjection,
+    ClientRegistryHistoryProjection, ClientRegistryListItem, ClientRegistryProjectionError,
+    ClientRegistryProjectionErrorClass, ClientRegistryProjectionPort,
 };
 use client_domain::{AssignmentStatus, ClientKind, ClientStatus, ContactKind, ContactStatus};
 use identity_access_domain::MembershipRole;
