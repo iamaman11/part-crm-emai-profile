@@ -1189,6 +1189,80 @@ mod tests {
     }
 
     #[test]
+    fn foreign_device_cannot_open_until_the_active_writer_cleanly_releases()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut state = coordinator()?;
+        issue(&mut state, 1, 1, 10)?;
+        claim(&mut state, 2, 2, 11, "fence_01JCOORDINATOR")?;
+        let issue_b = |sequence, version, now| {
+            envelope(
+                "idem_foreign_open_02JCOORDINATOR",
+                sequence,
+                version,
+                CoordinatorCommand::IssueLaunchIntent {
+                    launch_intent_id: LaunchIntentId::parse("intent_02JCOORDINATOR")?,
+                    actor_id: ActorId::parse("actor_01JCOORDINATOR")?,
+                    device_id: DeviceId::parse("device_02JCOORDINATOR")?,
+                    now: UnixMillis::new(now),
+                    expires_at: UnixMillis::new(now + 50),
+                },
+            )
+        };
+        // B is refused both while A is browsing and while A retains the
+        // same lease for its final Save; heartbeat does not transfer it.
+        assert_eq!(
+            state.apply(issue_b(3, 3, 12)?),
+            Err(CoordinatorError::CoordinatorUnavailable)
+        );
+        state.apply(envelope(
+            "idem_save_heartbeat_01JCOORDINATOR",
+            3,
+            3,
+            CoordinatorCommand::RenewLease {
+                session_id: SessionId::parse("session_01JCOORDINATOR")?,
+                epoch: 1,
+                fencing_token: FencingToken::parse("fence_01JCOORDINATOR")?,
+                now: UnixMillis::new(13),
+            },
+        )?)?;
+        assert_eq!(
+            state.apply(issue_b(4, 4, 14)?),
+            Err(CoordinatorError::CoordinatorUnavailable)
+        );
+        state.apply(envelope(
+            "idem_final_saved_01JCOORDINATOR",
+            4,
+            4,
+            CoordinatorCommand::Release {
+                session_id: SessionId::parse("session_01JCOORDINATOR")?,
+                epoch: 1,
+                fencing_token: FencingToken::parse("fence_01JCOORDINATOR")?,
+                disposition: ReleaseDisposition::Clean,
+                now: UnixMillis::new(15),
+            },
+        )?)?;
+        state.apply(issue_b(5, 5, 16)?)?;
+        let decision = state.apply(envelope(
+            "idem_claim_02JCOORDINATOR",
+            6,
+            6,
+            CoordinatorCommand::Claim {
+                launch_intent_id: LaunchIntentId::parse("intent_02JCOORDINATOR")?,
+                actor_id: ActorId::parse("actor_01JCOORDINATOR")?,
+                device_id: DeviceId::parse("device_02JCOORDINATOR")?,
+                session_id: SessionId::parse("session_02JCOORDINATOR")?,
+                fencing_token: FencingToken::parse("fence_02JCOORDINATOR")?,
+                now: UnixMillis::new(17),
+            },
+        )?)?;
+        assert!(matches!(
+            decision.outcome(),
+            CoordinatorOutcome::LeaseClaimed { lease } if lease.epoch() == 2
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn delayed_writer_is_rejected_after_turnover() -> Result<(), Box<dyn std::error::Error>> {
         let mut state = coordinator()?;
         issue(&mut state, 1, 1, 10)?;

@@ -169,7 +169,12 @@ def check_sources(sources: dict[str, str]) -> list[str]:
         failures.append("the existing closed Sync process must retain bounded recovery retries")
     if "ClosedSyncAdmission::try_acquire(&initial)" not in function_body(shipping, "pub fn run_closed_sync("):
         failures.append("one whole-operation per-profile OS Sync owner is required")
-    if "run_closed_sync_with_admission(intent, &binding, &root, &config.control_plane_origin, None)" not in shipping:
+    explicit_sync = function_body(shipping, "pub fn run_closed_sync(")
+    if not re.search(
+        r"run_closed_sync_with_admission\(\s*intent,\s*&binding,\s*&root,\s*"
+        r"&config\.control_plane_origin,\s*None,?\s*\)",
+        explicit_sync,
+    ):
         failures.append("native closed Sync and Open must share the same Sync implementation")
     if "attempt >= MAX_CLOSED_SYNC_ATTEMPTS" not in closed:
         failures.append("closed Sync must stop after bounded retries and preserve local evidence")
