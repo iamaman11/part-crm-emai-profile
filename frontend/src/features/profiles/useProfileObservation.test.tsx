@@ -17,13 +17,15 @@ const profile = {
 function coordinator(status: 'idle' | 'active' | 'uncertain', sequence = 1): CoordinatorResponse {
   return {
     outcome: 'snapshot', version: sequence + 1, sequence, replayed: true,
-    fencing_token: null, epoch: null,
+    fencing_token: null, epoch: status === 'active' ? 1 : null,
     projection: {
       tenant_id: 'tenant_test', profile_id: profile.profileId, status, version: sequence + 1,
-      sequence, next_epoch: 1, active_session_id: status === 'active' ? 'session_test' : null,
+      sequence, next_epoch: status === 'active' ? 2 : 1, active_session_id: status === 'active' ? 'session_test' : null,
       active_device_id: status === 'active' ? 'device_test' : null,
-      active_epoch: status === 'active' ? 1 : null, idle_expires_at_ms: null,
-      hard_expires_at_ms: null, drain_deadline_ms: null,
+      active_epoch: status === 'active' ? 1 : null,
+      idle_expires_at_ms: status === 'active' ? Date.now() + 30_000 : null,
+      hard_expires_at_ms: status === 'active' ? Date.now() + 900_000 : null,
+      drain_deadline_ms: null,
       pending_launch_intent_id: null, pending_intent_expires_at_ms: null,
     },
   };
@@ -120,6 +122,34 @@ describe('Bounded profile status observation', () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(15_100); });
     expect(screen.getByText('Cloud ownership not confirmed')).toBeTruthy();
     expect(getProfile).not.toHaveBeenCalled();
+  });
+
+  it('rejects inconsistent snapshot epochs and any exposed fencing token', async () => {
+    vi.useFakeTimers();
+    const active = coordinator('active', 2);
+    vi.mocked(getCoordinator).mockResolvedValue(active);
+    function SelectedCard() {
+      const observation = useProfileObservation({ tenantId: 'tenant_test', profile, observeSelected: true });
+      return <div>{observation.ownershipLabel}<p>{observation.activeDeviceId}</p></div>;
+    }
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(<QueryClientProvider client={client}><SelectedCard /></QueryClientProvider>);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(screen.getByText('device_test')).toBeTruthy();
+    for (const invalid of [
+      { ...active, epoch: null },
+      { ...active, epoch: 2 },
+      { ...active, fencing_token: 'unexpected_fence' },
+      { ...active, epoch: 0, projection: { ...active.projection, active_epoch: 0 } },
+    ]) {
+      vi.mocked(getCoordinator).mockResolvedValue(invalid);
+      await act(async () => { await vi.advanceTimersByTimeAsync(15_100); });
+      expect(screen.getByText('Cloud ownership not confirmed')).toBeTruthy();
+      expect(screen.queryByText('device_test')).toBeNull();
+    }
+    vi.mocked(getCoordinator).mockResolvedValue(coordinator('idle', 3));
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_100); });
+    expect(screen.getByText('Cloud ownership available at last check')).toBeTruthy();
   });
 
   it('lets an operator inspect unsaved changes without launching the browser', () => {
@@ -226,7 +256,10 @@ describe('Bounded profile status observation', () => {
     expect(screen.getByText('Profile reserved or in use. Waiting for a profile update.')).toBeTruthy();
 
     vi.mocked(getProfile).mockResolvedValue({ ...before, version: 4, activeGenerationId: 'generation_intermediate' });
-    vi.mocked(getCoordinator).mockResolvedValue(coordinator('active', 2));
+    const intermediate = coordinator('active', 2);
+    vi.mocked(getCoordinator).mockResolvedValue({
+      ...intermediate, projection: { ...intermediate.projection, native_activity: 'browser_open_during_save' },
+    });
     await act(async () => { await vi.advanceTimersByTimeAsync(5_100); });
     expect(screen.getByText('Cloud copy updated. Final ownership release is not confirmed.')).toBeTruthy();
     const intermediateReads = vi.mocked(getProfile).mock.calls.length;
