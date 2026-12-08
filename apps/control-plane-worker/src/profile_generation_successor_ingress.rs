@@ -871,7 +871,12 @@ async fn dispatch_cold_current_retirement(
         return version_conflict(correlation);
     }
     let candidates = match journal
-        .load_verified_retirement_ancestors(actor.tenant_scope(), profile_id, &current_id, device_id)
+        .load_verified_retirement_ancestors(
+            actor.tenant_scope(),
+            profile_id,
+            &current_id,
+            device_id,
+        )
         .await
     {
         Ok(values) => values,
