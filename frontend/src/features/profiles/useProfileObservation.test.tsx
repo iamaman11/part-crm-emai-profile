@@ -172,6 +172,17 @@ describe('Bounded profile status observation', () => {
     expect(dispatchOpen).not.toHaveBeenCalled();
     await act(async () => { await vi.advanceTimersByTimeAsync(1); });
     expect(getProfile).toHaveBeenCalledTimes(1);
+    // No prior Open observation: the recovery itself must be followed,
+    // rather than checking once before the local Save can commit.
+    vi.mocked(getProfile).mockResolvedValue({
+      ...pending, status: 'READY', version: 4, activeGenerationId: 'generation_recovered',
+    });
+    vi.mocked(getCoordinator).mockResolvedValue(coordinator('idle', 2));
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_100); });
+    expect(screen.getByText('Cloud ownership available at last check')).toBeTruthy();
+    expect(screen.getByText('Active cloud copy updated. This does not confirm which browser session saved it.')).toBeTruthy();
+    expect(openProfileSaveStatus).toHaveBeenCalledTimes(1);
+    expect(dispatchOpen).not.toHaveBeenCalled();
   });
 
   it('resumes a paused Open observation when Save status is requested', async () => {

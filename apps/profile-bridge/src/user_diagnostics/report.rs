@@ -62,6 +62,11 @@ pub enum Stage {
     SyncColdProof,
     SyncRetirementAdmission,
     GenerationFetchVerify,
+    GenerationHttpHeaders,
+    GenerationHttpBodyWait,
+    GenerationSinkWrite,
+    GenerationSpoolFlush,
+    GenerationSpoolReadback,
     GenerationSha256Open,
     GenerationMetadataVerify,
     GenerationSha256StreamCopy,
@@ -249,7 +254,11 @@ pub fn record_current(
 /// existing disposable Windows QA runner's stderr. Only successful boundaries
 /// call this; a diagnostic never grants Save, retry, Restore or R2 retirement.
 pub(crate) fn record_generation_phase(stage: Stage, started: Instant) {
-    let elapsed_ms = u64::try_from(started.elapsed().as_millis())
+    record_generation_duration(stage, started.elapsed());
+}
+
+pub(crate) fn record_generation_duration(stage: Stage, elapsed: std::time::Duration) {
+    let elapsed_ms = u64::try_from(elapsed.as_millis())
         .unwrap_or(u64::MAX)
         .min(86_400_000);
     record_current(
@@ -907,6 +916,17 @@ mod tests {
             (Stage::SyncCommitObserve, "SYNC_COMMIT_OBSERVE"),
             (Stage::SyncRetirementAdmission, "SYNC_RETIREMENT_ADMISSION"),
             (Stage::GenerationFetchVerify, "GENERATION_FETCH_VERIFY"),
+            (Stage::GenerationHttpHeaders, "GENERATION_HTTP_HEADERS"),
+            (
+                Stage::GenerationHttpBodyWait,
+                "GENERATION_HTTP_BODY_WAIT",
+            ),
+            (Stage::GenerationSinkWrite, "GENERATION_SINK_WRITE"),
+            (Stage::GenerationSpoolFlush, "GENERATION_SPOOL_FLUSH"),
+            (
+                Stage::GenerationSpoolReadback,
+                "GENERATION_SPOOL_READBACK",
+            ),
             (Stage::GenerationSha256Open, "GENERATION_SHA256_OPEN"),
             (
                 Stage::GenerationMetadataVerify,

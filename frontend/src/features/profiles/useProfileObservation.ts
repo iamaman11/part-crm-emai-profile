@@ -280,6 +280,15 @@ export function useProfileObservation({ tenantId, profile, observeSelected = fal
     return query.refetch({ cancelRefetch: false });
   };
 
+  const startRecovery = () => {
+    // Recovery may be requested from a fresh card, after a previous Save
+    // settled, or during a paused Open. Preserve an unresolved baseline;
+    // otherwise begin a new bounded read-only observation of the current
+    // pointer. Neither path dispatches another native command.
+    if (!activeWindow || settled) start();
+    return check();
+  };
+
   let feedback: string | null = null;
   if (activeWindow) {
     if (accessLost) feedback = 'Profile access is no longer available. Automatic checks stopped.';
@@ -304,6 +313,7 @@ export function useProfileObservation({ tenantId, profile, observeSelected = fal
   return {
     start,
     check,
+    startRecovery,
     latestProfile: latest,
     accessLost,
     statusLabel: statusLabel(status),

@@ -430,7 +430,9 @@ pub(super) struct InventoryScan {
     sidecars: Vec<PathBuf>,
 }
 
-pub(super) fn scan_inventory(root: &MaterializationRoot) -> Result<InventoryScan, InventoryFailure> {
+pub(super) fn scan_inventory(
+    root: &MaterializationRoot,
+) -> Result<InventoryScan, InventoryFailure> {
     let mut answer = ProfileObservation::default();
     let mut sidecars = Vec::new();
     let mut files: Vec<PathBuf> = Vec::new();
@@ -523,7 +525,9 @@ impl InventoryScan {
     }
 }
 
-pub(super) fn inventory(root: &MaterializationRoot) -> Result<ProfileObservation, InventoryFailure> {
+pub(super) fn inventory(
+    root: &MaterializationRoot,
+) -> Result<ProfileObservation, InventoryFailure> {
     inventory_from_scan(root, scan_inventory(root)?)
 }
 

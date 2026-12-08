@@ -40,6 +40,9 @@ impl SignedGenerationObjectStreamGetPort for WindowsSignedGenerationObjectGet {
         use crate::native_transport::{
             HttpFailure, HttpOperation, completed, failure, note_failure,
         };
+        use crate::user_diagnostics::report::{
+            Stage, record_generation_duration,
+        };
         let transport = crate::native_transport::shared()?;
         let started = std::time::Instant::now();
         transport.runtime.block_on(async {
@@ -51,16 +54,24 @@ impl SignedGenerationObjectStreamGetPort for WindowsSignedGenerationObjectGet {
                 .await
                 .map_err(|e| failure(HttpOperation::GenerationGet, None, &e, started))?;
             let status = response.status().as_u16();
+            let headers_elapsed = started.elapsed();
             let mut total = 0_u64;
             if status != 200 {
                 completed(HttpOperation::GenerationGet, None, status, 0, started);
                 return Ok(status);
             }
-            while let Some(chunk) = response
-                .chunk()
-                .await
-                .map_err(|e| failure(HttpOperation::GenerationGet, None, &e, started))?
-            {
+            let mut body_wait = std::time::Duration::ZERO;
+            let mut sink_write = std::time::Duration::ZERO;
+            loop {
+                let read_started = std::time::Instant::now();
+                let chunk = response
+                    .chunk()
+                    .await
+                    .map_err(|e| failure(HttpOperation::GenerationGet, None, &e, started))?;
+                body_wait += read_started.elapsed();
+                let Some(chunk) = chunk else {
+                    break;
+                };
                 total = total
                     .checked_add(chunk.len() as u64)
                     .ok_or(BridgePortError::InvalidResponse)?;
@@ -75,6 +86,7 @@ impl SignedGenerationObjectStreamGetPort for WindowsSignedGenerationObjectGet {
                     )
                     .into());
                 }
+                let write_started = std::time::Instant::now();
                 sink.write_all(&chunk).map_err(|_| {
                     let _ = note_failure(
                         HttpOperation::GenerationGet,
@@ -86,7 +98,14 @@ impl SignedGenerationObjectStreamGetPort for WindowsSignedGenerationObjectGet {
                     );
                     BridgePortError::InvalidResponse
                 })?;
+                sink_write += write_started.elapsed();
             }
+            // Record once per completed transfer, never once per chunk.
+            // Body wait includes the HTTP client's buffering; sink includes
+            // local writes and streaming SHA. No URL or profile bytes logged.
+            record_generation_duration(Stage::GenerationHttpHeaders, headers_elapsed);
+            record_generation_duration(Stage::GenerationHttpBodyWait, body_wait);
+            record_generation_duration(Stage::GenerationSinkWrite, sink_write);
             completed(HttpOperation::GenerationGet, None, status, total, started);
             Ok(status)
         })
