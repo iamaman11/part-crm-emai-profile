@@ -693,6 +693,10 @@ fn materialize_stage<R: DeliveryArchiveReader>(
     plans: [&ComponentPlan; 2],
     reader: &mut R,
 ) -> Result<(), DeliveryStagingError> {
+    #[cfg(windows)]
+    let mut copy_elapsed = std::time::Duration::ZERO;
+    #[cfg(windows)]
+    let mut flush_elapsed = std::time::Duration::ZERO;
     for plan in plans {
         let component_root = pending_path.join(plan.kind.directory());
         fs::create_dir(&component_root).map_err(|_| DeliveryStagingError::Io)?;
@@ -707,6 +711,8 @@ fn materialize_stage<R: DeliveryArchiveReader>(
                 .open(&target)
                 .map_err(|_| DeliveryStagingError::Io)?;
             let mut hashing = HashingWriter::new(output);
+            #[cfg(windows)]
+            let copy_started = std::time::Instant::now();
             match &plan.source {
                 ComponentSource::Archive(artifact_path) => reader
                     .copy_regular_file(plan.kind, artifact_path, file.source_index, &mut hashing)
@@ -717,7 +723,17 @@ fn materialize_stage<R: DeliveryArchiveReader>(
                 ComponentSource::Readback => return Err(DeliveryStagingError::CorruptStage),
             }
             let (output, bytes_written, digest) = hashing.finish();
+            #[cfg(windows)]
+            {
+                copy_elapsed += copy_started.elapsed();
+            }
+            #[cfg(windows)]
+            let flush_started = std::time::Instant::now();
             output.sync_all().map_err(|_| DeliveryStagingError::Io)?;
+            #[cfg(windows)]
+            {
+                flush_elapsed += flush_started.elapsed();
+            }
             if bytes_written != file.size_bytes || digest != file.sha256 {
                 return Err(DeliveryStagingError::ExtractedFileMismatch);
             }
@@ -729,6 +745,17 @@ fn materialize_stage<R: DeliveryArchiveReader>(
                 return Err(DeliveryStagingError::UnsafeFilesystem);
             }
         }
+    }
+    #[cfg(windows)]
+    {
+        println!(
+            "PROFILE_BRIDGE_INSTALL_TIMING_V1=MATERIALIZE_COPY_HASH;elapsed_ms={}",
+            copy_elapsed.as_millis()
+        );
+        println!(
+            "PROFILE_BRIDGE_INSTALL_TIMING_V1=MATERIALIZE_FILE_FLUSH;elapsed_ms={}",
+            flush_elapsed.as_millis()
+        );
     }
     let marker_path = pending_path.join(MARKER_NAME);
     let mut marker = OpenOptions::new()

@@ -74,8 +74,15 @@ pub(super) fn ensure_rescue(
     installation_root: &Path,
     original: &MaterializationRoot,
 ) -> Result<&'static str, RescueError> {
+    #[cfg(windows)]
+    let source_started = std::time::Instant::now();
     let before = inventory(original)
         .map_err(|_| RescueError::new("original profile inventory unreadable"))?;
+    #[cfg(windows)]
+    println!(
+        "PROFILE_BRIDGE_INSTALL_TIMING_V1=RESCUE_SOURCE_INVENTORY;elapsed_ms={}",
+        source_started.elapsed().as_millis()
+    );
     // A pristine first installation has only its durable admission marker.
     if before.files == 1 && before.directories == 0 {
         return Ok("EMPTY_NEW_PROFILE_ROOT");
@@ -109,7 +116,14 @@ pub(super) fn ensure_rescue(
     let published = rescue_parent.join(SNAPSHOT);
     match fs::symlink_metadata(&published) {
         Ok(meta) if regular_directory(&meta) => {
+            #[cfg(windows)]
+            let snapshot_started = std::time::Instant::now();
             verify_snapshot(&published)?;
+            #[cfg(windows)]
+            println!(
+                "PROFILE_BRIDGE_INSTALL_TIMING_V1=RESCUE_EXISTING_SNAPSHOT;elapsed_ms={}",
+                snapshot_started.elapsed().as_millis()
+            );
             return Ok("EXISTING_RESCUE_BYTES_VERIFIED");
         }
         Ok(_) => {

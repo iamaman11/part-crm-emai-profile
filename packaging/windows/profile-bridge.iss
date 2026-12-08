@@ -281,7 +281,14 @@ begin
   Duration := Copy(Line, Separator + Length(';elapsed_ms='), Length(Line));
   if not DecimalBytes(Duration) then exit;
   if (Phase = 'RESCUE_VERIFY') or (Phase = 'DOWNLOAD_VERIFY') or
+     (Phase = 'RESCUE_SOURCE_INVENTORY') or (Phase = 'RESCUE_EXISTING_SNAPSHOT') or
+     (Phase = 'BRIDGE_ASSET_TOTAL') or (Phase = 'RUNTIME_ASSET_TOTAL') or
+     (Phase = 'BRIDGE_CACHE_VERIFY') or (Phase = 'BRIDGE_ASSET_SEED') or
+     (Phase = 'BRIDGE_ASSET_FETCH') or (Phase = 'BRIDGE_PENDING_VERIFY') or
+     (Phase = 'RUNTIME_CACHE_VERIFY') or (Phase = 'RUNTIME_ASSET_SEED') or
+     (Phase = 'RUNTIME_ASSET_FETCH') or (Phase = 'RUNTIME_PENDING_VERIFY') or
      (Phase = 'ARCHIVE_PLAN') or (Phase = 'MATERIALIZE') or
+     (Phase = 'MATERIALIZE_COPY_HASH') or (Phase = 'MATERIALIZE_FILE_FLUSH') or
      (Phase = 'PENDING_VERIFY') or (Phase = 'FINAL_VERIFY') then
     Log(InstallTimingPrefix + Phase + ';elapsed_ms=' + Duration);
 end;

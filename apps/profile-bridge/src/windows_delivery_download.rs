@@ -122,6 +122,8 @@ pub fn download_verified_delivery<F: DeliveryAssetFetcher>(
 
     let release_directory = root.path().join(&manifest.release_set_id);
     ensure_directory(&release_directory)?;
+    #[cfg(windows)]
+    let bridge_started = Instant::now();
     let profile_bridge = materialize_asset(
         &release_directory,
         &manifest.release_set_id,
@@ -130,6 +132,11 @@ pub fn download_verified_delivery<F: DeliveryAssetFetcher>(
         None,
         fetcher,
     )?;
+    #[cfg(windows)]
+    println!(
+        "PROFILE_BRIDGE_INSTALL_TIMING_V1=BRIDGE_ASSET_TOTAL;elapsed_ms={}",
+        bridge_started.elapsed().as_millis()
+    );
     // Runtime bytes have their own immutable component identity. A Bridge-only update must not
     // key the same large archive by another whole Release Set and download it again.
     let runtime_directory = root.path().join(&runtime.release_id);
@@ -144,6 +151,8 @@ pub fn download_verified_delivery<F: DeliveryAssetFetcher>(
                 .join(&identity.release_set_id)
                 .join(RUNTIME_BUNDLE_ASSET)
         });
+    #[cfg(windows)]
+    let runtime_started = Instant::now();
     let runtime_bundle = materialize_asset(
         &runtime_directory,
         &runtime.release_id,
@@ -152,6 +161,11 @@ pub fn download_verified_delivery<F: DeliveryAssetFetcher>(
         active_archive.as_deref(),
         fetcher,
     )?;
+    #[cfg(windows)]
+    println!(
+        "PROFILE_BRIDGE_INSTALL_TIMING_V1=RUNTIME_ASSET_TOTAL;elapsed_ms={}",
+        runtime_started.elapsed().as_millis()
+    );
     Ok(DownloadedDeliveryArtifacts {
         profile_bridge,
         runtime_bundle,
@@ -181,13 +195,18 @@ fn materialize_asset<F: DeliveryAssetFetcher>(
     let final_path = release_directory.join(asset_name);
     match fs::symlink_metadata(&final_path) {
         Ok(_) => {
+            #[cfg(windows)]
+            let verify_started = Instant::now();
             if verify_file_identity(
                 &final_path,
                 component.artifact_size_bytes,
                 &component.artifact_sha256,
             )? {
                 #[cfg(windows)]
-                emit_install_stage(asset_name, "cached");
+                {
+                    emit_asset_timing(asset_name, AssetTiming::CacheVerify, verify_started);
+                    emit_install_stage(asset_name, "cached");
+                }
                 return Ok(final_path);
             }
             return Err(DeliveryDownloadError::ExistingArtifactMismatch);
@@ -202,15 +221,23 @@ fn materialize_asset<F: DeliveryAssetFetcher>(
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(_) => return Err(DeliveryDownloadError::Io),
     }
+    #[cfg(windows)]
+    let seed_started = Instant::now();
     let seeded = seed_active_archive(active_archive, &pending_path, component)?;
+    #[cfg(windows)]
+    if seeded {
+        emit_asset_timing(asset_name, AssetTiming::Seed, seed_started);
+    }
     #[cfg(windows)]
     if seeded {
         emit_install_stage(asset_name, "cached");
     } else {
         emit_install_stage(asset_name, "download");
     }
-    if !seeded
-        && fetcher
+    if !seeded {
+        #[cfg(windows)]
+        let fetch_started = Instant::now();
+        if fetcher
             .fetch_release_asset(
                 release_set_id,
                 asset_name,
@@ -218,12 +245,17 @@ fn materialize_asset<F: DeliveryAssetFetcher>(
                 component.artifact_size_bytes,
             )
             .is_err()
-    {
-        cleanup_pending(&pending_path)?;
-        return Err(DeliveryDownloadError::FetchFailed);
+        {
+            cleanup_pending(&pending_path)?;
+            return Err(DeliveryDownloadError::FetchFailed);
+        }
+        #[cfg(windows)]
+        emit_asset_timing(asset_name, AssetTiming::Fetch, fetch_started);
     }
     #[cfg(windows)]
     emit_install_stage(asset_name, "verifying");
+    #[cfg(windows)]
+    let verify_started = Instant::now();
     let exact = match verify_file_identity(
         &pending_path,
         component.artifact_size_bytes,
@@ -239,6 +271,8 @@ fn materialize_asset<F: DeliveryAssetFetcher>(
         cleanup_pending(&pending_path)?;
         return Err(DeliveryDownloadError::ArtifactIdentityMismatch);
     }
+    #[cfg(windows)]
+    emit_asset_timing(asset_name, AssetTiming::PendingVerify, verify_started);
     if let Err(error) = sync_regular_file(&pending_path) {
         cleanup_pending(&pending_path)?;
         return Err(error);
@@ -271,6 +305,33 @@ fn materialize_asset<F: DeliveryAssetFetcher>(
             Err(DeliveryDownloadError::Io)
         }
     }
+}
+
+#[cfg(windows)]
+enum AssetTiming {
+    CacheVerify,
+    Seed,
+    Fetch,
+    PendingVerify,
+}
+
+#[cfg(windows)]
+fn emit_asset_timing(asset: &str, phase: AssetTiming, started: Instant) {
+    let name = match (asset, phase) {
+        (PROFILE_BRIDGE_ASSET, AssetTiming::CacheVerify) => "BRIDGE_CACHE_VERIFY",
+        (PROFILE_BRIDGE_ASSET, AssetTiming::Seed) => "BRIDGE_ASSET_SEED",
+        (PROFILE_BRIDGE_ASSET, AssetTiming::Fetch) => "BRIDGE_ASSET_FETCH",
+        (PROFILE_BRIDGE_ASSET, AssetTiming::PendingVerify) => "BRIDGE_PENDING_VERIFY",
+        (RUNTIME_BUNDLE_ASSET, AssetTiming::CacheVerify) => "RUNTIME_CACHE_VERIFY",
+        (RUNTIME_BUNDLE_ASSET, AssetTiming::Seed) => "RUNTIME_ASSET_SEED",
+        (RUNTIME_BUNDLE_ASSET, AssetTiming::Fetch) => "RUNTIME_ASSET_FETCH",
+        (RUNTIME_BUNDLE_ASSET, AssetTiming::PendingVerify) => "RUNTIME_PENDING_VERIFY",
+        _ => return,
+    };
+    println!(
+        "PROFILE_BRIDGE_INSTALL_TIMING_V1={name};elapsed_ms={}",
+        started.elapsed().as_millis()
+    );
 }
 
 fn seed_active_archive(
