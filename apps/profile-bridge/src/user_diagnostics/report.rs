@@ -729,8 +729,8 @@ fn latest_operation_summary(records: &[Observation]) -> String {
                 && record.cloud == Cloud::CommittedExact =>
         {
             let ownership_unconfirmed = same_operation()
-                .filter(|event| event.stage == Stage::SyncOwnershipCheck)
-                .last()
+                .rev()
+                .find(|event| event.stage == Stage::SyncOwnershipCheck)
                 .is_some_and(|event| event.outcome == Outcome::Unconfirmed);
             (
                 "EXACT_CLOUD_SAVE_OBSERVED",
