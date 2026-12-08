@@ -7,19 +7,26 @@ use application_ports::coordinator_ingress::{
 };
 use application_ports::generation_objects::ActiveGenerationObjectReferencePort;
 use application_ports::identity::{ActiveMembershipPort, ActiveMembershipPortErrorClass};
-use application_ports::{DeviceExecutionPreconditionPort, DeviceExecutionReadiness};
+use application_ports::{
+    DeviceExecutionBlocker, DeviceExecutionPreconditionPort, DeviceExecutionReadiness,
+};
 use cloudflare_adapters::coordinator_ingress::{
     CloudflareCoordinatorClock, CloudflareCoordinatorIngressApplication,
 };
 use cloudflare_adapters::d1_active_membership::D1ActiveMembership;
+use cloudflare_adapters::profile_coordinator::{
+    native_activity_from_wire, native_activity_to_wire,
+};
 use control_plane_contract::coordinator_api::{
     CoordinatorCommandDto, CoordinatorCommandRequestDto, CoordinatorOutcomeDto,
     CoordinatorProjectionDto, CoordinatorReleaseDispositionDto, CoordinatorResponseDto,
     CoordinatorStatusDto,
 };
 use control_plane_contract::profile_generation_api::{
-    BRIDGE_PROFILE_DELETE_READBACK_PATH_TEMPLATE, BRIDGE_PROFILE_LOCAL_COPY_READBACK_PATH_TEMPLATE,
-    BridgeReadyLocalCopyReadback,
+    BRIDGE_PROFILE_DELETE_READBACK_PATH_TEMPLATE, BRIDGE_PROFILE_DRAFT_OPEN_PATH_TEMPLATE,
+    BRIDGE_PROFILE_LOCAL_COPY_READBACK_PATH_TEMPLATE, BRIDGE_PROFILE_OPEN_READBACK_PATH_TEMPLATE,
+    BridgeDraftOpenRequest, BridgeDraftOpenResponse, BridgeProfileOpenReadback,
+    BridgeReadyLocalCopyReadback, ProfileStatusDto,
 };
 use control_plane_contract::{D1_CATALOG_BINDING, PROFILE_COORDINATOR_BINDING};
 use device_domain::DeviceJobTarget;
@@ -32,6 +39,7 @@ use session_domain::coordinator::{CoordinatorStatus, ReleaseDisposition};
 use use_cases::coordinator_ingress::{
     CoordinatorCommandInput, CoordinatorIngressOperationError, CoordinatorIngressRequest,
     ExecuteCoordinatorCommand, execute_prepared_coordinator_ingress, prepare_coordinator_ingress,
+    prepare_coordinator_snapshot_ingress, prepare_machine_coordinator_ingress,
 };
 use worker::{Env, Error, Method, Request, Response, Result};
 
@@ -39,6 +47,7 @@ use worker::{Env, Error, Method, Request, Response, Result};
 enum BridgeCommandPolicy {
     Claim,
     ActiveSession,
+    Release,
 }
 
 pub async fn dispatch(
@@ -122,6 +131,152 @@ async fn dispatch_bridge(
         Err(error) => return membership_failure(actor.correlation_id().as_str(), error.class()),
     };
 
+    // DRAFT has no generation to redeem. Authorize the exact version and
+    // issue an intent in the SAME Coordinator as READY, bound to this machine.
+    let draft_path = BRIDGE_PROFILE_DRAFT_OPEN_PATH_TEMPLATE
+        .replace("{tenantId}", tenant_value)
+        .replace("{profileId}", profile_value);
+    if request.method() == Method::Post && request.path() == draft_path {
+        let body = match request.json::<BridgeDraftOpenRequest>().await {
+            Ok(value) => value,
+            Err(_) => return invalid_request(actor.correlation_id().as_str()),
+        };
+        let attempt = match LaunchIntentId::parse(body.attempt_id) {
+            Ok(value) => value,
+            Err(_) => return invalid_request(actor.correlation_id().as_str()),
+        };
+        let version = match AggregateVersion::new(body.profile_version) {
+            Ok(value) => value,
+            Err(_) => return invalid_request(actor.correlation_id().as_str()),
+        };
+        let profiles = crate::composition::profile_generation_application(env)?;
+        match use_cases::generation_initialization::authorize_initial_generation(
+            &actor,
+            role,
+            &profile_id,
+            version,
+            &profiles,
+        )
+        .await
+        {
+            Ok(()) => {}
+            Err(use_cases::generations::GenerationOperationError::NotFound) => {
+                return neutral_not_found(actor.correlation_id().as_str());
+            }
+            Err(
+                use_cases::generations::GenerationOperationError::VersionConflict
+                | use_cases::generations::GenerationOperationError::InvalidState,
+            ) => {
+                return problem(
+                    actor.correlation_id().as_str(),
+                    409,
+                    "version_conflict",
+                    "Profile changed; refresh the application",
+                );
+            }
+            Err(_) => {
+                return operation_error(
+                    CoordinatorIngressOperationError::DependencyUnavailable,
+                    actor.correlation_id().as_str(),
+                );
+            }
+        }
+        let material = format!(
+            "draft-open-v1\n{}\n{}\n{}\n{}\n{}\n{}",
+            actor.tenant_scope().tenant_id().as_str(),
+            actor.actor_id().as_str(),
+            profile_id.as_str(),
+            machine.device_id().as_str(),
+            version.value(),
+            attempt.as_str(),
+        );
+        let intent =
+            match crate::profiles::profile_launch::profile_launch_coordinator::ensure_bridge_launch_intent(
+                env, &actor, role, &profile_id, machine.device_id(), &material,
+            )
+            .await
+            {
+                Ok(value) => value,
+                Err(error) => return crate::profiles::profile_launch::application_failure(
+                    actor.correlation_id().as_str(), error,
+                ),
+            };
+        let mut response = Response::from_json(&BridgeDraftOpenResponse {
+            profile_id: profile_id.as_str().to_owned(),
+            profile_version: version.value(),
+            launch_intent_id: intent.as_str().to_owned(),
+        })?;
+        response.headers_mut().set("cache-control", "no-store")?;
+        return Ok(response);
+    }
+
+    // Read-only state and Profile Operate authorization from the same
+    // existing initialization context, including DRAFT without a generation.
+    let open_path = BRIDGE_PROFILE_OPEN_READBACK_PATH_TEMPLATE
+        .replace("{tenantId}", tenant_value)
+        .replace("{profileId}", profile_value);
+    if request.method() == Method::Get && request.path() == open_path {
+        let application = crate::composition::profile_generation_application(env)?;
+        let context =
+            match use_cases::generation_initialization::authorize_initial_generation_access(
+                &actor,
+                role,
+                &profile_id,
+                &application,
+            )
+            .await
+            {
+                Ok(value) => value,
+                Err(_) => return neutral_not_found(actor.correlation_id().as_str()),
+            };
+        use application_ports::profiles::ProfileStatus;
+        let (status, generation_id, device_authorized) =
+            match (context.status, context.active_generation_id.as_ref()) {
+                (ProfileStatus::Draft, None) => (ProfileStatusDto::Draft, None, false),
+                (ProfileStatus::Ready, Some(generation)) => {
+                    let preconditions = crate::composition::device_execution_preconditions(env)?;
+                    let reference = match preconditions
+                        .load_active_verified_generation_object(actor.tenant_scope(), &profile_id)
+                        .await
+                    {
+                        Ok(Some(value)) if value.generation_id() == generation => value,
+                        _ => return neutral_not_found(actor.correlation_id().as_str()),
+                    };
+                    let target = DeviceJobTarget::new(
+                        actor.tenant_scope().tenant_id().clone(),
+                        machine.device_id().clone(),
+                        profile_id.clone(),
+                        reference.generation_id().clone(),
+                    );
+                    let authorized = match preconditions
+                        .evaluate_device_execution(&actor, &target)
+                        .await
+                    {
+                        Ok(DeviceExecutionReadiness::Ready) => true,
+                        Ok(DeviceExecutionReadiness::Blocked(
+                            DeviceExecutionBlocker::DeviceUnauthorized,
+                        )) => false,
+                        _ => return neutral_not_found(actor.correlation_id().as_str()),
+                    };
+                    (
+                        ProfileStatusDto::Ready,
+                        Some(generation.as_str().to_owned()),
+                        authorized,
+                    )
+                }
+                _ => return neutral_not_found(actor.correlation_id().as_str()),
+            };
+        let mut response = Response::from_json(&BridgeProfileOpenReadback {
+            profile_id: profile_id.as_str().to_owned(),
+            profile_version: context.version.value(),
+            status,
+            generation_id,
+            device_authorized,
+        })?;
+        response.headers_mut().set("cache-control", "no-store")?;
+        return Ok(response);
+    }
+
     // This is the existing profile projection owner, served only through the
     // authenticated device-proof ingress. Never accept a browser's Delete
     // receipt as authorization to erase native Firefox files.
@@ -175,6 +330,9 @@ async fn dispatch_bridge(
             Ok(Some(value)) => value,
             _ => return neutral_not_found(actor.correlation_id().as_str()),
         };
+        if profile.active_generation_id() != Some(reference.generation_id()) {
+            return neutral_not_found(actor.correlation_id().as_str());
+        }
         let target = DeviceJobTarget::new(
             actor.tenant_scope().tenant_id().clone(),
             machine.device_id().clone(),
@@ -232,7 +390,15 @@ async fn execute_authorized(
         D1_CATALOG_BINDING,
         PROFILE_COORDINATOR_BINDING,
     );
-    let access = match prepare_coordinator_ingress(actor, role, profile_id, &application).await {
+    let prepared = if bridge_device.is_some() && bridge_operation.is_none() {
+        let profiles = crate::composition::profile_generation_application(env)?;
+        prepare_machine_coordinator_ingress(actor, role, profile_id, &profiles).await
+    } else if bridge_device.is_none() && request.method() == Method::Get {
+        prepare_coordinator_snapshot_ingress(actor, role, profile_id, &application).await
+    } else {
+        prepare_coordinator_ingress(actor, role, profile_id, &application).await
+    };
+    let access = match prepared {
         Ok(value) => value,
         Err(error) => return operation_error(error, actor.correlation_id().as_str()),
     };
@@ -253,6 +419,18 @@ async fn execute_authorized(
                 Ok(value) => value,
                 Err(_) => return invalid_request(actor.correlation_id().as_str()),
             };
+            // Only a machine-authenticated owner may report native activity.
+            if bridge_device.is_none()
+                && matches!(
+                    &body.command,
+                    CoordinatorCommandDto::RenewLease {
+                        native_activity: Some(_),
+                        ..
+                    }
+                )
+            {
+                return invalid_request(actor.correlation_id().as_str());
+            }
             let bridge_policy = match bridge_device {
                 Some(device_id) => match bridge_command_policy(&body.command, device_id) {
                     Ok(value) => Some(value),
@@ -269,6 +447,14 @@ async fn execute_authorized(
         _ => return neutral_not_found(actor.correlation_id().as_str()),
     };
 
+    let application = if bridge_policy == Some(BridgeCommandPolicy::Release) {
+        application.with_machine_release(
+            actor,
+            bridge_device.ok_or_else(|| Error::RustError("Missing machine".to_owned()))?,
+        )
+    } else {
+        application
+    };
     let clock = CloudflareCoordinatorClock;
     if bridge_policy == Some(BridgeCommandPolicy::ActiveSession) {
         let snapshot = match execute_prepared_coordinator_ingress(
@@ -303,7 +489,7 @@ async fn execute_authorized(
         Err(error) => return operation_error(error, actor.correlation_id().as_str()),
     };
     let mut response = Response::from_json(&coordinator_response(&result))?;
-    if bridge_device.is_some() {
+    if bridge_device.is_some() || request.method() == Method::Get {
         response.headers_mut().set("cache-control", "no-store")?;
         response.headers_mut().set("pragma", "no-cache")?;
     }
@@ -319,9 +505,10 @@ fn bridge_command_policy(
             device_id: claimed_device,
             ..
         } if claimed_device == device_id.as_str() => Ok(BridgeCommandPolicy::Claim),
-        CoordinatorCommandDto::Heartbeat { .. }
-        | CoordinatorCommandDto::RenewLease { .. }
-        | CoordinatorCommandDto::Release { .. } => Ok(BridgeCommandPolicy::ActiveSession),
+        CoordinatorCommandDto::Heartbeat { .. } | CoordinatorCommandDto::RenewLease { .. } => {
+            Ok(BridgeCommandPolicy::ActiveSession)
+        }
+        CoordinatorCommandDto::Release { .. } => Ok(BridgeCommandPolicy::Release),
         CoordinatorCommandDto::IssueLaunchIntent { .. }
         | CoordinatorCommandDto::Claim { .. }
         | CoordinatorCommandDto::BeginDrain
@@ -413,10 +600,12 @@ fn command_into_application(value: CoordinatorCommandDto) -> Result<CoordinatorC
             session_id,
             epoch,
             fencing_token,
+            native_activity,
         } => CoordinatorCommandInput::RenewLease {
             session_id: SessionId::parse(session_id).map_err(|_| ())?,
             epoch,
             fencing_token: FencingToken::parse(fencing_token).map_err(|_| ())?,
+            native_activity: native_activity.map(native_activity_from_wire),
         },
         CoordinatorCommandDto::Release {
             session_id,
@@ -476,6 +665,7 @@ fn coordinator_projection(value: &CoordinatorProjectionSnapshot) -> CoordinatorP
             .pending_launch_intent_id()
             .map(|item| item.as_str().to_owned()),
         pending_intent_expires_at_ms: value.pending_intent_expires_at().map(|item| item.value()),
+        native_activity: value.native_activity().map(native_activity_to_wire),
     }
 }
 
@@ -563,6 +753,18 @@ mod tests {
                 &device,
             ),
             Ok(BridgeCommandPolicy::ActiveSession)
+        );
+        assert_eq!(
+            bridge_command_policy(
+                &CoordinatorCommandDto::Release {
+                    session_id: "session_01JBRIDGE".to_owned(),
+                    epoch: 1,
+                    fencing_token: "fence_01JBRIDGE".to_owned(),
+                    disposition: CoordinatorReleaseDispositionDto::Clean,
+                },
+                &device,
+            ),
+            Ok(BridgeCommandPolicy::Release)
         );
         assert_eq!(
             bridge_command_policy(&CoordinatorCommandDto::BeginDrain, &device),

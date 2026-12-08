@@ -1,8 +1,10 @@
 //! The sole normal Windows browser Open owner: local folder + native Camoufox.
-//! Cloud authorization/CURRENT/R2 belong to synchronization, not this path.
+//! Shipping composition supplies confirmed CURRENT; this owner rechecks it under the native writer.
 #![forbid(unsafe_code)]
 
-use crate::generation_initialization::{InitialProfileOpen, InitialProfileStatus};
+use crate::generation_initialization::{
+    InitialProfileOpen, InitialProfileStatus, OpenCurrentAuthority,
+};
 use crate::local_profile::{BridgeWorkspaceLock, LocalProfileError, MaterializationRoot};
 use crate::user_diagnostics::report::{self, Cause, Cloud, Outcome, Stage};
 use profile_platform_primitives::{DeviceId, GenerationId};
@@ -39,6 +41,7 @@ const IDENTITY_ACK: &[u8] = b"camouhost-identity-persisted\n";
 #[cfg(windows)]
 const NATIVE_STARTUP_PROOF_TIMEOUT: Duration = Duration::from_secs(30);
 
+pub(crate) type NativeReadyObservation = Box<dyn FnOnce() + Send + 'static>;
 pub(crate) type ReadyConfirmation = Box<dyn FnOnce() -> bool + Send + 'static>;
 pub(crate) type BeforeLaunch =
     Box<dyn FnOnce() -> Result<Option<ReadyConfirmation>, ()> + Send + 'static>;
@@ -114,6 +117,33 @@ fn local_generation(intent: &InitialProfileOpen) -> Result<GenerationId, LocalOp
         .map_err(|_| LocalOpenError::InvalidLocalWorkspace)
 }
 
+pub(crate) fn matches_open_current(
+    workspace: &crate::local_profile::GenerationWorkspace,
+    authority: &OpenCurrentAuthority,
+) -> bool {
+    match authority {
+        OpenCurrentAuthority::Draft { version } => {
+            workspace.base_generation_id().is_none()
+                && workspace.profile_version() == *version
+                && workspace
+                    .pending_sync()
+                    .is_none_or(|pending| !pending.is_committed())
+        }
+        OpenCurrentAuthority::Ready {
+            generation,
+            version,
+            ..
+        } => {
+            (workspace.base_generation_id() == Some(generation)
+                && workspace.profile_version() == *version)
+                || (workspace.profile_version().checked_add(1) == Some(*version)
+                    && workspace
+                        .pending_sync()
+                        .is_some_and(|pending| pending.candidate_generation_id() == generation))
+        }
+    }
+}
+
 fn admit_existing_workspace(
     current: crate::local_profile::GenerationWorkspace,
     _intent: &InitialProfileOpen,
@@ -143,6 +173,14 @@ fn recheck_workspace_after_writer_admission(
         return Err(LocalOpenError::StaleLocalWorkspace);
     }
     admit_existing_workspace(current, intent)
+}
+
+pub(crate) fn prepare_local_workspace(
+    root: &MaterializationRoot,
+    intent: &InitialProfileOpen,
+) -> Result<crate::local_profile::GenerationWorkspace, LocalOpenError> {
+    let generation = local_generation(intent)?;
+    open_or_create_workspace(root, intent, &generation)
 }
 
 fn open_or_create_workspace(
@@ -308,6 +346,7 @@ fn run_python(
     folder: &Path,
     action: &str,
     before_launch: Option<BeforeLaunch>,
+    ready_observation: Option<NativeReadyObservation>,
 ) -> Result<NativeBrowserCompletion, LocalOpenError> {
     // Never invoke a user-selected executable, shell or remote path.
     for relative in [PYTHON, ENTRYPOINT, LOCK] {
@@ -341,6 +380,7 @@ fn run_python(
             folder,
             action,
             before_launch,
+            ready_observation,
             Some(&input),
             first_identity,
         );
@@ -351,6 +391,7 @@ fn run_python(
         folder,
         action,
         before_launch,
+        ready_observation,
         None,
         false,
     )
@@ -591,6 +632,7 @@ fn run_python_with_executable(
         action,
         before_launch,
         None,
+        None,
         false,
     )
 }
@@ -780,12 +822,14 @@ fn await_adapter_or_native_release(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_python_with_input(
     executable: &Path,
     runtime_root: &Path,
     folder: &Path,
     action: &str,
     before_launch: Option<BeforeLaunch>,
+    mut ready_observation: Option<NativeReadyObservation>,
     stdin_payload: Option<&[u8]>,
     generate_identity: bool,
 ) -> Result<NativeBrowserCompletion, LocalOpenError> {
@@ -886,6 +930,9 @@ fn run_python_with_input(
             if line == CAMOUHOST_LAUNCH_READY_EVENT && !native_ready_observed {
                 native_ready_observed = true;
                 ready_seen_by_reader.store(true, Ordering::Release);
+                if let Some(observe) = ready_observation.take() {
+                    observe();
+                }
                 let duration = u64::try_from(native_started.elapsed().as_millis())
                     .unwrap_or(u64::MAX)
                     .min(86_400_000);
@@ -1084,6 +1131,8 @@ pub(crate) fn open_with_before_launch(
         device,
         runtime_root,
         before_launch,
+        None,
+        None,
         |_| {},
     )
 }
@@ -1094,44 +1143,48 @@ pub(crate) fn open_with_before_launch(
 /// only touches browser bytes under the existing Bridge writer and native
 /// lock checks. No cloud wait may hold the local browser's startup gate.
 /// The callback must not report Saved until D1 confirms exact CURRENT.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn open_with_before_launch_and_after_close(
     root: &MaterializationRoot,
     intent: &InitialProfileOpen,
     device: &DeviceId,
     runtime_root: &Path,
     before_launch: Option<BeforeLaunch>,
+    ready_observation: Option<NativeReadyObservation>,
+    expected_current: Option<&OpenCurrentAuthority>,
     after_close: impl FnOnce(Result<(), LocalOpenError>),
 ) -> Result<(), LocalOpenError> {
     let local_started = Instant::now();
-    let generation = local_generation(intent)?;
-    let workspace = open_or_create_workspace(root, intent, &generation)?;
-    // Do not acquire ClosedSyncAdmission here. That gate belongs exclusively
-    // to the CLOUD Sync worker; keeping it through remote HTTP/R2 attempts
-    // previously made an otherwise valid offline re-Open fail for minutes.
-    // The actual native browser writer and inherited Windows launch guard
-    // still protect local bytes while Firefox runs, and Sync must re-acquire
-    // that same writer around every inventory/seal/local-state mutation.
+    let workspace = prepare_local_workspace(root, intent)?;
+    // Shipping composition holds the operation admission through Open and
+    // final Save. This native owner must not acquire it a second time.
+    // The browser writer lock remains independent and covers native files.
     let result = open_under_profile_admission(
         root,
         intent,
         device,
         runtime_root,
         before_launch,
+        ready_observation,
         workspace,
         local_started,
+        expected_current,
     );
     after_close(result);
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open_under_profile_admission(
     root: &MaterializationRoot,
     intent: &InitialProfileOpen,
     device: &DeviceId,
     runtime_root: &Path,
     before_launch: Option<BeforeLaunch>,
+    ready_observation: Option<NativeReadyObservation>,
     workspace: crate::local_profile::GenerationWorkspace,
     local_started: Instant,
+    expected_current: Option<&OpenCurrentAuthority>,
 ) -> Result<(), LocalOpenError> {
     let epoch = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1159,6 +1212,12 @@ fn open_under_profile_admission(
             return Err(error);
         }
     };
+    if expected_current.is_some_and(|authority| !matches_open_current(&workspace, authority)) {
+        writer
+            .release()
+            .map_err(|_| LocalOpenError::InvalidLocalWorkspace)?;
+        return Err(LocalOpenError::StaleLocalWorkspace);
+    }
     // Rust owns the native Firefox file-access proof before any
     // identity materialization or browser launch.
     if !matches!(
@@ -1197,6 +1256,7 @@ fn open_under_profile_admission(
         workspace.path(),
         "--local-open",
         before_launch,
+        ready_observation,
     ) {
         Ok(completion) => completion,
         Err(error) => {
@@ -2609,6 +2669,8 @@ sys.stderr.flush()
             &device,
             directory.path(),
             None,
+            None,
+            None,
             |open_result| {
                 assert_eq!(open_result, Err(LocalOpenError::RuntimeUnavailable));
                 let workspace = root
@@ -2929,6 +2991,58 @@ sys.stderr.flush()
             std::fs::read(reopened.path().join(".local-unsynced")).unwrap(),
             b"local-unsynced-v2"
         );
+    }
+
+    #[test]
+    fn authoritative_open_gate_preserves_local_pending_and_rejects_foreign_current()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = crate::local_profile::MaterializationRoot::open_or_create(directory.path())?;
+        let intent = intent();
+        let generation = local_generation(&intent)?;
+        let workspace =
+            root.create_profile_current(&intent.tenant_id, &intent.profile_id, &generation, 11)?;
+        let workspace = root.update_profile_current_sync_base(&workspace, &generation, 11)?;
+        let authority = |generation, version| super::OpenCurrentAuthority::Ready {
+            generation,
+            version,
+            device_authorized: true,
+        };
+        let candidate =
+            profile_platform_primitives::GenerationId::parse("generation_pending_open")?;
+        assert!(super::matches_open_current(
+            &workspace,
+            &authority(generation.clone(), 11)
+        ));
+        assert!(!super::matches_open_current(
+            &workspace,
+            &authority(candidate.clone(), 12)
+        ));
+        let pending = crate::local_profile::PendingSyncDescriptor::new(
+            candidate.clone(),
+            [1; 32],
+            [2; 32],
+            20,
+            [3; 32],
+            10,
+        )?;
+        let workspace = root.set_profile_current_pending_sync(&workspace, pending)?;
+        assert!(super::matches_open_current(
+            &workspace,
+            &authority(candidate, 12)
+        ));
+        assert!(!super::matches_open_current(
+            &workspace,
+            &authority(
+                profile_platform_primitives::GenerationId::parse("generation_foreign_open")?,
+                12,
+            ),
+        ));
+        assert!(!super::matches_open_current(
+            &workspace,
+            &super::OpenCurrentAuthority::Draft { version: 11 },
+        ));
+        Ok(())
     }
 
     #[test]

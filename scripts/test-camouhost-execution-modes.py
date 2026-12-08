@@ -712,16 +712,25 @@ def main() -> int:
     run_initial = composition.split("    pub fn run_initial(", 1)[1].split(
         "    pub fn run_delivery_command(", 1
     )[0]
-    # Existing local CURRENT is always opened locally. The only cloud
-    # boundary before Open is RestoreRequired for a missing local workspace.
-    assert "run_closed_sync(intent)" in run_initial
+    # The authenticated server readback selects DRAFT/READY and exact CURRENT
+    # before the sole native launch; a matching local copy needs no R2 body.
+    assert "run_closed_sync_with_admission(" in run_initial
+    assert "ClosedSyncAdmission::try_acquire(&workspace)" in run_initial
+    assert "ProfileSessionLease::acquire(" in run_initial
+    assert "ProfileSessionLease::acquire_draft(" in run_initial
+    assert "owner.finish(confirmed.is_some())" in "".join(run_initial.split())
     assert "run_closed_sync_with_admission(" in composition
-    assert "RestoreRequired" in run_initial
-    assert "ensure_authoritative_current" in run_initial
+    assert "read_open_current(intent, &mut transport)" in run_initial
+    assert "refresh_authoritative_current(" in run_initial
+    assert "clean_current_refresh_eligible(" in run_initial
+    assert "ensure_authoritative_current_with_cold_evidence(" in run_initial
+    assert run_initial.index("read_open_current(intent, &mut transport)") < run_initial.index(
+        "crate::local_browser_open::open_with_before_launch_and_after_close("
+    )
     # Network Sync follows a verified native Close, never local Open.
     assert run_initial.index(
         "if native_close_admits_automatic_sync(&open_result)"
-    ) < run_initial.index("run_closed_sync(intent)")
+    ) < run_initial.index("run_closed_sync_with_admission(")
     assert "if dirty {" not in run_initial
     assert "crate::local_browser_open::LocalOpenError::StaleLocalWorkspace" not in run_initial
     # Automatic cloud Save needs a positively confirmed native close;

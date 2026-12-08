@@ -4,7 +4,8 @@ use crate::browser_execution::{persist_browser_identity, persist_materialization
 #[cfg(test)]
 use crate::generation_snapshot::encode_workspace_snapshot;
 use crate::generation_snapshot::{
-    digest_closed_workspace_streaming, seal_closed_workspace_streaming,
+    ClosedProfileEncryptedStream, digest_closed_workspace_streaming, retire_pending_object,
+    seal_closed_workspace_streaming,
 };
 use crate::local_profile::{
     BridgeWorkspaceLock, GenerationWorkspace, MaterializationRoot, PendingSyncDescriptor,
@@ -25,8 +26,13 @@ use bridge_domain::{BridgePortError, ClaimUri};
 use browser_execution_domain::{BrowserIdentityManifest, MaterializationBinding};
 use control_plane_contract::generation_initialization_api::{
     InitialGenerationCommitted, InitialGenerationPrepared, InitialGenerationRequest as Request,
+    InitialGenerationWriter,
 };
 use control_plane_contract::profile_generation_api::BridgeGenerationUploadCapabilityResponse;
+#[cfg(any(windows, test))]
+use control_plane_contract::profile_generation_api::{
+    BRIDGE_PROFILE_OPEN_READBACK_PATH_TEMPLATE, BridgeProfileOpenReadback, ProfileStatusDto,
+};
 #[cfg(test)]
 use encrypted_generation_domain::{
     GenerationIdentity, GenerationMetadata, PlaintextDigest, seal_generation,
@@ -56,6 +62,59 @@ pub struct InitialProfileOpen {
     pub expected_version: u64,
     pub status: InitialProfileStatus,
 }
+#[cfg(any(windows, test))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum OpenCurrentAuthority {
+    Draft {
+        version: u64,
+    },
+    Ready {
+        generation: GenerationId,
+        version: u64,
+        device_authorized: bool,
+    },
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn read_open_current<T: MachineHttpPort>(
+    intent: &InitialProfileOpen,
+    transport: &mut T,
+) -> Result<OpenCurrentAuthority, InitialProfileError> {
+    let path = BRIDGE_PROFILE_OPEN_READBACK_PATH_TEMPLATE
+        .replace("{tenantId}", intent.tenant_id.as_str())
+        .replace("{profileId}", intent.profile_id.as_str());
+    let correlation = CorrelationId::parse(format!(
+        "corr_open_readback_{}_{}",
+        std::process::id(),
+        SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ))
+    .map_err(|_| InitialProfileError::Authorization)?;
+    let response = transport
+        .request(MachineHttpMethod::Get, &path, &correlation, None)
+        .map_err(|_| InitialProfileError::Authorization)?;
+    let observed: BridgeProfileOpenReadback = decode(response)?;
+    if observed.profile_id != intent.profile_id.as_str()
+        || observed.profile_version == 0
+        || observed.profile_version >= i64::MAX as u64
+    {
+        return Err(InitialProfileError::Authorization);
+    }
+    let version = observed.profile_version;
+    match (
+        observed.status,
+        observed.generation_id,
+        observed.device_authorized,
+    ) {
+        (ProfileStatusDto::Draft, None, false) => Ok(OpenCurrentAuthority::Draft { version }),
+        (ProfileStatusDto::Ready, Some(id), device_authorized) => Ok(OpenCurrentAuthority::Ready {
+            generation: GenerationId::parse(id).map_err(|_| InitialProfileError::Authorization)?,
+            version,
+            device_authorized,
+        }),
+        _ => Err(InitialProfileError::Authorization),
+    }
+}
+
 impl InitialProfileOpen {
     pub fn parse(uri: &str) -> Result<Self, BridgePortError> {
         Self::parse_for_prefix(uri, INITIAL_OPEN_URI_PREFIX)
@@ -140,7 +199,7 @@ fn hex(bytes: &[u8]) -> String {
 fn post<T: MachineHttpPort>(
     transport: &mut T,
     path: &str,
-    request: &Request,
+    request: &impl serde::Serialize,
 ) -> Result<MachineHttpResponse, InitialProfileError> {
     let body = serde_json::to_vec(request).map_err(|_| InitialProfileError::Authorization)?;
     let id = CorrelationId::parse(format!(
@@ -176,6 +235,47 @@ fn decode<D: serde::de::DeserializeOwned>(
         return Err(InitialProfileError::Authorization);
     }
     serde_json::from_slice(response.body()).map_err(|_| InitialProfileError::Authorization)
+}
+
+#[cfg(windows)]
+pub(crate) fn request_draft_open<T: MachineHttpPort>(
+    intent: &InitialProfileOpen,
+    transport: &mut T,
+) -> Result<profile_platform_primitives::LaunchIntentId, InitialProfileError> {
+    use control_plane_contract::profile_generation_api::{
+        BRIDGE_PROFILE_DRAFT_OPEN_PATH_TEMPLATE, BridgeDraftOpenRequest, BridgeDraftOpenResponse,
+    };
+    if intent.status != InitialProfileStatus::Draft {
+        return Err(InitialProfileError::Authorization);
+    }
+    let path = BRIDGE_PROFILE_DRAFT_OPEN_PATH_TEMPLATE
+        .replace("{tenantId}", intent.tenant_id.as_str())
+        .replace("{profileId}", intent.profile_id.as_str());
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| InitialProfileError::Authorization)?
+        .as_nanos();
+    let attempt_id = format!(
+        "launch_draft_{}_{}_{}",
+        std::process::id(),
+        stamp,
+        SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    );
+    let observed: BridgeDraftOpenResponse = decode(post(
+        transport,
+        &path,
+        &BridgeDraftOpenRequest {
+            profile_version: intent.expected_version,
+            attempt_id,
+        },
+    )?)?;
+    if observed.profile_id != intent.profile_id.as_str()
+        || observed.profile_version != intent.expected_version
+    {
+        return Err(InitialProfileError::Authorization);
+    }
+    profile_platform_primitives::LaunchIntentId::parse(observed.launch_intent_id)
+        .map_err(|_| InitialProfileError::Authorization)
 }
 
 /// Reuse the existing authenticated server Prepare owner for both DRAFT
@@ -259,7 +359,7 @@ pub fn initialize<
     bundles: &mut B,
     transport: &mut T,
     uploader: &mut U,
-) -> Result<ClaimUri, InitialProfileError>
+) -> Result<Option<ClaimUri>, InitialProfileError>
 where
     F: FnOnce(
         &GenerationWorkspace,
@@ -272,6 +372,7 @@ where
     match prepared {
         InitialGenerationPrepared::Launch { launch } => {
             return ClaimUri::parse(&launch.launch_uri)
+                .map(Some)
                 .map_err(|_| InitialProfileError::Authorization);
         }
         InitialGenerationPrepared::Initialize {
@@ -322,7 +423,7 @@ where
         {
             return Err(InitialProfileError::Snapshot);
         }
-        let (container_digest, receipt) = seal_upload_commit_initial(
+        let (container_digest, _receipt) = seal_upload_commit_initial(
             &intent.tenant_id,
             &intent.profile_id,
             &generation,
@@ -345,7 +446,7 @@ where
         .map_err(|_| InitialProfileError::SavedRecovery)?;
         persist_materialization_binding(&workspace, &binding)
             .map_err(|_| InitialProfileError::SavedRecovery)?;
-        ClaimUri::parse(&receipt.launch.launch_uri).map_err(|_| InitialProfileError::Commit)
+        Ok(None)
     })();
     let released = writer.release();
     if committed && (result.is_err() || released.is_err()) {
@@ -359,6 +460,31 @@ where
     result
 }
 
+/// The exact snapshot has committed. This is separate from the state of
+/// newer native edits that may still require the next sequential Save.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClosedSaveProgress {
+    CurrentConfirmed,
+    NewerLocalEdits,
+}
+
+impl ClosedSaveProgress {
+    pub(crate) const fn from_unchanged(unchanged: bool) -> Self {
+        if unchanged {
+            Self::CurrentConfirmed
+        } else {
+            Self::NewerLocalEdits
+        }
+    }
+}
+
+/// Exact local/network boundary shared by DRAFT and READY Save ownership.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClosedSnapshotBoundary {
+    Sealed,
+    PublicationFinished,
+}
+
 /// Retryable first Sync of a CLOSED local DRAFT. This is deliberately not
 /// part of browser Open/Close, and uses the existing generation-initialization
 /// Prepare -> Seal -> signed R2 PUT -> verified D1 Commit contract unchanged.
@@ -366,14 +492,17 @@ where
 /// The stable local folder is never copied into another browser generation,
 /// deleted or overwritten. A rejected/uncertain server effect leaves dirty
 /// evidence intact; no speculative N+2 is generated.
+#[allow(clippy::too_many_arguments)]
 pub fn sync_closed_local_draft<T: MachineHttpPort, U: SignedGenerationObjectStreamPutPort>(
     intent: &InitialProfileOpen,
     actor: &ActorContext,
     device: &DeviceId,
     root: &MaterializationRoot,
+    writer_authority: &InitialGenerationWriter,
     transport: &mut T,
     uploader: &mut U,
-) -> Result<(), InitialProfileError> {
+    handoff: &mut impl FnMut(ClosedSnapshotBoundary) -> Result<(), InitialProfileError>,
+) -> Result<ClosedSaveProgress, InitialProfileError> {
     use crate::browser_execution::browser_writer_locks_absent;
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -384,7 +513,7 @@ pub fn sync_closed_local_draft<T: MachineHttpPort, U: SignedGenerationObjectStre
     {
         return Err(InitialProfileError::Authorization);
     }
-    let mut workspace = root
+    let workspace = root
         .open_profile_current(&intent.tenant_id, &intent.profile_id)
         .map_err(|_| InitialProfileError::Snapshot)?;
     if workspace.base_generation_id().is_some()
@@ -401,15 +530,48 @@ pub fn sync_closed_local_draft<T: MachineHttpPort, U: SignedGenerationObjectStre
         intent.tenant_id.as_str(),
         intent.profile_id.as_str(),
     );
-    if let Some(pending) = workspace.pending_sync().cloned() {
-        if pending.is_committed() {
+    let stamp = || -> Result<u64, InitialProfileError> {
+        let since_epoch = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| InitialProfileError::Snapshot)?;
+        u64::try_from(since_epoch.as_millis()).map_err(|_| InitialProfileError::Snapshot)
+    };
+    let generation = workspace.generation_id().clone();
+    let (encrypted, pending) = if let Some(pending) = workspace.pending_sync().cloned() {
+        if pending.is_committed() || pending.candidate_generation_id() != &generation {
             return Err(InitialProfileError::SavedRecovery);
         }
+        // Reuse the exact object even if the native browser has changed since
+        // the first attempt. DRAFT has one fixed generation/object identity.
+        let encrypted = ClosedProfileEncryptedStream::open_retained(&workspace, &pending, None)
+            .map_err(|_| InitialProfileError::SavedRecovery)?
+            .ok_or(InitialProfileError::SavedRecovery)?;
+        (encrypted, pending)
+    } else {
+        let writer =
+            BridgeWorkspaceLock::acquire_or_recover_interrupted(&workspace, device, stamp()?)
+                .map_err(|_| InitialProfileError::Snapshot)?;
+        let admission = (|| {
+            if !matches!(browser_writer_locks_absent(&workspace), Ok(true)) {
+                return Err(InitialProfileError::Snapshot);
+            }
+            let inventory = workspace
+                .inventory()
+                .map_err(|_| InitialProfileError::Snapshot)?;
+            let (plaintext_bytes, digest) =
+                digest_closed_workspace_streaming(&workspace, &inventory)
+                    .map_err(|_| InitialProfileError::Snapshot)?;
+            Ok((inventory, plaintext_bytes, digest))
+        })();
+        let released = writer.release().map_err(|_| InitialProfileError::Snapshot);
+        let (inventory, plaintext_bytes, digest) = admission?;
+        released?;
+
         let prepared: InitialGenerationPrepared = decode(post(
             transport,
             &path,
             &Request::Prepare {
-                generation_id: workspace.generation_id().as_str().to_owned(),
+                generation_id: generation.as_str().to_owned(),
                 expected_profile_version: intent.expected_version,
             },
         )?)?;
@@ -417,170 +579,111 @@ pub fn sync_closed_local_draft<T: MachineHttpPort, U: SignedGenerationObjectStre
             InitialGenerationPrepared::Initialize {
                 generation_id,
                 expected_profile_version,
-            } if generation_id == workspace.generation_id().as_str()
-                && expected_profile_version == intent.expected_version =>
-            {
-                let writer = BridgeWorkspaceLock::acquire_or_recover_interrupted(
-                    &workspace,
-                    device,
-                    SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map_err(|_| InitialProfileError::Snapshot)?
-                        .as_millis()
-                        .try_into()
-                        .map_err(|_| InitialProfileError::Snapshot)?,
-                )
+            } if generation_id == generation.as_str()
+                && expected_profile_version == intent.expected_version => {}
+            _ => return Err(InitialProfileError::Authorization),
+        }
+        let material = write_admission_from_response(post(
+            transport,
+            &path,
+            &Request::WriteAdmission {
+                writer: writer_authority.clone(),
+                generation_id: generation.as_str().to_owned(),
+                expected_profile_version: intent.expected_version,
+                plaintext_digest: hex(&digest),
+            },
+        )?)
+        .map_err(|_| InitialProfileError::ContainerWrite)?;
+
+        // Re-acquire only while sealing the exact ORIGINAL closed folder;
+        // network/Worker waits never hold the Firefox writer admission.
+        let writer =
+            BridgeWorkspaceLock::acquire_or_recover_interrupted(&workspace, device, stamp()?)
                 .map_err(|_| InitialProfileError::Snapshot)?;
-                let cleared = (|| {
-                    if !matches!(browser_writer_locks_absent(&workspace), Ok(true)) {
-                        return Err(InitialProfileError::Snapshot);
-                    }
-                    let current = root
-                        .open_profile_current(&intent.tenant_id, &intent.profile_id)
-                        .map_err(|_| InitialProfileError::Snapshot)?;
-                    if current.pending_sync() != Some(&pending) {
-                        return Err(InitialProfileError::SavedRecovery);
-                    }
-                    root.clear_profile_current_pending_sync(&current)
-                        .map_err(|_| InitialProfileError::SavedRecovery)
-                })();
-                let released = writer.release().map_err(|_| InitialProfileError::Snapshot);
-                cleared?;
-                released?;
-                workspace = root
-                    .open_profile_current(&intent.tenant_id, &intent.profile_id)
-                    .map_err(|_| InitialProfileError::Snapshot)?;
+        let encrypted = (|| {
+            if !matches!(browser_writer_locks_absent(&workspace), Ok(true)) {
+                return Err(InitialProfileError::Snapshot);
             }
-            _ => return Err(InitialProfileError::SavedRecovery),
-        }
-    }
-    let stamp = || -> Result<u64, InitialProfileError> {
-        let since_epoch = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
+            let encrypted = seal_closed_workspace_streaming(
+                &workspace,
+                &inventory,
+                &generation,
+                None,
+                material,
+                plaintext_bytes,
+                digest,
+            )
             .map_err(|_| InitialProfileError::Snapshot)?;
-        u64::try_from(since_epoch.as_millis()).map_err(|_| InitialProfileError::Snapshot)
+            let pending = PendingSyncDescriptor::new(
+                generation.clone(),
+                encrypted.metadata_digest(),
+                encrypted.container_digest(),
+                encrypted.container_bytes(),
+                digest,
+                plaintext_bytes,
+            )
+            .map_err(|_| InitialProfileError::Snapshot)?;
+            root.set_profile_current_pending_sync(&workspace, pending.clone())
+                .map_err(|_| InitialProfileError::Snapshot)?;
+            Ok((encrypted, pending))
+        })();
+        let released = writer.release().map_err(|_| InitialProfileError::Snapshot);
+        let (encrypted, pending) = encrypted?;
+        released?;
+        (encrypted, pending)
     };
-    let writer = BridgeWorkspaceLock::acquire_or_recover_interrupted(&workspace, device, stamp()?)
-        .map_err(|_| InitialProfileError::Snapshot)?;
-    let admission = (|| {
-        if !matches!(browser_writer_locks_absent(&workspace), Ok(true)) {
-            return Err(InitialProfileError::Snapshot);
-        }
-        let inventory = workspace
-            .inventory()
-            .map_err(|_| InitialProfileError::Snapshot)?;
-        let (plaintext_bytes, digest) = digest_closed_workspace_streaming(&workspace, &inventory)
-            .map_err(|_| InitialProfileError::Snapshot)?;
-        Ok((inventory, plaintext_bytes, digest))
-    })();
-    let released = writer.release().map_err(|_| InitialProfileError::Snapshot);
-    let (inventory, plaintext_bytes, digest) = admission?;
-    released?;
 
-    let generation = workspace.generation_id().clone();
-    let prepared: InitialGenerationPrepared = decode(post(
-        transport,
-        &path,
-        &Request::Prepare {
+    handoff(ClosedSnapshotBoundary::Sealed)?;
+    let publication = (|| -> Result<(), InitialProfileError> {
+        let metadata_digest = hex(&encrypted.metadata_digest());
+        let container_digest = hex(&encrypted.container_digest());
+        let container_bytes = encrypted.container_bytes();
+        let descriptor = Request::UploadCapability {
+            writer: writer_authority.clone(),
             generation_id: generation.as_str().to_owned(),
             expected_profile_version: intent.expected_version,
-        },
-    )?)?;
-    match prepared {
-        InitialGenerationPrepared::Initialize {
-            generation_id,
-            expected_profile_version,
-        } if generation_id == generation.as_str()
-            && expected_profile_version == intent.expected_version => {}
-        _ => return Err(InitialProfileError::Authorization),
-    }
-    let material = write_admission_from_response(post(
-        transport,
-        &path,
-        &Request::WriteAdmission {
-            generation_id: generation.as_str().to_owned(),
-            expected_profile_version: intent.expected_version,
-            plaintext_digest: hex(&digest),
-        },
-    )?)
-    .map_err(|_| InitialProfileError::ContainerWrite)?;
-
-    // Re-acquire only while sealing the exact ORIGINAL closed folder;
-    // network/Worker waits never hold the Firefox writer admission.
-    let writer = BridgeWorkspaceLock::acquire_or_recover_interrupted(&workspace, device, stamp()?)
-        .map_err(|_| InitialProfileError::Snapshot)?;
-    let encrypted = (|| {
-        if !matches!(browser_writer_locks_absent(&workspace), Ok(true)) {
-            return Err(InitialProfileError::Snapshot);
-        }
-        let encrypted = seal_closed_workspace_streaming(
-            &workspace,
-            &inventory,
-            &generation,
-            None,
-            material,
-            plaintext_bytes,
-            digest,
-        )
-        .map_err(|_| InitialProfileError::Snapshot)?;
-        let pending = PendingSyncDescriptor::new(
-            generation.clone(),
-            encrypted.metadata_digest(),
-            encrypted.container_digest(),
-            encrypted.container_bytes(),
-            digest,
-            plaintext_bytes,
-        )
-        .map_err(|_| InitialProfileError::Snapshot)?;
-        root.set_profile_current_pending_sync(&workspace, pending.clone())
-            .map_err(|_| InitialProfileError::Snapshot)?;
-        Ok((encrypted, pending))
-    })();
-    let released = writer.release().map_err(|_| InitialProfileError::Snapshot);
-    let (encrypted, pending) = encrypted?;
-    released?;
-
-    let metadata_digest = hex(&encrypted.metadata_digest());
-    let container_digest = hex(&encrypted.container_digest());
-    let container_bytes = encrypted.container_bytes();
-    let descriptor = Request::UploadCapability {
-        generation_id: generation.as_str().to_owned(),
-        expected_profile_version: intent.expected_version,
-        metadata_digest: metadata_digest.clone(),
-        container_digest: container_digest.clone(),
-        container_bytes,
-    };
-    let authorization: BridgeGenerationUploadCapabilityResponse =
-        decode(post(transport, &path, &descriptor)?)?;
-    if let GenerationUploadAuthorization::UploadRequired(capability) =
-        decode_upload_authorization::<core::convert::Infallible>(authorization)
-            .map_err(|_| InitialProfileError::Upload)?
-    {
-        let mut sealed_file = encrypted
-            .verified_file()
-            .map_err(|_| InitialProfileError::Upload)?;
-        uploader
-            .put_verified_stream(&capability, &mut sealed_file)
-            .map_err(|_| InitialProfileError::Upload)?;
-    }
-    // Worker re-verifies exact R2 BPGC descriptor before its atomic D1 CAS.
-    let receipt: InitialGenerationCommitted = decode(post(
-        transport,
-        &path,
-        &Request::Commit {
-            generation_id: generation.as_str().to_owned(),
-            expected_profile_version: intent.expected_version,
-            metadata_digest,
-            container_digest,
+            metadata_digest: metadata_digest.clone(),
+            container_digest: container_digest.clone(),
             container_bytes,
-        },
-    )?)
-    .map_err(|_| InitialProfileError::Commit)?;
-    if receipt.generation_id != generation.as_str()
-        || receipt.profile_version != intent.expected_version + 1
-    {
-        return Err(InitialProfileError::Commit);
-    }
+        };
+        let authorization: BridgeGenerationUploadCapabilityResponse =
+            decode(post(transport, &path, &descriptor)?)?;
+        if let GenerationUploadAuthorization::UploadRequired(capability) =
+            decode_upload_authorization::<core::convert::Infallible>(authorization)
+                .map_err(|_| InitialProfileError::Upload)?
+        {
+            let mut sealed_file = encrypted
+                .verified_file()
+                .map_err(|_| InitialProfileError::Upload)?;
+            uploader
+                .put_verified_stream(&capability, &mut sealed_file)
+                .map_err(|_| InitialProfileError::Upload)?;
+        }
+        // Worker re-verifies exact R2 BPGC descriptor before its atomic D1 CAS.
+        let receipt: InitialGenerationCommitted = decode(post(
+            transport,
+            &path,
+            &Request::Commit {
+                writer: writer_authority.clone(),
+                generation_id: generation.as_str().to_owned(),
+                expected_profile_version: intent.expected_version,
+                metadata_digest,
+                container_digest,
+                container_bytes,
+            },
+        )?)
+        .map_err(|_| InitialProfileError::Commit)?;
+        if receipt.generation_id != generation.as_str()
+            || receipt.profile_version != intent.expected_version + 1
+        {
+            return Err(InitialProfileError::Commit);
+        }
+        Ok(())
+    })();
+    // Even an unknown publication must stop accepting native reopens and
+    // join any browser already admitted before local recovery can inspect it.
+    handoff(ClosedSnapshotBoundary::PublicationFinished)?;
+    publication?;
 
     // Commit was confirmed, but another browser may already have reopened.
     // A busy writer means recovery of local receipt is pending, never Saved.
@@ -605,10 +708,7 @@ pub fn sync_closed_local_draft<T: MachineHttpPort, U: SignedGenerationObjectStre
         .map_err(|_| InitialProfileError::SavedRecovery);
     let unchanged = applied?;
     unlocked?;
-    if !unchanged {
-        return Err(InitialProfileError::SavedRecovery);
-    }
-    Ok(())
+    Ok(ClosedSaveProgress::from_unchanged(unchanged))
 }
 
 /// Complete the existing local Sync checkpoint after the caller has
@@ -659,6 +759,7 @@ pub(crate) fn finish_pending_sync_under_writer(
         Err(error) if unchanged && error.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => return Err(InitialProfileError::SavedRecovery),
     }
+    retire_pending_object(&committed, pending).map_err(|_| InitialProfileError::SavedRecovery)?;
     root.clear_profile_current_pending_sync(&committed)
         .map_err(|_| InitialProfileError::SavedRecovery)?;
     Ok(unchanged)
@@ -691,6 +792,7 @@ fn seal_upload_commit_initial<T: MachineHttpPort, U: SignedGenerationObjectPutPo
         transport,
         &path,
         &Request::WriteAdmission {
+            writer: fixture_initial_writer(),
             generation_id: generation_id.clone(),
             expected_profile_version,
             plaintext_digest: hex(&digest),
@@ -731,6 +833,7 @@ fn seal_upload_commit_initial<T: MachineHttpPort, U: SignedGenerationObjectPutPo
     #[cfg(windows)]
     let upload_started = std::time::Instant::now();
     let upload = Request::UploadCapability {
+        writer: fixture_initial_writer(),
         generation_id: generation_id.clone(),
         expected_profile_version,
         metadata_digest: metadata_digest.clone(),
@@ -756,6 +859,7 @@ fn seal_upload_commit_initial<T: MachineHttpPort, U: SignedGenerationObjectPutPo
         transport,
         &path,
         &Request::Commit {
+            writer: fixture_initial_writer(),
             generation_id: generation_id.clone(),
             expected_profile_version,
             metadata_digest,
@@ -778,8 +882,82 @@ fn seal_upload_commit_initial<T: MachineHttpPort, U: SignedGenerationObjectPutPo
 }
 
 #[cfg(test)]
+fn fixture_initial_writer() -> InitialGenerationWriter {
+    InitialGenerationWriter {
+        session_id: "session_initial_test".to_owned(),
+        epoch: 1,
+        fencing_token: "fence_initial_test".to_owned(),
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn open_readback_uses_authenticated_server_state_not_stale_uri()
+    -> Result<(), Box<dyn std::error::Error>> {
+        struct Reply(MachineHttpResponse);
+        impl MachineHttpPort for Reply {
+            type Error = ();
+            fn request(
+                &mut self,
+                method: MachineHttpMethod,
+                path: &str,
+                _: &CorrelationId,
+                body: Option<&[u8]>,
+            ) -> Result<MachineHttpResponse, ()> {
+                assert_eq!(method, MachineHttpMethod::Get);
+                assert_eq!(
+                    path,
+                    "/bridge/v1/tenants/tenant_draft_test/profiles/profile_draft_test/open-readback"
+                );
+                assert!(body.is_none());
+                Ok(self.0.clone())
+            }
+        }
+        let intent = InitialProfileOpen::parse(
+            "profilebridge://open/v2/tenant_draft_test/actor_draft_test/profile_draft_test/1/DRAFT",
+        )?;
+        let generation = GenerationId::parse("generation_open_current")?;
+        let mut reply = BridgeProfileOpenReadback {
+            profile_id: intent.profile_id.as_str().to_owned(),
+            profile_version: 4,
+            status: ProfileStatusDto::Ready,
+            generation_id: Some(generation.as_str().to_owned()),
+            device_authorized: false,
+        };
+        let observed = |reply: &BridgeProfileOpenReadback| {
+            read_open_current(
+                &intent,
+                &mut Reply(MachineHttpResponse::new(
+                    200,
+                    serde_json::to_vec(reply).map_err(|_| InitialProfileError::Authorization)?,
+                )),
+            )
+        };
+        assert_eq!(
+            observed(&reply)?,
+            OpenCurrentAuthority::Ready {
+                generation,
+                version: 4,
+                device_authorized: false,
+            }
+        );
+        reply.status = ProfileStatusDto::Draft;
+        assert!(observed(&reply).is_err());
+        reply.generation_id = None;
+        assert_eq!(
+            observed(&reply)?,
+            OpenCurrentAuthority::Draft { version: 4 }
+        );
+        reply.status = ProfileStatusDto::Deleted;
+        assert!(observed(&reply).is_err());
+        reply.status = ProfileStatusDto::Draft;
+        reply.profile_id = "profile_foreign".to_owned();
+        assert!(observed(&reply).is_err());
+        Ok(())
+    }
+
     #[test]
     fn closed_draft_sync_refuses_missing_or_false_dirty_evidence_before_network()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -840,7 +1018,16 @@ mod tests {
         let workspace =
             root.create_profile_current(&intent.tenant_id, &intent.profile_id, &local_id, 1)?;
         let sync = |transport: &mut NoTransport, uploader: &mut NoUpload| {
-            sync_closed_local_draft(&intent, &actor, &device, &root, transport, uploader)
+            sync_closed_local_draft(
+                &intent,
+                &actor,
+                &device,
+                &root,
+                &fixture_initial_writer(),
+                transport,
+                uploader,
+                &mut |_| Ok(()),
+            )
         };
         assert_eq!(
             sync(&mut NoTransport, &mut NoUpload),
@@ -914,8 +1101,10 @@ mod tests {
                 &actor,
                 &device,
                 &root,
+                &fixture_initial_writer(),
                 &mut NoTransport,
-                &mut NoUpload
+                &mut NoUpload,
+                &mut |_| Ok(()),
             ),
             Err(InitialProfileError::Authorization)
         );
@@ -933,6 +1122,8 @@ mod tests {
         use profile_platform_primitives::TenantScope;
         struct VerifiedTransport {
             operations: Vec<&'static str>,
+            fail_commit: bool,
+            commit_descriptors: Vec<(String, String, u64)>,
         }
         impl MachineHttpPort for VerifiedTransport {
             type Error = ();
@@ -969,17 +1160,24 @@ mod tests {
                     Request::Commit {
                         generation_id,
                         expected_profile_version,
+                        metadata_digest,
+                        container_digest,
+                        container_bytes,
                         ..
                     } => {
                         self.operations.push("commit");
+                        self.commit_descriptors.push((
+                            metadata_digest,
+                            container_digest,
+                            container_bytes,
+                        ));
+                        if std::mem::take(&mut self.fail_commit) {
+                            return Ok(MachineHttpResponse::new(503, Vec::new()));
+                        }
                         serde_json::json!({
                             "generationId": generation_id,
                             "profileVersion": expected_profile_version + 1,
                             "replayed": false,
-                            "launch": {
-                                "launchUri": "profilebridge://claim/claim_ready_0123456789abcdef0123456789",
-                                "expiresAtMs": 1000,
-                            },
                         })
                     }
                 };
@@ -1010,60 +1208,133 @@ mod tests {
             }
         }
 
-        let intent = InitialProfileOpen::parse(
-            "profilebridge://open/v2/tenant_draft_sync/actor_draft_sync/profile_draft_sync/1/DRAFT",
-        )?;
-        let actor = ActorContext::new(
-            TenantScope::new(intent.tenant_id.clone()),
-            intent.actor_id.clone(),
-            CorrelationId::parse("corr_draft_sync")?,
-        );
-        let device = DeviceId::parse("device_draft_sync")?;
-        let path = std::env::temp_dir().join(format!(
-            "bridge-sync-success-{}-{}",
-            std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
-        ));
-        let root = MaterializationRoot::open_or_create(&path)?;
-        let local_id = GenerationId::parse("generation_local_draft_sync")?;
-        let workspace =
-            root.create_profile_current(&intent.tenant_id, &intent.profile_id, &local_id, 1)?;
-        std::fs::create_dir(workspace.path().join("user_data"))?;
-        std::fs::write(
-            workspace.path().join("user_data/cookies.sqlite"),
-            b"persistent-cookie-data",
-        )?;
-        std::fs::write(workspace.path().join("camoufox-config.json"), b"{}")?;
-        std::fs::write(
-            workspace.path().join(".local-unsynced"),
-            b"local-unsynced-v2",
-        )?;
-        let mut transport = VerifiedTransport {
-            operations: Vec::new(),
-        };
-        sync_closed_local_draft(
-            &intent,
-            &actor,
-            &device,
-            &root,
-            &mut transport,
-            &mut NoUpload,
-        )?;
-        assert_eq!(
-            transport.operations,
-            ["prepare", "seal", "verify-upload", "commit"]
-        );
-        let confirmed = root.open_profile_current(&intent.tenant_id, &intent.profile_id)?;
-        assert_eq!(confirmed.path(), workspace.path());
-        assert_eq!(confirmed.base_generation_id(), Some(&local_id));
-        assert_eq!(confirmed.profile_version(), 2);
-        assert!(confirmed.pending_sync().is_none());
-        assert!(!confirmed.path().join(".local-unsynced").exists());
-        assert_eq!(
-            std::fs::read(confirmed.path().join("user_data/cookies.sqlite"))?,
-            b"persistent-cookie-data",
-        );
-        std::fs::remove_dir_all(path)?;
+        for fail_commit in [false, true] {
+            let intent = InitialProfileOpen::parse(
+                "profilebridge://open/v2/tenant_draft_sync/actor_draft_sync/profile_draft_sync/1/DRAFT",
+            )?;
+            let actor = ActorContext::new(
+                TenantScope::new(intent.tenant_id.clone()),
+                intent.actor_id.clone(),
+                CorrelationId::parse("corr_draft_sync")?,
+            );
+            let device = DeviceId::parse("device_draft_sync")?;
+            let path = std::env::temp_dir().join(format!(
+                "bridge-sync-success-{}-{}",
+                std::process::id(),
+                SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+            ));
+            let root = MaterializationRoot::open_or_create(&path)?;
+            let local_id = GenerationId::parse("generation_local_draft_sync")?;
+            let workspace =
+                root.create_profile_current(&intent.tenant_id, &intent.profile_id, &local_id, 1)?;
+            std::fs::create_dir(workspace.path().join("user_data"))?;
+            std::fs::write(
+                workspace.path().join("user_data/cookies.sqlite"),
+                b"persistent-cookie-data",
+            )?;
+            std::fs::write(workspace.path().join("camoufox-config.json"), b"{}")?;
+            std::fs::write(
+                workspace.path().join(".local-unsynced"),
+                b"local-unsynced-v2",
+            )?;
+            let mut transport = VerifiedTransport {
+                operations: Vec::new(),
+                fail_commit,
+                commit_descriptors: Vec::new(),
+            };
+            let mut boundaries = Vec::new();
+            let first = sync_closed_local_draft(
+                &intent,
+                &actor,
+                &device,
+                &root,
+                &fixture_initial_writer(),
+                &mut transport,
+                &mut NoUpload,
+                &mut |boundary| {
+                    boundaries.push(boundary);
+                    Ok(())
+                },
+            );
+            assert_eq!(
+                boundaries,
+                [
+                    ClosedSnapshotBoundary::Sealed,
+                    ClosedSnapshotBoundary::PublicationFinished,
+                ]
+            );
+            assert_eq!(
+                transport.operations,
+                ["prepare", "seal", "verify-upload", "commit"]
+            );
+            let spool = workspace
+                .path()
+                .parent()
+                .ok_or("profile workspace has no parent")?
+                .join(".profile-platform.pending-object.bpgc");
+            if fail_commit {
+                assert!(matches!(first, Err(InitialProfileError::Commit)));
+                let pending = root.open_profile_current(&intent.tenant_id, &intent.profile_id)?;
+                assert!(pending.pending_sync().is_some());
+                assert!(spool.is_file());
+                std::fs::write(
+                    pending.path().join("user_data/cookies.sqlite"),
+                    b"new user edits",
+                )?;
+                // A new materialization owner must reopen the same immutable object.
+                let restarted = MaterializationRoot::open_or_create(&path)?;
+                transport.operations.clear();
+                boundaries.clear();
+                let recovered = sync_closed_local_draft(
+                    &intent,
+                    &actor,
+                    &device,
+                    &restarted,
+                    &fixture_initial_writer(),
+                    &mut transport,
+                    &mut NoUpload,
+                    &mut |boundary| {
+                        boundaries.push(boundary);
+                        Ok(())
+                    },
+                )?;
+                assert_eq!(recovered, ClosedSaveProgress::NewerLocalEdits);
+                assert_eq!(transport.operations, ["verify-upload", "commit"]);
+                assert_eq!(transport.commit_descriptors.len(), 2);
+                assert_eq!(
+                    transport.commit_descriptors[0],
+                    transport.commit_descriptors[1]
+                );
+                assert_eq!(
+                    boundaries,
+                    [
+                        ClosedSnapshotBoundary::Sealed,
+                        ClosedSnapshotBoundary::PublicationFinished,
+                    ]
+                );
+            } else {
+                assert_eq!(first?, ClosedSaveProgress::CurrentConfirmed);
+            }
+            let confirmed = root.open_profile_current(&intent.tenant_id, &intent.profile_id)?;
+            assert_eq!(confirmed.path(), workspace.path());
+            assert_eq!(confirmed.base_generation_id(), Some(&local_id));
+            assert_eq!(confirmed.profile_version(), 2);
+            assert!(confirmed.pending_sync().is_none());
+            assert_eq!(
+                confirmed.path().join(".local-unsynced").exists(),
+                fail_commit
+            );
+            assert!(!spool.exists());
+            assert_eq!(
+                std::fs::read(confirmed.path().join("user_data/cookies.sqlite"))?,
+                if fail_commit {
+                    b"new user edits".as_slice()
+                } else {
+                    b"persistent-cookie-data".as_slice()
+                },
+            );
+            std::fs::remove_dir_all(path)?;
+        }
         Ok(())
     }
 
@@ -1186,6 +1457,32 @@ mod tests {
         assert_eq!(
             std::fs::read(recovered.path().join(".local-unsynced"))?,
             b"local-unsynced-v2"
+        );
+        // The next closed snapshot must become the next CURRENT, not be
+        // skipped because the preceding upload was already confirmed.
+        let last = GenerationId::parse("generation_pending_ready_last")?;
+        let (bytes, digest) =
+            digest_closed_workspace_streaming(&recovered, &recovered.inventory()?)?;
+        let next =
+            PendingSyncDescriptor::new(last.clone(), [0x53; 32], [0x64; 32], 8192, digest, bytes)?;
+        let prepared = root.set_profile_current_pending_sync(&recovered, next)?;
+        let writer = BridgeWorkspaceLock::acquire(&prepared, &device, 3)?;
+        assert!(finish_pending_sync_under_writer(
+            &root,
+            &prepared,
+            prepared
+                .pending_sync()
+                .ok_or("last pending checkpoint missing")?,
+        )?);
+        writer.release()?;
+        let confirmed = root.open_profile_current(&tenant, &profile)?;
+        assert_eq!(confirmed.base_generation_id(), Some(&last));
+        assert_eq!(confirmed.profile_version(), 4);
+        assert!(confirmed.pending_sync().is_none());
+        assert!(!confirmed.path().join(".local-unsynced").exists());
+        assert_eq!(
+            std::fs::read(confirmed.path().join("user_data/cookies.sqlite"))?,
+            b"new user edits"
         );
         std::fs::remove_dir_all(path)?;
         Ok(())
@@ -1383,10 +1680,6 @@ mod tests {
                             "generationId": generation_id,
                             "profileVersion": expected_profile_version + 1,
                             "replayed": false,
-                            "launch": {
-                                "launchUri": "profilebridge://claim/claim_ready_0123456789abcdef0123456789",
-                                "expiresAtMs": 1000,
-                            },
                         })
                     }
                 };
@@ -1519,7 +1812,9 @@ mod tests {
         .map_err(|_| std::io::Error::other("replayed committed launch was rejected"))?;
         assert_eq!(
             replay,
-            ClaimUri::parse("profilebridge://claim/claim_ready_0123456789abcdef0123456789")?,
+            Some(ClaimUri::parse(
+                "profilebridge://claim/claim_ready_0123456789abcdef0123456789"
+            )?),
         );
         assert!(workspace.path().exists());
         fs::remove_dir_all(&root_path)?;
@@ -1831,8 +2126,10 @@ mod tests {
             &actor,
             &device,
             &root,
+            &fixture_initial_writer(),
             &mut transport,
             &mut NoUpload,
+            &mut |_| Ok(()),
         );
         assert!(result.is_err()); // The fake Worker transport deliberately refuses Prepare.
         assert_eq!(

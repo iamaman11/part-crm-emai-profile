@@ -5,7 +5,9 @@ use profile_platform_primitives::{
     ActorContext, AggregateVersion, DeviceId, FencingToken, LaunchIntentId, OutboxEventId,
     ProfileId, SessionId, TenantId, TenantScope, UnixMillis,
 };
-use session_domain::coordinator::{CoordinatorCommandEnvelope, CoordinatorStatus};
+use session_domain::coordinator::{
+    CoordinatorCommandEnvelope, CoordinatorStatus, NativeProfileActivity,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CoordinatorIngressPortErrorClass {
@@ -107,6 +109,7 @@ pub struct CoordinatorProjectionSnapshot {
     drain_deadline: Option<UnixMillis>,
     pending_launch_intent_id: Option<LaunchIntentId>,
     pending_intent_expires_at: Option<UnixMillis>,
+    native_activity: Option<NativeProfileActivity>,
 }
 
 impl CoordinatorProjectionSnapshot {
@@ -127,6 +130,7 @@ impl CoordinatorProjectionSnapshot {
         drain_deadline: Option<UnixMillis>,
         pending_launch_intent_id: Option<LaunchIntentId>,
         pending_intent_expires_at: Option<UnixMillis>,
+        native_activity: Option<NativeProfileActivity>,
     ) -> Self {
         Self {
             tenant_id,
@@ -143,7 +147,13 @@ impl CoordinatorProjectionSnapshot {
             drain_deadline,
             pending_launch_intent_id,
             pending_intent_expires_at,
+            native_activity,
         }
+    }
+
+    #[must_use]
+    pub const fn native_activity(&self) -> Option<NativeProfileActivity> {
+        self.native_activity
     }
 
     #[must_use]

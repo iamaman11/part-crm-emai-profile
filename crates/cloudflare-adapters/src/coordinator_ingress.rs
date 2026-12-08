@@ -10,13 +10,14 @@ use crate::device_generation_commit_runtime::{
 };
 use crate::profile_coordinator::{
     CoordinatorProjection, StoredCoordinatorCommand, StoredCoordinatorEnvelope,
-    StoredReleaseDisposition,
+    StoredReleaseDisposition, native_activity_from_wire, native_activity_to_wire,
 };
 use crate::profile_generation_successor_runtime::{
-    PROFILE_GENERATION_SUCCESSOR_COMMIT_PATH, PROFILE_GENERATION_WRITER_AUTHORITY_PATH,
-    ProfileGenerationSuccessorInternalErrorClass, ProfileGenerationSuccessorInternalErrorResponse,
-    ProfileGenerationSuccessorInternalOutcome, ProfileGenerationSuccessorInternalRequest,
-    ProfileGenerationSuccessorInternalResponse, ProfileGenerationWriterAuthorityInternalRequest,
+    INITIAL_COMMIT_PATH, InitialCommitInternalRequest, PROFILE_GENERATION_SUCCESSOR_COMMIT_PATH,
+    PROFILE_GENERATION_WRITER_AUTHORITY_PATH, ProfileGenerationSuccessorInternalErrorClass,
+    ProfileGenerationSuccessorInternalErrorResponse, ProfileGenerationSuccessorInternalOutcome,
+    ProfileGenerationSuccessorInternalRequest, ProfileGenerationSuccessorInternalResponse,
+    ProfileGenerationWriterAuthorityInternalRequest,
     ProfileGenerationWriterAuthorityInternalResponse,
 };
 use application_ports::ClockPort;
@@ -35,6 +36,7 @@ use application_ports::profile_generation_successor::{
     ProfileGenerationSuccessorCommitRequest, ProfileGenerationWriterAuthority,
     ProfileGenerationWriterAuthorityPort, ProfileGenerationWriterAuthorityRequest,
 };
+use control_plane_contract::generation_initialization_api::InitialGenerationRequest;
 use identity_access_domain::MembershipRole;
 use profile_platform_primitives::{
     ActorContext, AggregateVersion, DeviceId, FencingToken, LaunchIntentId, OutboxEventId,
@@ -61,6 +63,7 @@ pub struct CloudflareCoordinatorIngressApplication<'a> {
     env: &'a Env,
     d1_binding: &'a str,
     coordinator_binding: &'a str,
+    machine_release: Option<(&'a ActorContext, &'a profile_platform_primitives::DeviceId)>,
 }
 
 impl<'a> CloudflareCoordinatorIngressApplication<'a> {
@@ -70,7 +73,18 @@ impl<'a> CloudflareCoordinatorIngressApplication<'a> {
             env,
             d1_binding,
             coordinator_binding,
+            machine_release: None,
         }
+    }
+
+    #[must_use]
+    pub const fn with_machine_release(
+        mut self,
+        actor: &'a ActorContext,
+        device: &'a profile_platform_primitives::DeviceId,
+    ) -> Self {
+        self.machine_release = Some((actor, device));
+        self
     }
 
     async fn runtime_request(
@@ -101,6 +115,12 @@ impl<'a> CloudflareCoordinatorIngressApplication<'a> {
                 &CoordinatorInternalCommandRequest {
                     tenant_id: scope.tenant_id().as_str(),
                     profile_id: profile_id.as_str(),
+                    machine_release: self.machine_release.map(|(actor, device)| {
+                        MachineReleaseBinding {
+                            actor_id: actor.actor_id().as_str(),
+                            device_id: device.as_str(),
+                        }
+                    }),
                     envelope: StoredCoordinatorEnvelope::new(
                         envelope.idempotency_key().as_str().to_owned(),
                         envelope.sequence(),
@@ -219,6 +239,35 @@ impl<'a> CloudflareProfileGenerationSuccessorCommitPort<'a> {
             env,
             coordinator_binding,
         }
+    }
+}
+
+impl CloudflareProfileGenerationSuccessorCommitPort<'_> {
+    /// The same outer Coordinator adapter transports a first-generation
+    /// command. The DO owns the exact reservation and D1 Commit; this
+    /// adapter cannot mutate D1 or invent writer authority.
+    pub async fn commit_initial_generation(
+        &self,
+        actor: &ActorContext,
+        authority: &ProfileGenerationWriterAuthorityRequest,
+        command: InitialGenerationRequest,
+    ) -> worker::Result<worker::Response> {
+        let body = InitialCommitInternalRequest::from_domain(actor, authority, command);
+        let payload = serde_json::to_string(&body)
+            .map_err(|error| worker::Error::RustError(error.to_string()))?;
+        let headers = Headers::new();
+        headers.set("content-type", "application/json")?;
+        let mut init = RequestInit::new();
+        init.with_method(Method::Post)
+            .with_headers(headers)
+            .with_body(Some(JsValue::from_str(&payload)));
+        let request = Request::new_with_init(
+            &format!("https://profile-coordinator.internal{INITIAL_COMMIT_PATH}"),
+            &init,
+        )?;
+        let namespace = self.env.durable_object(self.coordinator_binding)?;
+        let id = namespace.id_from_name(&coordinator_object_name(authority.profile_id()))?;
+        id.get_stub()?.fetch_with_request(request).await
     }
 }
 
@@ -460,6 +509,7 @@ fn coordinator_projection(value: &CoordinatorProjectionSnapshot) -> CoordinatorP
             .pending_launch_intent_id()
             .map(|item| item.as_str().to_owned()),
         pending_intent_expires_at_ms: value.pending_intent_expires_at().map(UnixMillis::value),
+        native_activity: value.native_activity().map(native_activity_to_wire),
     }
 }
 
@@ -532,11 +582,13 @@ fn stored_command(command: &CoordinatorCommand) -> StoredCoordinatorCommand {
             epoch,
             fencing_token,
             now,
+            native_activity,
         } => StoredCoordinatorCommand::RenewLease {
             session_id: session_id.as_str().to_owned(),
             epoch: *epoch,
             fencing_token: fencing_token.as_str().to_owned(),
             now_ms: now.value(),
+            native_activity: native_activity.map(native_activity_to_wire),
         },
         CoordinatorCommand::Release {
             session_id,
@@ -610,6 +662,7 @@ fn runtime_result(
                 .transpose()
                 .map_err(|_| integrity_failure())?,
             projection.pending_intent_expires_at_ms.map(UnixMillis::new),
+            projection.native_activity.map(native_activity_from_wire),
         ),
     ))
 }
@@ -756,6 +809,14 @@ struct CoordinatorInternalCommandRequest<'a> {
     tenant_id: &'a str,
     profile_id: &'a str,
     envelope: StoredCoordinatorEnvelope,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    machine_release: Option<MachineReleaseBinding<'a>>,
+}
+
+#[derive(Serialize)]
+struct MachineReleaseBinding<'a> {
+    actor_id: &'a str,
+    device_id: &'a str,
 }
 
 #[derive(Deserialize)]

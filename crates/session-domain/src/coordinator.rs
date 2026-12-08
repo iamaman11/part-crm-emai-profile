@@ -59,6 +59,16 @@ pub enum CoordinatorStatus {
     Uncertain,
 }
 
+/// Last authenticated observation of the native owner, never writer authority.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NativeProfileActivity {
+    Opening,
+    BrowserOpen,
+    Saving,
+    Reopening,
+    BrowserOpenDuringSave,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReleaseDisposition {
     Clean,
@@ -128,6 +138,7 @@ pub struct CoordinatorLease {
     last_heartbeat_at: UnixMillis,
     idle_expires_at: UnixMillis,
     hard_expires_at: UnixMillis,
+    native_activity: Option<NativeProfileActivity>,
 }
 
 impl CoordinatorLease {
@@ -171,6 +182,11 @@ impl CoordinatorLease {
         self.hard_expires_at
     }
 
+    #[must_use]
+    pub const fn native_activity(&self) -> Option<NativeProfileActivity> {
+        self.native_activity
+    }
+
     /// Parsed checkpoint data cannot manufacture a valid writer state.
     #[allow(clippy::too_many_arguments)]
     pub fn restored(
@@ -182,6 +198,7 @@ impl CoordinatorLease {
         last_heartbeat_at: UnixMillis,
         idle_expires_at: UnixMillis,
         hard_expires_at: UnixMillis,
+        native_activity: Option<NativeProfileActivity>,
     ) -> Result<Self, CoordinatorError> {
         if epoch == 0
             || last_heartbeat_at < claimed_at
@@ -199,6 +216,7 @@ impl CoordinatorLease {
             last_heartbeat_at,
             idle_expires_at,
             hard_expires_at,
+            native_activity,
         })
     }
 
@@ -255,6 +273,7 @@ pub enum CoordinatorCommand {
         epoch: u64,
         fencing_token: FencingToken,
         now: UnixMillis,
+        native_activity: Option<NativeProfileActivity>,
     },
     Release {
         session_id: SessionId,
@@ -668,13 +687,21 @@ impl ProfileCoordinatorState {
                 epoch,
                 fencing_token,
                 now,
-            } => self.heartbeat(session_id, *epoch, fencing_token, *now, false),
+            } => self.heartbeat(session_id, *epoch, fencing_token, *now, false, None),
             CoordinatorCommand::RenewLease {
                 session_id,
                 epoch,
                 fencing_token,
                 now,
-            } => self.heartbeat(session_id, *epoch, fencing_token, *now, true),
+                native_activity,
+            } => self.heartbeat(
+                session_id,
+                *epoch,
+                fencing_token,
+                *now,
+                true,
+                *native_activity,
+            ),
             CoordinatorCommand::Release {
                 session_id,
                 epoch,
@@ -765,6 +792,7 @@ impl ProfileCoordinatorState {
             last_heartbeat_at: now,
             idle_expires_at,
             hard_expires_at,
+            native_activity: None,
         };
         self.next_epoch = epoch;
         self.status = CoordinatorStatus::Active;
@@ -819,6 +847,7 @@ impl ProfileCoordinatorState {
         fencing_token: &FencingToken,
         now: UnixMillis,
         renew_hard: bool,
+        native_activity: Option<NativeProfileActivity>,
     ) -> Result<CoordinatorOutcome, CoordinatorError> {
         if !matches!(
             self.status,
@@ -852,6 +881,7 @@ impl ProfileCoordinatorState {
             .as_mut()
             .ok_or(CoordinatorError::NoActiveLease)?;
         lease.last_heartbeat_at = now;
+        lease.native_activity = native_activity;
         if let Some(hard) = proposed_hard {
             lease.hard_expires_at = hard;
         }
@@ -1189,6 +1219,81 @@ mod tests {
     }
 
     #[test]
+    fn foreign_device_cannot_open_until_the_active_writer_cleanly_releases()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut state = coordinator()?;
+        issue(&mut state, 1, 1, 10)?;
+        claim(&mut state, 2, 2, 11, "fence_01JCOORDINATOR")?;
+        let issue_b = |sequence, version, now| {
+            envelope(
+                "idem_foreign_open_02JCOORDINATOR",
+                sequence,
+                version,
+                CoordinatorCommand::IssueLaunchIntent {
+                    launch_intent_id: LaunchIntentId::parse("intent_02JCOORDINATOR")?,
+                    actor_id: ActorId::parse("actor_01JCOORDINATOR")?,
+                    device_id: DeviceId::parse("device_02JCOORDINATOR")?,
+                    now: UnixMillis::new(now),
+                    expires_at: UnixMillis::new(now + 50),
+                },
+            )
+        };
+        // B is refused both while A is browsing and while A retains the
+        // same lease for its final Save; heartbeat does not transfer it.
+        assert_eq!(
+            state.apply(issue_b(3, 3, 12)?),
+            Err(CoordinatorError::CoordinatorUnavailable)
+        );
+        state.apply(envelope(
+            "idem_save_heartbeat_01JCOORDINATOR",
+            3,
+            3,
+            CoordinatorCommand::RenewLease {
+                session_id: SessionId::parse("session_01JCOORDINATOR")?,
+                epoch: 1,
+                fencing_token: FencingToken::parse("fence_01JCOORDINATOR")?,
+                now: UnixMillis::new(13),
+                native_activity: None,
+            },
+        )?)?;
+        assert_eq!(
+            state.apply(issue_b(4, 4, 14)?),
+            Err(CoordinatorError::CoordinatorUnavailable)
+        );
+        state.apply(envelope(
+            "idem_final_saved_01JCOORDINATOR",
+            4,
+            4,
+            CoordinatorCommand::Release {
+                session_id: SessionId::parse("session_01JCOORDINATOR")?,
+                epoch: 1,
+                fencing_token: FencingToken::parse("fence_01JCOORDINATOR")?,
+                disposition: ReleaseDisposition::Clean,
+                now: UnixMillis::new(15),
+            },
+        )?)?;
+        state.apply(issue_b(5, 5, 16)?)?;
+        let decision = state.apply(envelope(
+            "idem_claim_02JCOORDINATOR",
+            6,
+            6,
+            CoordinatorCommand::Claim {
+                launch_intent_id: LaunchIntentId::parse("intent_02JCOORDINATOR")?,
+                actor_id: ActorId::parse("actor_01JCOORDINATOR")?,
+                device_id: DeviceId::parse("device_02JCOORDINATOR")?,
+                session_id: SessionId::parse("session_02JCOORDINATOR")?,
+                fencing_token: FencingToken::parse("fence_02JCOORDINATOR")?,
+                now: UnixMillis::new(17),
+            },
+        )?)?;
+        assert!(matches!(
+            decision.outcome(),
+            CoordinatorOutcome::LeaseClaimed { lease } if lease.epoch() == 2
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn delayed_writer_is_rejected_after_turnover() -> Result<(), Box<dyn std::error::Error>> {
         let mut state = coordinator()?;
         issue(&mut state, 1, 1, 10)?;
@@ -1522,6 +1627,7 @@ mod tests {
                     epoch: 1,
                     fencing_token: FencingToken::parse("fence_01JCOORDINATOR")?,
                     now: UnixMillis::new(at),
+                    native_activity: Some(super::NativeProfileActivity::BrowserOpen),
                 },
             )?)?;
             assert_eq!(
@@ -1533,6 +1639,12 @@ mod tests {
             assert_eq!(
                 state.active_lease().map(|lease| lease.hard_expires_at()),
                 Some(UnixMillis::new(at + 100))
+            );
+            assert_eq!(
+                state
+                    .active_lease()
+                    .and_then(super::CoordinatorLease::native_activity),
+                Some(super::NativeProfileActivity::BrowserOpen)
             );
         }
         assert_eq!(state.status(), CoordinatorStatus::Active);

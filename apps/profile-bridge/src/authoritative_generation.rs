@@ -8,7 +8,7 @@ use crate::generation_reopen::{
     GenerationReopenControlPort,
 };
 use crate::generation_snapshot::{
-    GenerationSnapshotError, StreamedWorkspaceSnapshot,
+    GenerationSnapshotError, StreamedWorkspaceSnapshot, clean_current_refresh_eligible,
     materialize_profile_current_snapshot_streaming_with_pre_publish,
     materialize_workspace_snapshot_streaming_with_pre_publish,
     verify_workspace_matches_streamed_snapshot,
@@ -152,6 +152,7 @@ where
         None,
         false,
         None,
+        false,
     )
 }
 
@@ -191,6 +192,7 @@ where
         Some(profile_version),
         false,
         None,
+        false,
     )
 }
 
@@ -231,6 +233,7 @@ where
         Some(profile_version),
         true,
         None,
+        false,
     )
 }
 
@@ -480,6 +483,43 @@ where
         Some(profile_version),
         true,
         Some(previous_base),
+        false,
+    )
+}
+
+/// Refresh a clean stale local cache using exactly the existing verified CURRENT reader.
+#[cfg(any(windows, test))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn refresh_authoritative_current<C, D>(
+    root: &MaterializationRoot,
+    tenant_id: &TenantId,
+    profile_id: &ProfileId,
+    generation_id: &GenerationId,
+    profile_version: u64,
+    device_id: &DeviceId,
+    workspace_epoch: u64,
+    control: &mut C,
+    downloader: &mut D,
+) -> Result<(), AuthoritativeGenerationMaterializationError>
+where
+    C: GenerationReopenControlPort,
+    C::Error: Into<GenerationReopenControlError>,
+    D: GenerationObjectDownloadPort,
+    D::Error: Into<GenerationObjectDownloadError>,
+{
+    ensure_authoritative_generation_to(
+        root,
+        tenant_id,
+        profile_id,
+        generation_id,
+        device_id,
+        workspace_epoch,
+        control,
+        downloader,
+        Some(profile_version),
+        false,
+        None,
+        true,
     )
 }
 
@@ -496,6 +536,7 @@ fn ensure_authoritative_generation_to<C, D>(
     profile_version: Option<u64>,
     reconcile_existing: bool,
     expected_previous_base: Option<&GenerationId>,
+    refresh_clean: bool,
 ) -> Result<(), AuthoritativeGenerationMaterializationError>
 where
     C: GenerationReopenControlPort,
@@ -505,8 +546,9 @@ where
 {
     #[cfg(windows)]
     let local_evidence_started = std::time::Instant::now();
-    // Restore must never interpret an existing local CURRENT as an old cloud
-    // generation or repair/replace potentially dirty native Firefox files.
+    // Refresh is an explicit clean-cache operation; never reconcile or replace
+    // dirty bytes as a side effect of a normal Restore.
+    let mut replace_clean = None;
     let incomplete_local = if let Some(version) = profile_version {
         match root.open_profile_current(tenant_id, profile_id) {
             Ok(workspace)
@@ -519,6 +561,13 @@ where
                     && workspace.profile_version().checked_add(1) == Some(version) =>
             {
                 Some(workspace)
+            }
+            Ok(workspace)
+                if refresh_clean
+                    && clean_current_refresh_eligible(&workspace, generation_id, version) =>
+            {
+                replace_clean = Some(workspace);
+                None
             }
             Ok(_) => return Err(AuthoritativeGenerationMaterializationError::InvalidLocalEvidence),
             Err(LocalProfileError::Io(std::io::ErrorKind::NotFound)) if !reconcile_existing => None,
@@ -578,7 +627,7 @@ where
         .download_capability(tenant_id, profile_id)
         .map_err(|error| {
             let reason = error.into();
-            if incomplete_local.is_none() {
+            if incomplete_local.is_none() && replace_clean.is_none() {
                 // No workspace, lock, materialization or runtime path has been entered.
                 // A second exact local lookup at the caller is still required for Clean.
                 AuthoritativeGenerationMaterializationError::ControlPlaneBeforeLocalUse(reason)
@@ -591,7 +640,7 @@ where
     // mutation takes place until streamed snapshot pre-publish below.
     // Existing incomplete/dirty materialization never receives a clean no-use witness.
     let prewrite_refusal = |reason: AuthoritativeGenerationPreWriteError| {
-        if incomplete_local.is_none() {
+        if incomplete_local.is_none() && replace_clean.is_none() {
             AuthoritativeGenerationMaterializationError::ReadBeforeLocalUse(reason)
         } else {
             match reason {
@@ -641,6 +690,7 @@ where
         &capability,
         ciphertext,
         incomplete_local,
+        replace_clean,
         profile_version,
         expected_previous_base,
     )
@@ -658,6 +708,7 @@ fn materialize_streamed_authoritative_generation<C>(
     capability: &crate::generation_reopen::GenerationDownloadCapability,
     mut ciphertext: VerifiedGenerationObjectFile,
     incomplete_local: Option<GenerationWorkspace>,
+    replace_clean: Option<GenerationWorkspace>,
     profile_version: Option<u64>,
     expected_previous_base: Option<&GenerationId>,
 ) -> Result<(), AuthoritativeGenerationMaterializationError>
@@ -671,7 +722,7 @@ where
     // Firefox files already exist but the host-only materialization sidecar
     // is missing. The streaming owner must enforce this boundary too.
     let prewrite = |reason: PreWrite| {
-        if incomplete_local.is_none() {
+        if incomplete_local.is_none() && replace_clean.is_none() {
             Error::ReadBeforeLocalUse(reason)
         } else {
             match reason {
@@ -813,6 +864,7 @@ where
                 version,
                 &mut plaintext,
                 expected,
+                replace_clean.as_ref(),
                 bind,
             ),
             None => materialize_workspace_snapshot_streaming_with_pre_publish(
@@ -1211,6 +1263,72 @@ mod tests {
         assert_eq!(
             fs::read(published.path().join(BROWSER_IDENTITY_RECORD_FILE))?,
             fixture.browser_identity_record
+        );
+        fixture.cleanup();
+        Ok(())
+    }
+
+    #[test]
+    fn refresh_current_replaces_only_a_confirmed_clean_older_cache()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = Fixture::new()?;
+        let old_id = GenerationId::parse("generation_old_clean_cache")?;
+        let old = fixture.root.create_profile_current(
+            &fixture.tenant_id,
+            &fixture.profile_id,
+            &old_id,
+            7,
+        )?;
+        let old = fixture
+            .root
+            .update_profile_current_sync_base(&old, &old_id, 7)?;
+        fs::write(old.path().join("prefs.js"), b"old local state")?;
+        let mut control = fixture.control();
+        let mut download = FakeStreamDownloader {
+            container: fixture.container.clone(),
+            calls: 0,
+        };
+        let device = DeviceId::parse("device_refresh_current")?;
+        let dirty = old.path().join(".local-unsynced");
+        fs::write(&dirty, b"local-unsynced-v2")?;
+        assert!(
+            super::refresh_authoritative_current(
+                &fixture.root,
+                &fixture.tenant_id,
+                &fixture.profile_id,
+                &fixture.generation_id,
+                9,
+                &device,
+                1,
+                &mut control,
+                &mut download,
+            )
+            .is_err()
+        );
+        assert_eq!(download.calls, 0);
+        assert_eq!(fs::read(old.path().join("prefs.js"))?, b"old local state");
+        fs::remove_file(dirty)?;
+        super::refresh_authoritative_current(
+            &fixture.root,
+            &fixture.tenant_id,
+            &fixture.profile_id,
+            &fixture.generation_id,
+            9,
+            &device,
+            2,
+            &mut control,
+            &mut download,
+        )?;
+        let current = fixture
+            .root
+            .open_profile_current(&fixture.tenant_id, &fixture.profile_id)?;
+        assert_eq!(download.calls, 1);
+        assert_eq!(current.path(), old.path());
+        assert_eq!(current.base_generation_id(), Some(&fixture.generation_id));
+        assert_eq!(current.profile_version(), 9);
+        assert_eq!(
+            fs::read(current.path().join("prefs.js"))?,
+            b"authoritative-prefs"
         );
         fixture.cleanup();
         Ok(())

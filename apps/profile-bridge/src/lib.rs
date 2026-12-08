@@ -78,6 +78,8 @@ pub mod windows_generation_get;
 pub mod windows_generation_put;
 #[cfg(windows)]
 pub mod windows_native;
+#[cfg(windows)]
+mod windows_reopen_handoff;
 
 #[cfg(any(test, feature = "synthetic-test-bin"))]
 use bridge_domain::BridgePortError;

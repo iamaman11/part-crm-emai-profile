@@ -1,3 +1,4 @@
+use control_plane_contract::coordinator_api::CoordinatorNativeActivityDto;
 use profile_platform_primitives::{
     ActorId, AggregateVersion, DeviceId, FencingToken, IdempotencyKey, LaunchIntentId, ProfileId,
     SessionId, TenantId, UnixMillis,
@@ -6,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use session_domain::coordinator::{
     CoordinatorCheckpoint, CoordinatorCommand, CoordinatorCommandEnvelope, CoordinatorConfig,
     CoordinatorDecision, CoordinatorError, CoordinatorLease, CoordinatorOutcome, CoordinatorStatus,
-    PendingLaunchIntent, ProfileCoordinatorState, ReleaseDisposition,
+    NativeProfileActivity, PendingLaunchIntent, ProfileCoordinatorState, ReleaseDisposition,
 };
 use std::fmt;
 
@@ -15,6 +16,34 @@ use std::fmt;
 // journal after hours of regular renewals. No separate owner or storage key.
 const COMPACT_JOURNAL_AT: usize = 64;
 const RETAIN_RECENT_COMMANDS: usize = 32;
+
+#[must_use]
+pub const fn native_activity_to_wire(value: NativeProfileActivity) -> CoordinatorNativeActivityDto {
+    match value {
+        NativeProfileActivity::Opening => CoordinatorNativeActivityDto::Opening,
+        NativeProfileActivity::BrowserOpen => CoordinatorNativeActivityDto::BrowserOpen,
+        NativeProfileActivity::Saving => CoordinatorNativeActivityDto::Saving,
+        NativeProfileActivity::Reopening => CoordinatorNativeActivityDto::Reopening,
+        NativeProfileActivity::BrowserOpenDuringSave => {
+            CoordinatorNativeActivityDto::BrowserOpenDuringSave
+        }
+    }
+}
+
+#[must_use]
+pub const fn native_activity_from_wire(
+    value: CoordinatorNativeActivityDto,
+) -> NativeProfileActivity {
+    match value {
+        CoordinatorNativeActivityDto::Opening => NativeProfileActivity::Opening,
+        CoordinatorNativeActivityDto::BrowserOpen => NativeProfileActivity::BrowserOpen,
+        CoordinatorNativeActivityDto::Saving => NativeProfileActivity::Saving,
+        CoordinatorNativeActivityDto::Reopening => NativeProfileActivity::Reopening,
+        CoordinatorNativeActivityDto::BrowserOpenDuringSave => {
+            NativeProfileActivity::BrowserOpenDuringSave
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -68,6 +97,8 @@ struct StoredActiveLease {
     last_heartbeat_at_ms: u64,
     idle_expires_at_ms: u64,
     hard_expires_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native_activity: Option<CoordinatorNativeActivityDto>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -116,6 +147,7 @@ impl StoredCoordinatorCheckpoint {
             last_heartbeat_at_ms: l.last_heartbeat_at().value(),
             idle_expires_at_ms: l.idle_expires_at().value(),
             hard_expires_at_ms: l.hard_expires_at().value(),
+            native_activity: l.native_activity().map(native_activity_to_wire),
         });
         Self {
             version: value.version.value(),
@@ -158,6 +190,7 @@ impl StoredCoordinatorCheckpoint {
                     UnixMillis::new(l.last_heartbeat_at_ms),
                     UnixMillis::new(l.idle_expires_at_ms),
                     UnixMillis::new(l.hard_expires_at_ms),
+                    l.native_activity.map(native_activity_from_wire),
                 )
                 .map_err(CoordinatorAdapterError::from)
             })
@@ -217,8 +250,22 @@ impl StoredCoordinatorDocument {
 
     pub fn apply(
         &mut self,
-        envelope: StoredCoordinatorEnvelope,
+        mut envelope: StoredCoordinatorEnvelope,
     ) -> Result<CoordinatorApplied, CoordinatorAdapterError> {
+        // The authenticated HTTP ingress supplies a new server timestamp on
+        // each request. Recover the exact timestamp of a known lease command
+        // before domain replay; every client-controlled field must still match.
+        if let Some(original) = self
+            .journal
+            .iter()
+            .find(|original| original.idempotency_key == envelope.idempotency_key)
+            && envelope.command.reuse_lease_command_time(&original.command)
+            && envelope != *original
+        {
+            return Err(CoordinatorAdapterError::Domain(
+                CoordinatorError::IdempotencyConflict,
+            ));
+        }
         let mut state = self.replay()?;
         if let StoredCoordinatorCommand::IssueLaunchIntent {
             actor_id,
@@ -346,7 +393,16 @@ impl StoredCoordinatorDocument {
     }
 
     pub fn projection(&self) -> Result<CoordinatorProjection, CoordinatorAdapterError> {
-        Ok(CoordinatorProjection::from_state(&self.replay()?))
+        let state = self.replay()?;
+        let mut projection = CoordinatorProjection::from_state(&state);
+        // An expired recovery intent leaves a durable original-device
+        // reservation even though the internal aggregate is Idle. The live
+        // read projection must not describe it as available to other devices.
+        // Do not change historical applied-command receipts or journal replay.
+        if state.recovery_claim_pending() && state.pending_intent().is_none() {
+            projection.status = status_name(CoordinatorStatus::Uncertain).to_owned();
+        }
+        Ok(projection)
     }
 
     /// The last original Claim must belong to the exact CNG-authenticated
@@ -388,6 +444,18 @@ impl StoredCoordinatorDocument {
             return Ok(false);
         }
 
+        Ok(self.last_claim_session_matches(actor_id, device_id, session_id))
+    }
+
+    /// The original claim must still be the last one, even when its Release
+    /// already committed. A foreign or later session cannot replay it.
+    #[must_use]
+    pub fn last_claim_session_matches(
+        &self,
+        actor_id: &ActorId,
+        device_id: &DeviceId,
+        session_id: &SessionId,
+    ) -> bool {
         for envelope in self.journal.iter().rev() {
             if let StoredCoordinatorCommand::Claim {
                 actor_id: stored_actor,
@@ -395,20 +463,20 @@ impl StoredCoordinatorDocument {
                 session_id: stored_session,
                 ..
             } = &envelope.command
-                && stored_session == session_id.as_str()
             {
-                return Ok(stored_actor == actor_id.as_str() && stored_device == device_id.as_str());
+                return stored_actor == actor_id.as_str()
+                    && stored_device == device_id.as_str()
+                    && stored_session == session_id.as_str();
             }
         }
-        Ok(self
-            .checkpoint
+        self.checkpoint
             .as_ref()
             .and_then(|cp| cp.last_claim.as_ref())
             .is_some_and(|last| {
                 last.actor_id == actor_id.as_str()
                     && last.device_id == device_id.as_str()
                     && last.session_id == session_id.as_str()
-            }))
+            })
     }
 
     #[must_use]
@@ -511,6 +579,8 @@ pub enum StoredCoordinatorCommand {
         epoch: u64,
         fencing_token: String,
         now_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        native_activity: Option<CoordinatorNativeActivityDto>,
     },
     Release {
         session_id: String,
@@ -531,6 +601,20 @@ pub enum StoredCoordinatorCommand {
 }
 
 impl StoredCoordinatorCommand {
+    /// Only lease commands have a server-generated time and no other
+    /// generated value. The original command remains the sole replay input.
+    fn reuse_lease_command_time(&mut self, original: &Self) -> bool {
+        match (self, original) {
+            (Self::Heartbeat { now_ms, .. }, Self::Heartbeat { now_ms: old, .. })
+            | (Self::RenewLease { now_ms, .. }, Self::RenewLease { now_ms: old, .. })
+            | (Self::Release { now_ms, .. }, Self::Release { now_ms: old, .. }) => {
+                *now_ms = *old;
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn to_domain(&self) -> Result<CoordinatorCommand, CoordinatorAdapterError> {
         Ok(match self {
             Self::IssueLaunchIntent {
@@ -590,11 +674,13 @@ impl StoredCoordinatorCommand {
                 epoch,
                 fencing_token,
                 now_ms,
+                native_activity,
             } => CoordinatorCommand::RenewLease {
                 session_id: SessionId::parse(session_id.clone())?,
                 epoch: *epoch,
                 fencing_token: FencingToken::parse(fencing_token.clone())?,
                 now: UnixMillis::new(*now_ms),
+                native_activity: native_activity.map(native_activity_from_wire),
             },
             Self::Release {
                 session_id,
@@ -668,6 +754,8 @@ pub struct CoordinatorProjection {
     pub drain_deadline_ms: Option<u64>,
     pub pending_launch_intent_id: Option<String>,
     pub pending_intent_expires_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_activity: Option<CoordinatorNativeActivityDto>,
 }
 
 impl CoordinatorProjection {
@@ -690,6 +778,9 @@ impl CoordinatorProjection {
             pending_launch_intent_id: intent
                 .map(|value| value.launch_intent_id().as_str().to_owned()),
             pending_intent_expires_at_ms: intent.map(|value| value.expires_at().value()),
+            native_activity: lease
+                .and_then(CoordinatorLease::native_activity)
+                .map(native_activity_to_wire),
         }
     }
 }
@@ -876,6 +967,92 @@ mod tests {
     }
 
     #[test]
+    fn release_and_renew_replay_reuse_server_time_but_not_changed_client_fields()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut document = document()?;
+        document.apply(StoredCoordinatorEnvelope::new(
+            "idem_issue_replay_01",
+            1,
+            1,
+            StoredCoordinatorCommand::IssueLaunchIntent {
+                launch_intent_id: "intent_replay_01".to_owned(),
+                actor_id: "actor_replay_01".to_owned(),
+                device_id: "device_replay_01".to_owned(),
+                now_ms: 10,
+                expires_at_ms: 50,
+            },
+        ))?;
+        document.apply(StoredCoordinatorEnvelope::new(
+            "idem_claim_replay_01",
+            2,
+            2,
+            StoredCoordinatorCommand::Claim {
+                launch_intent_id: "intent_replay_01".to_owned(),
+                actor_id: "actor_replay_01".to_owned(),
+                device_id: "device_replay_01".to_owned(),
+                session_id: "session_replay_01".to_owned(),
+                fencing_token: "fence_replay_01".to_owned(),
+                now_ms: 11,
+            },
+        ))?;
+        let renew = |now_ms| {
+            StoredCoordinatorEnvelope::new(
+                "idem_renew_replay_01",
+                3,
+                3,
+                StoredCoordinatorCommand::RenewLease {
+                    session_id: "session_replay_01".to_owned(),
+                    epoch: 1,
+                    fencing_token: "fence_replay_01".to_owned(),
+                    now_ms,
+                    native_activity: Some(super::CoordinatorNativeActivityDto::Saving),
+                },
+            )
+        };
+        let first = document.apply(renew(12))?;
+        let replay = document.apply(renew(16))?;
+        assert!(!replay.appended());
+        assert_eq!(first.decision(), replay.decision());
+
+        let release = |now_ms, disposition| {
+            StoredCoordinatorEnvelope::new(
+                "idem_release_replay_01",
+                4,
+                4,
+                StoredCoordinatorCommand::Release {
+                    session_id: "session_replay_01".to_owned(),
+                    epoch: 1,
+                    fencing_token: "fence_replay_01".to_owned(),
+                    disposition,
+                    now_ms,
+                },
+            )
+        };
+        let first = document.apply(release(17, StoredReleaseDisposition::Clean))?;
+        let actor = ActorId::parse("actor_replay_01")?;
+        let device = DeviceId::parse("device_replay_01")?;
+        let session = SessionId::parse("session_replay_01")?;
+        assert!(!document.active_claim_matches(&actor, &device, &session)?);
+        assert!(document.last_claim_session_matches(&actor, &device, &session));
+        assert!(!document.last_claim_session_matches(
+            &actor,
+            &DeviceId::parse("device_foreign")?,
+            &session,
+        ));
+        let replay = document.apply(release(90, StoredReleaseDisposition::Clean))?;
+        assert!(!replay.appended());
+        assert_eq!(first.decision(), replay.decision());
+        assert!(matches!(
+            document.apply(release(91, StoredReleaseDisposition::Uncertain)),
+            Err(CoordinatorAdapterError::Domain(
+                session_domain::coordinator::CoordinatorError::IdempotencyConflict
+            ))
+        ));
+        assert_eq!(document.projection()?.sequence, 4);
+        Ok(())
+    }
+
+    #[test]
     fn bounded_checkpoint_preserves_live_claim_and_replay_for_long_sessions()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut document = document()?;
@@ -916,11 +1093,16 @@ mod tests {
                     epoch: 1,
                     fencing_token: "fence_long_01JADAPTER".to_owned(),
                     now_ms: sequence,
+                    native_activity: Some(super::CoordinatorNativeActivityDto::Saving),
                 },
             ))?;
             assert!(document.journal_len() < super::COMPACT_JOURNAL_AT);
         }
         assert_eq!(document.projection()?.sequence, 4_200);
+        assert_eq!(
+            document.projection()?.native_activity,
+            Some(super::CoordinatorNativeActivityDto::Saving)
+        );
         assert_eq!(
             document.replay()?.active_lease().map(|l| l.epoch()),
             Some(1)
@@ -1142,6 +1324,7 @@ mod tests {
         ))?;
         assert!(reloaded.replay()?.pending_intent().is_none());
         assert!(reloaded.replay()?.recovery_claim_pending());
+        assert_eq!(reloaded.projection()?.status, "uncertain");
         let foreign = StoredCoordinatorEnvelope::new(
             "idem_foreign_after_expiry_01JADAPTER",
             73,

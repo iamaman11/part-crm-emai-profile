@@ -180,19 +180,21 @@ mod windows {
         AuthoritativeGenerationMaterializationError, AuthoritativeGenerationPreWriteError,
         ensure_authoritative_current_with_cold_evidence, prove_cold_current_restore,
         reconcile_closed_draft_with_confirmed_current,
-        reconcile_closed_ready_with_confirmed_current,
+        reconcile_closed_ready_with_confirmed_current, refresh_authoritative_current,
     };
     use crate::dirty_generation::{GenerationWriteAdmissionPort, closed_current_candidate_id};
     use crate::generation_initialization::{
-        InitialProfileOpen, InitialProfileStatus, finish_pending_sync_under_writer,
-        reauthorize_current_ready_generation, sync_closed_local_draft,
+        ClosedSaveProgress, ClosedSnapshotBoundary, InitialProfileOpen, InitialProfileStatus,
+        OpenCurrentAuthority, finish_pending_sync_under_writer, read_open_current,
+        reauthorize_current_ready_generation, request_draft_open, sync_closed_local_draft,
     };
     use crate::generation_reopen::{
         GenerationObjectDownloadError, GenerationReopenControlPort,
         VerifiedGenerationObjectStreamDownloader,
     };
     use crate::generation_snapshot::{
-        digest_closed_workspace_streaming, seal_closed_workspace_streaming,
+        ClosedProfileEncryptedStream, digest_closed_workspace_streaming,
+        seal_closed_workspace_streaming,
     };
     use crate::local_profile::{
         ClosedSyncAdmission, DeliveryActivationGuard, LocalProfileError, MaterializationRoot,
@@ -200,8 +202,8 @@ mod windows {
     };
     use crate::shipping_control_plane::SyncEnrollmentPort;
     use crate::shipping_control_plane::{
-        ControlPlaneCoordinator, ControlPlaneEnrollment, SharedControlPlaneCoordinator,
-        ShippingControlPlaneError,
+        ClosedOwnershipObservation, ControlPlaneCoordinator, ControlPlaneEnrollment,
+        SharedControlPlaneCoordinator, ShippingControlPlaneError,
     };
     #[cfg(test)]
     use crate::shipping_control_plane::{MachineHttpMethod, MachineHttpPort, MachineHttpResponse};
@@ -218,9 +220,12 @@ mod windows {
     };
     use crate::windows_generation_get::WindowsSignedGenerationObjectGet;
     use crate::windows_generation_put::WindowsSignedGenerationObjectPut;
-    use application_ports::{ProfileCoordinatorPort, ProfileCoordinatorRuntimePort};
+    use crate::windows_reopen_handoff::{SaveReopenGate, pipe_name, request_reopen};
+    use application_ports::ProfileCoordinatorPort;
     #[cfg(test)]
     use bridge_domain::BridgePortError;
+    use control_plane_contract::coordinator_api::CoordinatorNativeActivityDto as NativeActivity;
+    use control_plane_contract::generation_initialization_api::InitialGenerationWriter;
     #[cfg(test)]
     use control_plane_contract::profile_generation_api::{
         BRIDGE_PROFILE_GENERATION_COMMIT_PATH_TEMPLATE,
@@ -235,7 +240,7 @@ mod windows {
     use std::env;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, mpsc};
+    use std::sync::{Arc, Mutex, mpsc};
     use std::thread;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -746,18 +751,110 @@ mod windows {
     /// A scoped helper for the existing one-shot Sync's long native-seal/R2-PUT path.
     /// It shares that Sync's coordinator cursor; it creates no second writer or
     /// persisted state. Dropping the scope joins the heartbeat before exit.
+    #[derive(Default)]
+    struct NativeActivityState {
+        phase: Option<NativeActivity>,
+        revision: u64,
+    }
+
+    /// The one existing lease owner reports native milestones. Updating a
+    /// milestone never waits for cloud I/O or becomes launch authority.
+    /// The existing renewal cadence carries the latest report; there is no
+    /// additional network traffic just for diagnostics.
+    #[derive(Clone, Default)]
+    struct NativeActivityReporter {
+        current: Arc<Mutex<NativeActivityState>>,
+    }
+
+    impl NativeActivityReporter {
+        fn set(&self, next: Option<NativeActivity>) {
+            if let Ok(mut current) = self.current.lock()
+                && current.phase != next
+            {
+                current.phase = next;
+                current.revision = current.revision.saturating_add(1);
+            }
+        }
+
+        fn activity(&self) -> Option<NativeActivity> {
+            self.current.lock().ok().and_then(|current| current.phase)
+        }
+
+        fn ready_callback(
+            &self,
+            opening: NativeActivity,
+            ready: NativeActivity,
+        ) -> crate::local_browser_open::NativeReadyObservation {
+            // An old stderr reader can outlive a closed driver pipe. Bind its
+            // one-shot Ready to the exact native attempt, even if a subsequent
+            // attempt has the same Reopening phase.
+            let revision = self.current.lock().ok().map(|current| current.revision);
+            let reporter = self.clone();
+            Box::new(move || {
+                if let Ok(mut current) = reporter.current.lock()
+                    && Some(current.revision) == revision
+                    && current.phase == Some(opening)
+                {
+                    current.phase = Some(ready);
+                    current.revision = current.revision.saturating_add(1);
+                }
+            })
+        }
+
+        fn closed(&self, result: &Result<(), crate::local_browser_open::LocalOpenError>) {
+            self.set(result.is_ok().then_some(NativeActivity::Saving));
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn native_activity_reports_verified_milestones_without_reopening_on_late_ready() {
+        let activity = NativeActivityReporter::default();
+        activity.set(Some(NativeActivity::Opening));
+        let ready = activity.ready_callback(NativeActivity::Opening, NativeActivity::BrowserOpen);
+        ready();
+        assert_eq!(activity.activity(), Some(NativeActivity::BrowserOpen));
+        activity.closed(&Ok(()));
+        assert_eq!(activity.activity(), Some(NativeActivity::Saving));
+        activity.set(Some(NativeActivity::Reopening));
+        let late = activity.ready_callback(
+            NativeActivity::Reopening,
+            NativeActivity::BrowserOpenDuringSave,
+        );
+        activity.closed(&Ok(()));
+        activity.set(Some(NativeActivity::Reopening));
+        late();
+        assert_eq!(activity.activity(), Some(NativeActivity::Reopening));
+        let ready = activity.ready_callback(
+            NativeActivity::Reopening,
+            NativeActivity::BrowserOpenDuringSave,
+        );
+        ready();
+        assert_eq!(
+            activity.activity(),
+            Some(NativeActivity::BrowserOpenDuringSave)
+        );
+        activity.closed(&Err(
+            crate::local_browser_open::LocalOpenError::BrowserNotClosedCleanly,
+        ));
+        assert_eq!(activity.activity(), None);
+    }
+
     struct RetainedSaveHeartbeat {
         stop: mpsc::Sender<()>,
+        activity: NativeActivityReporter,
         thread: Option<thread::JoinHandle<()>>,
         healthy: Arc<AtomicBool>,
     }
 
     impl RetainedSaveHeartbeat {
         fn start(
-            mut coordinator: SharedControlPlaneCoordinator<WindowsApplicationSessionHttp>,
+            coordinator: SharedControlPlaneCoordinator<WindowsApplicationSessionHttp>,
             lease: ProfileLease,
         ) -> Self {
             let (stop, receiver) = mpsc::channel();
+            let activity = NativeActivityReporter::default();
+            let reporter = activity.clone();
             let healthy = Arc::new(AtomicBool::new(true));
             let observed = Arc::clone(&healthy);
             let thread = thread::spawn(move || {
@@ -781,7 +878,8 @@ mod windows {
                     // The shared coordinator retains the same command and
                     // proves a replay against fresh DO state; no guessed
                     // authority or second sequence is ever minted.
-                    let acknowledged = match coordinator.heartbeat_lease(&lease) {
+                    let phase = reporter.activity();
+                    let acknowledged = match coordinator.renew_native_lease(&lease, phase) {
                         Ok(()) => true,
                         Err(
                             ShippingControlPlaneError::Transport
@@ -796,7 +894,7 @@ mod windows {
                                         timing.hard_expires_at_ms(),
                                         observed_at,
                                     )
-                            ) && coordinator.heartbeat_lease(&lease).is_ok()
+                            ) && coordinator.renew_native_lease(&lease, phase).is_ok()
                         }
                         Err(_) => false,
                     };
@@ -813,6 +911,7 @@ mod windows {
             });
             Self {
                 stop,
+                activity,
                 thread: Some(thread),
                 healthy,
             }
@@ -830,6 +929,252 @@ mod windows {
                 let _ = task.join();
             }
         }
+    }
+
+    /// One exact Coordinator cursor for a DRAFT or READY native session and
+    /// its final closed Save. Explicit recovery uses the same acquisition owner.
+    struct ProfileSessionLease {
+        coordinator: SharedControlPlaneCoordinator<WindowsApplicationSessionHttp>,
+        lease: ProfileLease,
+        heartbeat: Option<RetainedSaveHeartbeat>,
+        reopen_runtime: Option<(PathBuf, WindowsApplicationSessionHttp)>,
+        release_attempted: bool,
+    }
+
+    impl ProfileSessionLease {
+        fn acquire(
+            intent: &InitialProfileOpen,
+            device: &profile_platform_primitives::DeviceId,
+            generation: &GenerationId,
+            transport: &mut WindowsApplicationSessionHttp,
+        ) -> Result<Self, ClosedReadySyncError> {
+            let actor = profile_platform_primitives::ActorContext::new(
+                profile_platform_primitives::TenantScope::new(intent.tenant_id.clone()),
+                intent.actor_id.clone(),
+                profile_platform_primitives::CorrelationId::parse("corr_ready_profile_owner")
+                    .map_err(|_| ())?,
+            );
+            let claim = reauthorize_current_ready_generation(intent, &actor, device, transport)
+                .map_err(classify_prepare_refusal)?;
+            let mut enrollment = ControlPlaneEnrollment::new(transport.clone());
+            let enrolled = enrollment
+                .redeem_claim(&claim, device, now().map_err(|_| ())?)
+                .map_err(classify_control_plane_refusal)?;
+            if enrolled.actor().actor_id() != actor.actor_id()
+                || enrolled.actor().tenant_scope().tenant_id() != actor.tenant_scope().tenant_id()
+                || enrolled.profile_id() != &intent.profile_id
+                || enrolled.generation_id() != generation
+            {
+                return Err(ClosedReadySyncError::VersionConflict);
+            }
+            Self::claim(
+                intent,
+                enrolled.actor(),
+                device,
+                enrolled.launch_intent_id(),
+                transport,
+            )
+        }
+
+        fn acquire_draft(
+            intent: &InitialProfileOpen,
+            device: &profile_platform_primitives::DeviceId,
+            transport: &mut WindowsApplicationSessionHttp,
+        ) -> Result<Self, ClosedReadySyncError> {
+            let actor = profile_platform_primitives::ActorContext::new(
+                profile_platform_primitives::TenantScope::new(intent.tenant_id.clone()),
+                intent.actor_id.clone(),
+                profile_platform_primitives::CorrelationId::parse("corr_draft_profile_owner")
+                    .map_err(|_| ())?,
+            );
+            let launch = request_draft_open(intent, transport).map_err(classify_prepare_refusal)?;
+            Self::claim(intent, &actor, device, &launch, transport)
+        }
+
+        fn claim(
+            intent: &InitialProfileOpen,
+            actor: &profile_platform_primitives::ActorContext,
+            device: &profile_platform_primitives::DeviceId,
+            launch: &profile_platform_primitives::LaunchIntentId,
+            transport: &mut WindowsApplicationSessionHttp,
+        ) -> Result<Self, ClosedReadySyncError> {
+            let mut coordinator =
+                SharedControlPlaneCoordinator::new(ControlPlaneCoordinator::new(transport.clone()));
+            let lease = coordinator
+                .claim_launch_intent(actor, &intent.profile_id, device, launch)
+                .map_err(classify_control_plane_refusal)?;
+            let heartbeat = RetainedSaveHeartbeat::start(coordinator.clone(), lease.clone());
+            Ok(Self {
+                coordinator,
+                lease,
+                heartbeat: Some(heartbeat),
+                reopen_runtime: None,
+                release_attempted: false,
+            })
+        }
+
+        fn report_activity(&self, activity: NativeActivity) {
+            if let Some(heartbeat) = &self.heartbeat {
+                heartbeat.activity.set(Some(activity));
+            }
+        }
+
+        fn initial_writer(&self) -> InitialGenerationWriter {
+            InitialGenerationWriter {
+                session_id: self.lease.session_id().as_str().to_owned(),
+                epoch: self.lease.epoch(),
+                fencing_token: self.lease.fencing_token().as_str().to_owned(),
+            }
+        }
+
+        fn is_healthy(&self) -> bool {
+            confirmed_lease_window(
+                &self.coordinator,
+                self.heartbeat
+                    .as_ref()
+                    .is_some_and(RetainedSaveHeartbeat::is_healthy),
+            )
+        }
+
+        fn finish_without_browser_use(mut self) -> Result<(), ClosedReadySyncError> {
+            if !self.is_healthy() {
+                return Err(ClosedReadySyncError::Unconfirmed);
+            }
+            drop(self.heartbeat.take());
+            self.release_attempted = true;
+            self.coordinator
+                .close_without_browser_use(&self.lease)
+                .map_err(classify_control_plane_refusal)
+        }
+
+        fn finish(mut self, confirmed: bool) -> Result<(), ClosedReadySyncError> {
+            let confirmed = confirmed && self.is_healthy();
+            drop(self.heartbeat.take());
+            self.release_attempted = true;
+            if confirmed {
+                self.coordinator.close_confirmed_save(&self.lease)
+            } else {
+                self.coordinator.close_lease(&self.lease)
+            }
+            .map_err(classify_control_plane_refusal)?;
+            if confirmed {
+                Ok(())
+            } else {
+                Err(ClosedReadySyncError::Unconfirmed)
+            }
+        }
+    }
+
+    impl Drop for ProfileSessionLease {
+        fn drop(&mut self) {
+            drop(self.heartbeat.take());
+            if !self.release_attempted {
+                // A failed native launch/Save cannot prove a clean transfer.
+                // The DO retains uncertain ownership for original-device recovery.
+                let _ = self.coordinator.close_lease(&self.lease);
+            }
+        }
+    }
+
+    fn confirmed_lease_window(
+        coordinator: &SharedControlPlaneCoordinator<WindowsApplicationSessionHttp>,
+        heartbeat_healthy: bool,
+    ) -> bool {
+        heartbeat_healthy
+            && matches!(
+                (coordinator.runtime_timing(), now()),
+                (Ok(timing), Ok(observed_at))
+                    if safe_reconnect_writer_window(
+                        timing.idle_expires_at_ms(),
+                        timing.hard_expires_at_ms(),
+                        observed_at,
+                    )
+            )
+    }
+
+    /// The pipe carries only a new Open request to this exact live owner.
+    /// The same Coordinator cursor and native writer are reused.
+    fn start_reopen_gate(
+        intent: &InitialProfileOpen,
+        binding: &WindowsDeviceApplicationBinding,
+        root: &MaterializationRoot,
+        retained: Option<&ProfileSessionLease>,
+    ) -> SaveReopenGate {
+        let Some(scope) = retained else {
+            return SaveReopenGate::default();
+        };
+        let Some((runtime, transport)) = &scope.reopen_runtime else {
+            return SaveReopenGate::default();
+        };
+        let Some(heartbeat) = &scope.heartbeat else {
+            return SaveReopenGate::default();
+        };
+        let name = pipe_name(root, intent, binding.device_id());
+        let auth_coordinator = scope.coordinator.clone();
+        let auth_healthy = Arc::clone(&heartbeat.healthy);
+        let auth_root = root.clone();
+        let auth_intent = intent.clone();
+        let mut auth_transport = transport.clone();
+        let reopen_coordinator = scope.coordinator.clone();
+        let reopen_healthy = Arc::clone(&heartbeat.healthy);
+        let reopen_activity = heartbeat.activity.clone();
+        let reopen_root = root.clone();
+        let reopen_intent = intent.clone();
+        let runtime = runtime.clone();
+        let device = binding.device_id().clone();
+        SaveReopenGate::start(
+            name,
+            move || {
+                if !confirmed_lease_window(&auth_coordinator, auth_healthy.load(Ordering::Acquire))
+                {
+                    return None;
+                }
+                let authority = read_open_current(&auth_intent, &mut auth_transport).ok()?;
+                if matches!(
+                    &authority,
+                    OpenCurrentAuthority::Ready {
+                        device_authorized: false,
+                        ..
+                    }
+                ) {
+                    return None;
+                }
+                let workspace = auth_root
+                    .open_profile_current(&auth_intent.tenant_id, &auth_intent.profile_id)
+                    .ok()?;
+                if workspace.pending_sync().is_none()
+                    || !crate::local_browser_open::matches_open_current(&workspace, &authority)
+                {
+                    return None;
+                }
+                Some(authority)
+            },
+            move |authority| {
+                let coordinator = reopen_coordinator.clone();
+                let healthy = Arc::clone(&reopen_healthy);
+                reopen_activity.set(Some(NativeActivity::Reopening));
+                let before_launch: crate::local_browser_open::BeforeLaunch = Box::new(move || {
+                    if confirmed_lease_window(&coordinator, healthy.load(Ordering::Acquire)) {
+                        Ok(None)
+                    } else {
+                        Err(())
+                    }
+                });
+                crate::local_browser_open::open_with_before_launch_and_after_close(
+                    &reopen_root,
+                    &reopen_intent,
+                    &device,
+                    &runtime,
+                    Some(before_launch),
+                    Some(reopen_activity.ready_callback(
+                        NativeActivity::Reopening,
+                        NativeActivity::BrowserOpenDuringSave,
+                    )),
+                    Some(&authority),
+                    |result| reopen_activity.closed(&result),
+                )
+            },
+        )
     }
 
     struct ShippingConfig {
@@ -894,6 +1239,15 @@ mod windows {
         LeaseConflict,
         ServerRejected,
         VersionConflict,
+    }
+
+    fn closed_ready_error(error: ClosedReadySyncError) -> ShippingCompositionError {
+        match error {
+            ClosedReadySyncError::LeaseConflict => ShippingCompositionError::SyncLeaseConflict,
+            ClosedReadySyncError::ServerRejected => ShippingCompositionError::SyncServerRejected,
+            ClosedReadySyncError::Unconfirmed => ShippingCompositionError::SyncUnconfirmed,
+            ClosedReadySyncError::VersionConflict => ShippingCompositionError::SyncVersionConflict,
+        }
     }
 
     fn classify_prepare_refusal(
@@ -1043,6 +1397,7 @@ mod windows {
         origin: &str,
         base: &profile_platform_primitives::GenerationId,
         pending: &PendingSyncDescriptor,
+        retained: Option<&ProfileSessionLease>,
     ) -> Result<(), ClosedReadySyncError> {
         use crate::browser_execution::browser_writer_locks_absent;
         use crate::local_profile::BridgeWorkspaceLock;
@@ -1056,47 +1411,31 @@ mod windows {
         let application = WindowsDeviceApplication::from_system(origin.to_owned(), binding.clone())
             .map_err(|_| ClosedReadySyncError::Unconfirmed)?;
         let mut transport = application.transport();
-        let actor = profile_platform_primitives::ActorContext::new(
-            profile_platform_primitives::TenantScope::new(intent.tenant_id.clone()),
-            intent.actor_id.clone(),
-            profile_platform_primitives::CorrelationId::parse("corr_pending_ready_retry")
-                .map_err(|_| ClosedReadySyncError::Unconfirmed)?,
-        );
-        let claim = reauthorize_current_ready_generation(
-            intent,
-            &actor,
-            binding.device_id(),
-            &mut transport,
-        )
-        .map_err(classify_prepare_refusal)?;
-        let mut enrollment = ControlPlaneEnrollment::new(transport.clone());
-        let enrolled = enrollment
-            .redeem_claim(&claim, binding.device_id(), now().map_err(|_| ())?)
-            .map_err(classify_control_plane_refusal)?;
-        if enrolled.actor().actor_id() != actor.actor_id()
-            || enrolled.actor().tenant_scope().tenant_id() != actor.tenant_scope().tenant_id()
-            || enrolled.profile_id() != &intent.profile_id
-            || enrolled.generation_id() != base
-        {
-            return Err(ClosedReadySyncError::VersionConflict);
-        }
-        let mut coordinator =
-            SharedControlPlaneCoordinator::new(ControlPlaneCoordinator::new(transport.clone()));
-        let lease = coordinator
-            .claim_launch_intent(
-                enrolled.actor(),
-                &intent.profile_id,
+        let owned = if retained.is_none() {
+            Some(ProfileSessionLease::acquire(
+                intent,
                 binding.device_id(),
-                enrolled.launch_intent_id(),
-            )
-            .map_err(classify_control_plane_refusal)?;
+                base,
+                &mut transport,
+            )?)
+        } else {
+            None
+        };
+        let scope = retained
+            .or(owned.as_ref())
+            .ok_or(ClosedReadySyncError::Unconfirmed)?;
+        if !scope.is_healthy() {
+            return Err(ClosedReadySyncError::Unconfirmed);
+        }
+        let lease = &scope.lease;
+        let coordinator = &scope.coordinator;
         let outcome = (|| -> Result<(), ClosedReadySyncError> {
             if request_prepared_pending_retry_decision(
                 &intent.tenant_id,
                 &intent.profile_id,
                 base,
                 pending,
-                &lease,
+                lease,
                 &mut transport,
             )
             .map_err(|_| ClosedReadySyncError::Unconfirmed)?
@@ -1174,11 +1513,17 @@ mod windows {
             released?;
             Ok(())
         })();
-        let close = coordinator
-            .close_lease(&lease)
-            .map_err(|_| ClosedReadySyncError::Unconfirmed);
+        // The standalone recovery owner must confirm its UNCERTAIN release
+        // before any new claim. A browser-lifetime lease stays live for Save.
         outcome?;
-        close?;
+        if let Some(mut owned) = owned {
+            drop(owned.heartbeat.take());
+            owned.release_attempted = true;
+            owned
+                .coordinator
+                .close_lease(&owned.lease)
+                .map_err(classify_control_plane_refusal)?;
+        }
         eprintln!("BRIDGE_PENDING_RETRY_D1_NONAPPLIED_CONFIRMED;LOCAL_DIRTY_PRESERVED");
         Ok(())
     }
@@ -1252,7 +1597,9 @@ mod windows {
         root: &MaterializationRoot,
         origin: &str,
         allow_same_device_rebase: bool,
-    ) -> Result<(), ClosedReadySyncError> {
+        retained: Option<&ProfileSessionLease>,
+        reopen: &mut SaveReopenGate,
+    ) -> Result<ClosedSaveProgress, ClosedReadySyncError> {
         use crate::browser_execution::browser_writer_locks_absent;
         use crate::local_profile::BridgeWorkspaceLock;
         use std::fs;
@@ -1288,11 +1635,7 @@ mod windows {
                 let unlocked = guard.release().map_err(|_| ());
                 let unchanged = applied?;
                 unlocked?;
-                return if unchanged {
-                    Ok(())
-                } else {
-                    Err(ClosedReadySyncError::Unconfirmed)
-                };
+                return Ok(ClosedSaveProgress::from_unchanged(unchanged));
             }
             // Old CURRENT may be a stale read while the original candidate
             // is still committing: leave pending intact for exact replay.
@@ -1305,17 +1648,51 @@ mod windows {
             ) {
                 return Err(ClosedReadySyncError::VersionConflict);
             }
-            // A confirmed original CURRENT is not permission to retry:
-            // the signed PUT spool was lost at process exit. The existing
-            // D1 observer must prove that this exact candidate was not applied.
+            // CURRENT still equals the original base. The exact retained
+            // BPGC can be retried under the existing fenced Save authority.
             let base = workspace
                 .base_generation_id()
                 .ok_or(ClosedReadySyncError::VersionConflict)?;
             if current.generation_id() != base {
                 return Err(ClosedReadySyncError::VersionConflict);
             }
+            if let Some(encrypted) =
+                ClosedProfileEncryptedStream::open_retained(&workspace, &pending, Some(base))
+                    .map_err(|_| ClosedReadySyncError::Unconfirmed)?
+            {
+                let mut transport = reader_app.transport();
+                let owned = if retained.is_none() {
+                    Some(ProfileSessionLease::acquire(
+                        intent,
+                        binding.device_id(),
+                        base,
+                        &mut transport,
+                    )?)
+                } else {
+                    None
+                };
+                let scope = retained
+                    .or(owned.as_ref())
+                    .ok_or(ClosedReadySyncError::Unconfirmed)?;
+                let progress = publish_prepared_ready_snapshot(
+                    intent,
+                    root,
+                    base,
+                    &pending,
+                    &encrypted,
+                    scope,
+                    &mut transport,
+                    reopen,
+                )?;
+                if let Some(owned) = owned {
+                    owned.finish(progress == ClosedSaveProgress::CurrentConfirmed)?;
+                }
+                return Ok(progress);
+            }
+            // Legacy missing spool: the existing affirmative D1 decision is
+            // still required before retiring a nonapplied pending marker.
             clear_prepared_pending_after_proven_nonapplication(
-                intent, binding, root, origin, base, &pending,
+                intent, binding, root, origin, base, &pending, retained,
             )?;
             // Same READY Sync under the same ClosedSyncAdmission. No alternate
             // upload path, cloud generation guess or local byte replacement.
@@ -1325,6 +1702,8 @@ mod windows {
                 root,
                 origin,
                 allow_same_device_rebase,
+                retained,
+                reopen,
             );
         }
         let Some(base) = workspace.base_generation_id().cloned() else {
@@ -1362,6 +1741,7 @@ mod windows {
                 &mut control,
                 &mut downloader,
             )
+            .map(|()| ClosedSaveProgress::CurrentConfirmed)
             .map_err(|_| ClosedReadySyncError::Unconfirmed);
         };
         if fs::read(workspace.path().join(".local-unsynced")).map_err(|_| ())?
@@ -1461,6 +1841,7 @@ mod windows {
                 &mut read_only,
                 &mut downloader,
             )
+            .map(|()| ClosedSaveProgress::CurrentConfirmed)
             .map_err(|_| ClosedReadySyncError::Unconfirmed);
         }
         if current.generation_id() != &base {
@@ -1500,7 +1881,15 @@ mod windows {
             let mut rebased_intent = intent.clone();
             rebased_intent.status = InitialProfileStatus::Ready;
             rebased_intent.expected_version = next_version;
-            return sync_closed_ready_with_rebase(&rebased_intent, binding, root, origin, false);
+            return sync_closed_ready_with_rebase(
+                &rebased_intent,
+                binding,
+                root,
+                origin,
+                false,
+                retained,
+                reopen,
+            );
         }
         // If CURRENT is still our original base, no exact successor exists
         // to reconcile. Only then may the current CRM projection's version
@@ -1511,39 +1900,26 @@ mod windows {
 
         let admission_started = Instant::now();
         let mut transport = application.transport();
-        let actor = profile_platform_primitives::ActorContext::new(
-            profile_platform_primitives::TenantScope::new(intent.tenant_id.clone()),
-            intent.actor_id.clone(),
-            profile_platform_primitives::CorrelationId::parse("corr_closed_ready_sync")
-                .map_err(|_| ())?,
-        );
-        // Sync-only fresh Coordinator witness. Native Open uses no lease.
-        let claim = reauthorize_current_ready_generation(intent, &actor, device, &mut transport)
-            .map_err(classify_prepare_refusal)?;
-        let mut enrollment = ControlPlaneEnrollment::new(transport.clone());
-        let enrolled = enrollment
-            .redeem_claim(&claim, device, now().map_err(|_| ())?)
-            .map_err(classify_control_plane_refusal)?;
-        if enrolled.actor().actor_id() != actor.actor_id()
-            || enrolled.actor().tenant_scope().tenant_id() != actor.tenant_scope().tenant_id()
-            || enrolled.profile_id() != &intent.profile_id
-            || enrolled.generation_id() != &base
-        {
+        let owned = if retained.is_none() {
+            Some(ProfileSessionLease::acquire(
+                intent,
+                device,
+                &base,
+                &mut transport,
+            )?)
+        } else {
+            None
+        };
+        let scope = retained
+            .or(owned.as_ref())
+            .ok_or(ClosedReadySyncError::Unconfirmed)?;
+        if !scope.is_healthy() {
             return Err(ClosedReadySyncError::Unconfirmed);
         }
-        let mut coordinator =
-            SharedControlPlaneCoordinator::new(ControlPlaneCoordinator::new(transport.clone()));
-        let lease = coordinator
-            .claim_launch_intent(
-                enrolled.actor(),
-                &intent.profile_id,
-                device,
-                enrolled.launch_intent_id(),
-            )
-            .map_err(classify_control_plane_refusal)?;
-        let heartbeat = RetainedSaveHeartbeat::start(coordinator.clone(), lease.clone());
+        scope.report_activity(NativeActivity::Saving);
+        let coordinator = &scope.coordinator;
         report::record_generation_phase(Stage::SyncAdmission, admission_started);
-        let outcome = (|| {
+        let prepared = (|| {
             let material_started = Instant::now();
             let mut sealer = coordinator.clone();
             let material = sealer
@@ -1598,81 +1974,112 @@ mod windows {
             let (encrypted, pending) = encrypted?;
             unlock?;
             report::record_generation_phase(Stage::SyncContainerWrite, seal_started);
-            if !heartbeat.is_healthy() {
-                return Err(());
-            }
+            Ok::<_, ClosedReadySyncError>((encrypted, pending))
+        })()?;
+        let (encrypted, pending) = prepared;
+        let progress = publish_prepared_ready_snapshot(
+            intent,
+            root,
+            &base,
+            &pending,
+            &encrypted,
+            scope,
+            &mut transport,
+            reopen,
+        )?;
+        if let Some(owned) = owned {
+            owned.finish(progress == ClosedSaveProgress::CurrentConfirmed)?;
+        }
+        Ok(progress)
+    }
+
+    /// One exact publication/receipt owner for a freshly sealed or recovered
+    /// READY pending object. No native reads are required for an exact retry.
+    #[allow(clippy::too_many_arguments)]
+    fn publish_prepared_ready_snapshot(
+        intent: &InitialProfileOpen,
+        root: &MaterializationRoot,
+        base: &GenerationId,
+        pending: &PendingSyncDescriptor,
+        encrypted: &ClosedProfileEncryptedStream,
+        scope: &ProfileSessionLease,
+        transport: &mut WindowsApplicationSessionHttp,
+        reopen: &mut SaveReopenGate,
+    ) -> Result<ClosedSaveProgress, ClosedReadySyncError> {
+        use crate::browser_execution::browser_writer_locks_absent;
+        use crate::local_profile::BridgeWorkspaceLock;
+
+        if !scope.is_healthy() {
+            return Err(ClosedReadySyncError::Unconfirmed);
+        }
+        scope.report_activity(NativeActivity::Saving);
+        let candidate = pending.candidate_generation_id();
+        let lease = &scope.lease;
+        reopen.sealed();
+        let outcome = (|| {
             let publish_started = Instant::now();
             let mut upload = WindowsSignedGenerationObjectPut::from_system().map_err(|_| ())?;
             #[cfg(test)]
             let publication = publish_with_scoped_test_ack_loss(
                 intent,
                 root,
-                &base,
-                &candidate,
-                &encrypted,
-                &lease,
-                &mut transport,
+                base,
+                candidate,
+                encrypted,
+                lease,
+                transport,
                 &mut upload,
             );
             #[cfg(not(test))]
             let publication = publish_closed_streamed_successor(
                 &intent.tenant_id,
                 &intent.profile_id,
-                &base,
-                &candidate,
-                &encrypted,
-                &lease,
-                &mut transport,
+                base,
+                candidate,
+                encrypted,
+                lease,
+                transport,
                 &mut upload,
             );
             publication.map_err(|_| ())?;
             report::record_generation_phase(Stage::SyncPublish, publish_started);
             #[cfg(test)]
             test_only_abort_after_confirmed_commit(root, intent);
-            if !heartbeat.is_healthy() {
-                return Err(());
-            }
-            Ok((candidate.clone(), pending))
+            Ok::<(), ClosedReadySyncError>(())
         })();
-        drop(heartbeat);
-        if outcome.is_ok() {
-            coordinator.close_confirmed_save(&lease).map_err(|_| ())?;
-        } else {
-            let _ = coordinator.close_lease(&lease);
-        }
-        let (committed, pending) = outcome?;
-        if &committed != pending.candidate_generation_id() {
+        // No local receipt, retry or lease transfer can race the accepted
+        // native reopen. The network publication used only the sealed file.
+        reopen
+            .quiesce()
+            .map_err(|_| ClosedReadySyncError::Unconfirmed)?;
+        outcome?;
+        if !scope.is_healthy() {
             return Err(ClosedReadySyncError::Unconfirmed);
         }
 
-        // The exact encrypted descriptor was durably checkpointed before
-        // upload/Commit. Reconcile it without replacing a reopened profile.
         let active = root
             .open_profile_current(&intent.tenant_id, &intent.profile_id)
             .map_err(|_| ())?;
         let guard = BridgeWorkspaceLock::acquire_or_recover_interrupted(
             &active,
-            device,
+            lease.device_id(),
             now().map_err(|_| ())?.value(),
         )
         .map_err(|_| ())?;
         let applied = (|| {
-            if active.base_generation_id() != Some(&base)
+            if active.base_generation_id() != Some(base)
                 || active.profile_version() != intent.expected_version
-                || active.pending_sync() != Some(&pending)
+                || active.pending_sync() != Some(pending)
                 || !matches!(browser_writer_locks_absent(&active), Ok(true))
             {
                 return Err(());
             }
-            finish_pending_sync_under_writer(root, &active, &pending).map_err(|_| ())
+            finish_pending_sync_under_writer(root, &active, pending).map_err(|_| ())
         })();
         let unlocked = guard.release().map_err(|_| ());
         let unchanged = applied?;
         unlocked?;
-        if !unchanged {
-            return Err(ClosedReadySyncError::Unconfirmed);
-        }
-        Ok(())
+        Ok(ClosedSaveProgress::from_unchanged(unchanged))
     }
 
     /// The SAME post-close handler runs after normal Open and READY restore.
@@ -1682,22 +2089,12 @@ mod windows {
         binding: &WindowsDeviceApplicationBinding,
         root: &MaterializationRoot,
         origin: &str,
-    ) -> Result<(), ShippingCompositionError> {
+        retained: Option<&ProfileSessionLease>,
+        reopen: &mut SaveReopenGate,
+    ) -> Result<ClosedSaveProgress, ShippingCompositionError> {
         if intent.status == InitialProfileStatus::Ready {
-            sync_closed_ready_with_rebase(intent, binding, root, origin, true).map_err(|error| {
-                match error {
-                    ClosedReadySyncError::LeaseConflict => {
-                        ShippingCompositionError::SyncLeaseConflict
-                    }
-                    ClosedReadySyncError::ServerRejected => {
-                        ShippingCompositionError::SyncServerRejected
-                    }
-                    ClosedReadySyncError::Unconfirmed => ShippingCompositionError::SyncUnconfirmed,
-                    ClosedReadySyncError::VersionConflict => {
-                        ShippingCompositionError::SyncVersionConflict
-                    }
-                }
-            })
+            sync_closed_ready_with_rebase(intent, binding, root, origin, true, retained, reopen)
+                .map_err(closed_ready_error)
         } else {
             let application =
                 WindowsDeviceApplication::from_system(origin.to_owned(), binding.clone())
@@ -1711,15 +2108,70 @@ mod windows {
                 profile_platform_primitives::CorrelationId::parse("corr_local_draft_sync")
                     .map_err(|_| ShippingCompositionError::SyncUnconfirmed)?,
             );
-            match sync_closed_local_draft(
+            let owned = if retained.is_none() {
+                match read_open_current(intent, &mut transport)
+                    .map_err(|_| ShippingCompositionError::SyncUnconfirmed)?
+                {
+                    OpenCurrentAuthority::Draft { version }
+                        if version == intent.expected_version =>
+                    {
+                        Some(
+                            ProfileSessionLease::acquire_draft(
+                                intent,
+                                binding.device_id(),
+                                &mut transport,
+                            )
+                            .map_err(closed_ready_error)?,
+                        )
+                    }
+                    OpenCurrentAuthority::Ready { version, .. }
+                        if intent.expected_version.checked_add(1) == Some(version) =>
+                    {
+                        let mut proof = intent.clone();
+                        proof.status = InitialProfileStatus::Ready;
+                        proof.expected_version = version;
+                        return sync_closed_ready_with_rebase(
+                            &proof, binding, root, origin, false, None, reopen,
+                        )
+                        .map_err(closed_ready_error);
+                    }
+                    _ => return Err(ShippingCompositionError::SyncVersionConflict),
+                }
+            } else {
+                None
+            };
+            let scope = retained
+                .or(owned.as_ref())
+                .ok_or(ShippingCompositionError::SyncUnconfirmed)?;
+            if !scope.is_healthy() {
+                return Err(ShippingCompositionError::SyncUnconfirmed);
+            }
+            scope.report_activity(NativeActivity::Saving);
+            let initial = sync_closed_local_draft(
                 intent,
                 &actor,
                 binding.device_id(),
                 root,
+                &scope.initial_writer(),
                 &mut transport,
                 &mut uploader,
-            ) {
-                Ok(()) => Ok(()),
+                &mut |boundary| match boundary {
+                    ClosedSnapshotBoundary::Sealed => {
+                        reopen.sealed();
+                        Ok(())
+                    }
+                    ClosedSnapshotBoundary::PublicationFinished => reopen.quiesce().map_err(|_| {
+                        crate::generation_initialization::InitialProfileError::SavedRecovery
+                    }),
+                },
+            );
+            // A reopened browser without verified Close is terminal for
+            // automatic Save; never enter cloud recovery or retry in this case.
+            reopen
+                .quiesce()
+                .map_err(ShippingCompositionError::LocalOpen)?;
+            let outcome = match initial {
+                Ok(progress) => Ok(progress),
                 Err(error) => {
                     if error == crate::generation_initialization::InitialProfileError::LeaseConflict
                     {
@@ -1735,7 +2187,9 @@ mod windows {
                         .expected_version
                         .checked_add(1)
                         .ok_or(ShippingCompositionError::Initialization(error))?;
-                    sync_closed_ready_with_rebase(&proof, binding, root, origin, false).map_err(
+                    sync_closed_ready_with_rebase(
+                        &proof, binding, root, origin, false, Some(scope), reopen,
+                    ).map_err(
                         |recovery| match recovery {
                             ClosedReadySyncError::LeaseConflict => {
                                 ShippingCompositionError::SyncLeaseConflict
@@ -1758,7 +2212,14 @@ mod windows {
                         },
                     )
                 }
+            };
+            let progress = outcome?;
+            if let Some(owner) = owned {
+                owner
+                    .finish(progress == ClosedSaveProgress::CurrentConfirmed)
+                    .map_err(closed_ready_error)?;
             }
+            Ok(progress)
         }
     }
 
@@ -2228,6 +2689,121 @@ mod windows {
         Ok(())
     }
 
+    /// Called only by the existing exclusive closed-operation owner. Local
+    /// clean evidence is necessary but does not by itself prove cloud CURRENT
+    /// or permission to clear another machine's lease.
+    fn exact_clean_local_current(
+        root: &MaterializationRoot,
+        intent: &InitialProfileOpen,
+    ) -> Result<(GenerationId, u64), ShippingCompositionError> {
+        let workspace = root
+            .open_profile_current(&intent.tenant_id, &intent.profile_id)
+            .map_err(|_| ShippingCompositionError::SyncUnconfirmed)?;
+        if workspace.pending_sync().is_some()
+            || !matches!(
+                std::fs::symlink_metadata(workspace.path().join(".local-unsynced")),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            )
+            || !matches!(
+                crate::browser_execution::browser_writer_locks_absent(&workspace),
+                Ok(true)
+            )
+        {
+            return Err(ShippingCompositionError::SyncUnconfirmed);
+        }
+        let generation = workspace
+            .base_generation_id()
+            .cloned()
+            .ok_or(ShippingCompositionError::SyncUnconfirmed)?;
+        Ok((generation, workspace.profile_version()))
+    }
+
+    /// Recover clean ownership after process death without persisting a
+    /// fencing credential. The server's existing original-device recovery
+    /// claim is authoritative; a still-live owner is never displaced.
+    fn recover_clean_cloud_ownership(
+        intent: &InitialProfileOpen,
+        binding: &WindowsDeviceApplicationBinding,
+        root: &MaterializationRoot,
+        origin: &str,
+    ) -> Result<ClosedOwnershipObservation, ShippingCompositionError> {
+        let (generation, version) = exact_clean_local_current(root, intent)?;
+        let application = WindowsDeviceApplication::from_system(origin.to_owned(), binding.clone())
+            .map_err(|_| ShippingCompositionError::SyncUnconfirmed)?;
+        let mut transport = application.transport();
+        let authority = OpenCurrentAuthority::Ready {
+            generation: generation.clone(),
+            version,
+            device_authorized: true,
+        };
+        if read_open_current(intent, &mut transport)
+            .map_err(|_| ShippingCompositionError::SyncUnconfirmed)?
+            != authority
+        {
+            return Err(ShippingCompositionError::SyncVersionConflict);
+        }
+        let actor = profile_platform_primitives::ActorContext::new(
+            profile_platform_primitives::TenantScope::new(intent.tenant_id.clone()),
+            intent.actor_id.clone(),
+            profile_platform_primitives::CorrelationId::parse("corr_clean_owner_recovery")
+                .map_err(|_| ShippingCompositionError::Configuration)?,
+        );
+        let mut observer = ControlPlaneCoordinator::new(transport.clone());
+        let observed = observer
+            .observe_closed_ownership(&actor, &intent.profile_id)
+            .map_err(classify_control_plane_refusal)
+            .map_err(closed_ready_error)?;
+        if observed != ClosedOwnershipObservation::RecoveryRequired {
+            return Ok(observed);
+        }
+
+        let mut effective = intent.clone();
+        effective.status = InitialProfileStatus::Ready;
+        effective.expected_version = version;
+        let owner = match ProfileSessionLease::acquire(
+            &effective,
+            binding.device_id(),
+            &generation,
+            &mut transport,
+        ) {
+            Ok(owner) => owner,
+            Err(ClosedReadySyncError::LeaseConflict) => {
+                return Ok(ClosedOwnershipObservation::Blocked);
+            }
+            Err(error) => return Err(closed_ready_error(error)),
+        };
+        // Reconfirm both exact identities under the fresh recovered lease.
+        // No Firefox launch, R2 transfer, or generation mutation is needed.
+        if read_open_current(&effective, &mut transport)
+            .map_err(|_| ShippingCompositionError::SyncUnconfirmed)?
+            != authority
+            || exact_clean_local_current(root, &effective)? != (generation, version)
+        {
+            return Err(ShippingCompositionError::SyncVersionConflict);
+        }
+        owner
+            .finish_without_browser_use()
+            .map_err(closed_ready_error)?;
+        Ok(ClosedOwnershipObservation::Free)
+    }
+
+    fn observe_clean_cloud_ownership(
+        intent: &InitialProfileOpen,
+        binding: &WindowsDeviceApplicationBinding,
+        root: &MaterializationRoot,
+        origin: &str,
+    ) -> Result<ClosedOwnershipObservation, ShippingCompositionError> {
+        let workspace = root
+            .open_profile_current(&intent.tenant_id, &intent.profile_id)
+            .map_err(|_| ShippingCompositionError::SyncUnconfirmed)?;
+        let Some(_operation) = ClosedSyncAdmission::try_acquire(&workspace)
+            .map_err(|_| ShippingCompositionError::SyncUnconfirmed)?
+        else {
+            return Ok(ClosedOwnershipObservation::Blocked);
+        };
+        recover_clean_cloud_ownership(intent, binding, root, origin)
+    }
+
     pub(super) fn show_profile_save_status(
         intent: &InitialProfileOpen,
     ) -> Result<(), ShippingCompositionError> {
@@ -2238,14 +2814,28 @@ mod windows {
         if binding.tenant_id() != &intent.tenant_id || binding.actor_id() != &intent.actor_id {
             return Err(ShippingCompositionError::Configuration);
         }
-        let status = match MaterializationRoot::open_existing(&config.materialization_root) {
-            Ok(root) => observe_local_save(&root, intent)
-                .map_err(|_| ShippingCompositionError::SyncUnconfirmed)?,
-            Err(LocalProfileError::Io(std::io::ErrorKind::NotFound)) => {
-                ProfileSaveStatus::NoLocalCopy
-            }
-            Err(_) => return Err(ShippingCompositionError::SyncUnconfirmed),
-        };
+        let (status, ownership) =
+            match MaterializationRoot::open_existing(&config.materialization_root) {
+                Ok(root) => {
+                    let status = observe_local_save(&root, intent)
+                        .map_err(|_| ShippingCompositionError::SyncUnconfirmed)?;
+                    let ownership = if status == ProfileSaveStatus::CloudVersionConfirmed {
+                        Some(observe_clean_cloud_ownership(
+                            intent,
+                            &binding,
+                            &root,
+                            &config.control_plane_origin,
+                        ))
+                    } else {
+                        None
+                    };
+                    (status, ownership)
+                }
+                Err(LocalProfileError::Io(std::io::ErrorKind::NotFound)) => {
+                    (ProfileSaveStatus::NoLocalCopy, None)
+                }
+                Err(_) => return Err(ShippingCompositionError::SyncUnconfirmed),
+            };
         let message = match status {
             ProfileSaveStatus::NoLocalCopy => {
                 "No local copy of this profile was found on this computer."
@@ -2256,9 +2846,20 @@ mod windows {
             ProfileSaveStatus::Pending => {
                 "Changes remain on this computer. Saving them to the cloud has not been confirmed.\n\nRetry saving now?"
             }
-            ProfileSaveStatus::CloudVersionConfirmed => {
-                "There are no pending changes on this computer. The local version was confirmed in the cloud."
-            }
+            ProfileSaveStatus::CloudVersionConfirmed => match ownership {
+                Some(Ok(ClosedOwnershipObservation::Free)) => {
+                    "No pending local changes. The cloud copy matches and ownership was available at the last check."
+                }
+                Some(Ok(_)) => {
+                    "No pending local changes were found. Cloud ownership is busy or requires recovery."
+                }
+                Some(Err(ShippingCompositionError::SyncVersionConflict)) => {
+                    "No pending local changes were found. The local version does not match the confirmed cloud CURRENT; the next Open will check and refresh it."
+                }
+                _ => {
+                    "No pending local changes were found. The last cloud version is recorded, but current cloud status could not be confirmed."
+                }
+            },
             ProfileSaveStatus::NoCloudConfirmation => {
                 "There are no pending changes on this computer. A cloud copy has not been confirmed."
             }
@@ -2307,8 +2908,24 @@ mod windows {
             }
             Err(_) => return Err(ShippingCompositionError::SyncUnconfirmed),
         };
-        let confirmed =
-            run_closed_sync_with_admission(intent, &binding, &root, &config.control_plane_origin)?;
+        let confirmed = run_closed_sync_with_admission(
+            intent,
+            &binding,
+            &root,
+            &config.control_plane_origin,
+            None,
+            &mut SaveReopenGate::default(),
+        )?;
+        // A no-op closed recovery can still have an uncertain previous
+        // Release. Verify the existing cloud copy and recover only through
+        // the same original-device Coordinator owner, without a new Save.
+        if confirmed.is_none() && initial.base_generation_id().is_some() {
+            if recover_clean_cloud_ownership(intent, &binding, &root, &config.control_plane_origin)?
+                != ClosedOwnershipObservation::Free
+            {
+                return Err(ShippingCompositionError::SyncLeaseConflict);
+            }
+        }
         // The expensive optional cold GET must not hold the per-profile Sync
         // admission. The next Close can now commit without waiting for it.
         drop(sync_owner);
@@ -2334,6 +2951,8 @@ mod windows {
         binding: &WindowsDeviceApplicationBinding,
         root: &MaterializationRoot,
         origin: &str,
+        retained: Option<&ProfileSessionLease>,
+        reopen: &mut SaveReopenGate,
     ) -> Result<Option<(GenerationId, u64)>, ShippingCompositionError> {
         let mut retry_delay_seconds = 2_u64;
         let mut attempt = 0_u64;
@@ -2396,7 +3015,15 @@ mod windows {
                 effective.status = InitialProfileStatus::Ready;
                 effective.expected_version = workspace.profile_version();
             }
-            let outcome = sync_after_native_close(&effective, binding, root, origin);
+            if retained.is_some_and(|scope| !scope.is_healthy()) {
+                return Err(ShippingCompositionError::SyncUnconfirmed);
+            }
+            reopen.begin_attempt();
+            let outcome =
+                sync_after_native_close(&effective, binding, root, origin, retained, reopen);
+            reopen
+                .quiesce()
+                .map_err(ShippingCompositionError::LocalOpen)?;
             if matches!(outcome, Err(ShippingCompositionError::SyncLeaseConflict)) {
                 report::record_current(
                     Stage::RecoveryRequired,
@@ -2445,7 +3072,7 @@ mod windows {
                     0,
                 );
             }
-            if outcome.is_ok() {
+            if let Ok(progress) = outcome {
                 let latest = root
                     .open_profile_current(&intent.tenant_id, &intent.profile_id)
                     .map_err(|_| ShippingCompositionError::SyncUnconfirmed)?;
@@ -2458,6 +3085,28 @@ mod windows {
                     // Re-enter the clean branch to attempt independent,
                     // non-critical retirement admission exactly once.
                     saved_in_this_sync = true;
+                    continue;
+                }
+                if progress == ClosedSaveProgress::NewerLocalEdits {
+                    // Confirmed progress is not a failed network attempt.
+                    // The next Save must use the advanced base, without a
+                    // backoff or releasing the retained session authority.
+                    let advanced = latest.profile_version() > workspace.profile_version()
+                        || workspace.pending_sync().is_some_and(|pending| {
+                            latest.base_generation_id() == Some(pending.candidate_generation_id())
+                        });
+                    if !advanced
+                        || latest.base_generation_id().is_none()
+                        || latest.pending_sync().is_some()
+                        || std::fs::read(&dirty)
+                            .map_err(|_| ShippingCompositionError::SyncUnconfirmed)?
+                            != b"local-unsynced-v2"
+                    {
+                        return Err(ShippingCompositionError::SyncUnconfirmed);
+                    }
+                    saved_in_this_sync = true;
+                    attempt = 0;
+                    retry_delay_seconds = 2;
                     continue;
                 }
             }
@@ -2870,8 +3519,14 @@ mod windows {
     pub fn run_initial(
         intent: &crate::generation_initialization::InitialProfileOpen,
     ) -> Result<(), ShippingCompositionError> {
-        // The CRM web page already supplied the selected profile. Opening the
-        // browser is a local filesystem/process operation; Sync remains separate.
+        run_initial_attempt(intent, true)
+    }
+
+    fn run_initial_attempt(
+        intent: &crate::generation_initialization::InitialProfileOpen,
+        retry_after_release: bool,
+    ) -> Result<(), ShippingCompositionError> {
+        // The CRM URI selects a profile, not authoritative cloud bytes.
         if recover_delivery_before_open()? {
             return Ok(());
         }
@@ -2887,81 +3542,269 @@ mod windows {
         let root = MaterializationRoot::open_or_create(&config.materialization_root)
             .map_err(|_| ShippingCompositionError::Configuration)?;
 
-        // Cloud Save is admitted only by the post-Close callback below.
-        // Ordinary local Open never runs Sync before Camouhost launch.
-        let open_local = || {
-            crate::local_browser_open::open_with_before_launch_and_after_close(
-                &root,
-                intent,
-                binding.device_id(),
-                delivery.runtime_root(),
-                delivery_health_before_launch(delivery.pending_health_confirmation()),
-                |open_result| {
-                    // Firefox has already released its native writer.
-                    // Sync acquires a separate per-profile cloud admission;
-                    // this MUST NOT block a new local Open during offline or
-                    // slow network operations. A conflicting browser writer
-                    // prevents snapshot/seal or local receipt updates, and
-                    // the original .local-unsynced data survives unchanged.
-                    if native_close_admits_automatic_sync(&open_result) {
-                        if let Err(error) = run_closed_sync(intent) {
-                            eprintln!(
-                                "BRIDGE_CLOUD_SYNC_UNCONFIRMED;error={error:?};NEXT_SAFE_STEP=PRESERVE_LOCAL_BYTES"
-                            );
+        let mut effective = intent.clone();
+        let initial = match root.open_profile_current(&intent.tenant_id, &intent.profile_id) {
+            Ok(workspace) => Some(workspace),
+            Err(LocalProfileError::Io(std::io::ErrorKind::NotFound)) => None,
+            Err(_) => return Err(ShippingCompositionError::RestoreUnavailable),
+        };
+        // A live local owner may already be saving this profile. Route Open
+        // to that owner before doing Restore or obtaining another cloud lease.
+        if let Some(workspace) = &initial {
+            if ClosedSyncAdmission::try_acquire(workspace)
+                .map_err(|_| ShippingCompositionError::SyncUnconfirmed)?
+                .is_none()
+            {
+                if request_reopen(&pipe_name(&root, intent, binding.device_id())) {
+                    return Ok(());
+                }
+                let available = ClosedSyncAdmission::try_acquire(workspace)
+                    .map_err(|_| ShippingCompositionError::SyncUnconfirmed)?
+                    .is_some();
+                if available && retry_after_release {
+                    // The prior owner completed while this request was in
+                    // the pipe. Start once with fresh local and cloud CURRENT.
+                    return run_initial_attempt(intent, false);
+                }
+                return Err(ShippingCompositionError::LocalOpen(
+                    crate::local_browser_open::LocalOpenError::OperationInProgress,
+                ));
+            }
+        }
+        let application = WindowsDeviceApplication::from_system(
+            config.control_plane_origin.clone(),
+            binding.clone(),
+        )
+        .map_err(|_| ShippingCompositionError::RestoreUnavailable)?;
+        let mut transport = application.transport();
+        let authority = read_open_current(intent, &mut transport)
+            .map_err(|_| ShippingCompositionError::RestoreUnavailable)?;
+        let reusable = initial.as_ref().is_some_and(|workspace| {
+            crate::local_browser_open::matches_open_current(workspace, &authority)
+        });
+        match &authority {
+            OpenCurrentAuthority::Draft { version } => {
+                effective.status = InitialProfileStatus::Draft;
+                effective.expected_version = *version;
+                if initial.is_some() && !reusable {
+                    return Err(ShippingCompositionError::SyncVersionConflict);
+                }
+            }
+            OpenCurrentAuthority::Ready {
+                generation,
+                version,
+                device_authorized,
+            } => {
+                effective.status = InitialProfileStatus::Ready;
+                effective.expected_version = *version;
+                if !reusable || !device_authorized {
+                    let mut remote =
+                        ControlPlaneCoordinator::for_local_current_restore(application.transport());
+                    if reusable {
+                        // Only the existing exact-generation device admission may
+                        // authorize a newly bound machine. No R2 body is fetched.
+                        let capability = remote
+                            .download_capability(&intent.tenant_id, &intent.profile_id)
+                            .map_err(|_| ShippingCompositionError::RestoreUnavailable)?;
+                        if capability.generation_id() != generation {
+                            return Err(ShippingCompositionError::SyncVersionConflict);
+                        }
+                    } else {
+                        let reader = WindowsSignedGenerationObjectGet::from_system()
+                            .map_err(|_| ShippingCompositionError::RestoreUnavailable)?;
+                        let mut downloader = VerifiedGenerationObjectStreamDownloader::new(reader);
+                        let epoch = now()?.value();
+                        if let Some(workspace) = initial.as_ref() {
+                            if !crate::generation_snapshot::clean_current_refresh_eligible(
+                                workspace, generation, *version,
+                            ) {
+                                return Err(ShippingCompositionError::SyncVersionConflict);
+                            }
+                            refresh_authoritative_current(
+                                &root,
+                                &intent.tenant_id,
+                                &intent.profile_id,
+                                generation,
+                                *version,
+                                binding.device_id(),
+                                epoch,
+                                &mut remote,
+                                &mut downloader,
+                            )
+                            .map_err(|_| ShippingCompositionError::RestoreUnavailable)?;
+                        } else {
+                            let cold_evidence = ensure_authoritative_current_with_cold_evidence(
+                                &root,
+                                &intent.tenant_id,
+                                &intent.profile_id,
+                                generation,
+                                *version,
+                                binding.device_id(),
+                                epoch,
+                                &mut remote,
+                                &mut downloader,
+                            )
+                            .map_err(|_| ShippingCompositionError::RestoreUnavailable)?;
+                            if let Some((digest, prelude)) = cold_evidence {
+                                try_admit_retirement_after_cold_restore(
+                                    &effective,
+                                    &binding,
+                                    &config.control_plane_origin,
+                                    generation,
+                                    *version,
+                                    digest,
+                                    &prelude,
+                                );
+                            }
                         }
                     }
-                },
-            )
-        };
-        // Existing local CURRENT is opened locally. Only a missing READY
-        // workspace may cross the cloud Restore boundary; never Sync before Open.
-        let result = match open_local() {
-            Err(crate::local_browser_open::LocalOpenError::RestoreRequired) => {
-                // Only a missing READY local folder crosses the cloud boundary.
-                let device = binding.device_id().clone();
-                let application = WindowsDeviceApplication::from_system(
-                    config.control_plane_origin.clone(),
-                    binding.clone(),
-                )
-                .map_err(|_| ShippingCompositionError::RestoreUnavailable)?;
-                let mut remote =
-                    ControlPlaneCoordinator::for_local_current_restore(application.transport());
-                let selected = remote
-                    .download_capability(&intent.tenant_id, &intent.profile_id)
-                    .map_err(|_| ShippingCompositionError::RestoreUnavailable)?;
-                let reader = WindowsSignedGenerationObjectGet::from_system()
-                    .map_err(|_| ShippingCompositionError::RestoreUnavailable)?;
-                let mut downloader = VerifiedGenerationObjectStreamDownloader::new(reader);
-                let epoch = now()?.value();
-                let cold_evidence = ensure_authoritative_current_with_cold_evidence(
-                    &root,
-                    &intent.tenant_id,
-                    &intent.profile_id,
-                    selected.generation_id(),
-                    intent.expected_version,
-                    &device,
-                    epoch,
-                    &mut remote,
-                    &mut downloader,
-                )
-                .map_err(|_| ShippingCompositionError::RestoreUnavailable)?;
-                if let Some((digest, prelude)) = cold_evidence {
-                    try_admit_retirement_after_cold_restore(
-                        intent,
-                        &binding,
-                        &config.control_plane_origin,
-                        selected.generation_id(),
-                        intent.expected_version,
-                        digest,
-                        &prelude,
-                    );
+                    // A concurrent remote Save may have advanced CURRENT during the GET.
+                    let observed = read_open_current(intent, &mut transport)
+                        .map_err(|_| ShippingCompositionError::RestoreUnavailable)?;
+                    if observed
+                        != (OpenCurrentAuthority::Ready {
+                            generation: generation.clone(),
+                            version: *version,
+                            device_authorized: true,
+                        })
+                    {
+                        return Err(ShippingCompositionError::SyncVersionConflict);
+                    }
                 }
-                // Re-enter the same local Open with the same runtime and owners.
-                open_local()
             }
-            result => result,
+        }
+        let workspace = crate::local_browser_open::prepare_local_workspace(&root, &effective)
+            .map_err(ShippingCompositionError::LocalOpen)?;
+        let operation = match ClosedSyncAdmission::try_acquire(&workspace)
+            .map_err(|_| ShippingCompositionError::SyncUnconfirmed)?
+        {
+            Some(operation) => operation,
+            None => {
+                if request_reopen(&pipe_name(&root, intent, binding.device_id())) {
+                    return Ok(());
+                }
+                let available = ClosedSyncAdmission::try_acquire(&workspace)
+                    .map_err(|_| ShippingCompositionError::SyncUnconfirmed)?
+                    .is_some();
+                if available && retry_after_release {
+                    return run_initial_attempt(intent, false);
+                }
+                return Err(ShippingCompositionError::LocalOpen(
+                    crate::local_browser_open::LocalOpenError::OperationInProgress,
+                ));
+            }
         };
-        result.map_err(ShippingCompositionError::LocalOpen)
+        let mut retained = match &authority {
+            OpenCurrentAuthority::Ready {
+                generation,
+                version,
+                ..
+            } => {
+                let owner = ProfileSessionLease::acquire(
+                    &effective,
+                    binding.device_id(),
+                    generation,
+                    &mut transport,
+                )
+                .map_err(closed_ready_error)?;
+                // Claim and metadata read are separate effects; compare again
+                // with the exact generation now protected by the live lease.
+                let observed = read_open_current(intent, &mut transport)
+                    .map_err(|_| ShippingCompositionError::RestoreUnavailable)?;
+                if observed
+                    != (OpenCurrentAuthority::Ready {
+                        generation: generation.clone(),
+                        version: *version,
+                        device_authorized: true,
+                    })
+                    || !owner.is_healthy()
+                {
+                    return Err(ShippingCompositionError::SyncVersionConflict);
+                }
+                Some(owner)
+            }
+            OpenCurrentAuthority::Draft { version } => {
+                let owner = ProfileSessionLease::acquire_draft(
+                    &effective,
+                    binding.device_id(),
+                    &mut transport,
+                )
+                .map_err(closed_ready_error)?;
+                let observed = read_open_current(intent, &mut transport)
+                    .map_err(|_| ShippingCompositionError::RestoreUnavailable)?;
+                if observed != (OpenCurrentAuthority::Draft { version: *version })
+                    || !owner.is_healthy()
+                {
+                    return Err(ShippingCompositionError::SyncVersionConflict);
+                }
+                Some(owner)
+            }
+        };
+        if let Some(owner) = retained.as_mut() {
+            owner.reopen_runtime = Some((delivery.runtime_root().to_path_buf(), transport.clone()));
+        }
+        let activity = retained
+            .as_ref()
+            .and_then(|owner| owner.heartbeat.as_ref())
+            .map(|heartbeat| heartbeat.activity.clone());
+        if let Some(activity) = &activity {
+            activity.set(Some(NativeActivity::Opening));
+        }
+        let mut saved = None;
+        let mut reopen = SaveReopenGate::default();
+        let result = crate::local_browser_open::open_with_before_launch_and_after_close(
+            &root,
+            &effective,
+            binding.device_id(),
+            delivery.runtime_root(),
+            delivery_health_before_launch(delivery.pending_health_confirmation()),
+            activity.as_ref().map(|activity| {
+                activity.ready_callback(NativeActivity::Opening, NativeActivity::BrowserOpen)
+            }),
+            Some(&authority),
+            |open_result| {
+                if let Some(activity) = &activity {
+                    activity.closed(&open_result);
+                }
+                // The native writer has been released. Only the existing closed
+                // Sync owner may publish and confirm a new cloud generation.
+                if native_close_admits_automatic_sync(&open_result) {
+                    reopen = start_reopen_gate(&effective, &binding, &root, retained.as_ref());
+                    saved = Some(run_closed_sync_with_admission(
+                        &effective,
+                        &binding,
+                        &root,
+                        &config.control_plane_origin,
+                        retained.as_ref(),
+                        &mut reopen,
+                    ));
+                }
+            },
+        );
+        result.map_err(ShippingCompositionError::LocalOpen)?;
+        let confirmed = saved.ok_or(ShippingCompositionError::SyncUnconfirmed)??;
+        if let Some(owner) = retained {
+            owner
+                .finish(confirmed.is_some())
+                .map_err(closed_ready_error)?;
+        }
+        drop(operation);
+        // Only now may a waiting pipe client retry normal Open against a
+        // freshly read CURRENT. There is no second owner or timed pause.
+        reopen
+            .finish()
+            .map_err(ShippingCompositionError::LocalOpen)?;
+        if let Some((generation, version)) = confirmed {
+            try_admit_retirement_after_confirmed_save(
+                &effective,
+                &binding,
+                &root,
+                &config.control_plane_origin,
+                &generation,
+                version,
+            );
+        }
+        Ok(())
     }
 
     pub fn run_delivery_command(
@@ -3091,7 +3934,7 @@ mod windows {
     #[cfg(test)]
     mod physical_staging_closed_sync {
         use super::{
-            ClosedSyncAdmission, MaterializationRoot, READY_SYNC_SNAPSHOT_STARTS,
+            ClosedSyncAdmission, MaterializationRoot, READY_SYNC_SNAPSHOT_STARTS, SaveReopenGate,
             TestLostCommitAckArm, WindowsDeviceApplicationBinding,
             pending_descriptor_matches_current, run_closed_sync_with_admission,
         };
@@ -3219,8 +4062,14 @@ mod windows {
             // Intentionally no D1/R2 route: refusal on local loopback. The
             // exact production Sync owner, retry and local checkpoint remain.
             eprintln!("R13_SCOPED_NETWORK_REFUSAL_STARTED");
-            let result =
-                run_closed_sync_with_admission(&intent, &binding, &root, "https://127.0.0.1:1");
+            let result = run_closed_sync_with_admission(
+                &intent,
+                &binding,
+                &root,
+                "https://127.0.0.1:1",
+                None,
+                &mut SaveReopenGate::default(),
+            );
             assert!(
                 matches!(
                     result,
@@ -3306,6 +4155,8 @@ mod windows {
                 &binding,
                 &root,
                 "https://staging.alegria.by",
+                None,
+                &mut SaveReopenGate::default(),
             )?
             .ok_or("dirty closed STAGING test did not confirm a new Save")?;
             let after = root.open_profile_current(binding.tenant_id(), &profile_id)?;
@@ -3667,7 +4518,14 @@ mod windows {
             let _sync_owner = ClosedSyncAdmission::try_acquire(&before)?
                 .ok_or("another Sync already owns the K1 fixture")?;
             let ack = TestLostCommitAckArm::arm(&root, &intent)?;
-            run_closed_sync_with_admission(&intent, &binding, &root, "https://staging.alegria.by")?;
+            run_closed_sync_with_admission(
+                &intent,
+                &binding,
+                &root,
+                "https://staging.alegria.by",
+                None,
+                &mut SaveReopenGate::default(),
+            )?;
             assert!(
                 ack.proved(),
                 "real signed 2xx Commit ACK was not masked exactly once"
@@ -3712,7 +4570,14 @@ mod windows {
             // same held admission. It must be a no-op, not a second Commit or
             // candidate generation. Re-read D1 rather than trusting the
             // earlier response, and re-open the local persisted marker.
-            run_closed_sync_with_admission(&intent, &binding, &root, "https://staging.alegria.by")?;
+            run_closed_sync_with_admission(
+                &intent,
+                &binding,
+                &root,
+                "https://staging.alegria.by",
+                None,
+                &mut SaveReopenGate::default(),
+            )?;
             let still_current = read_only.download_capability(binding.tenant_id(), &profile_id)?;
             let still_local = root.open_profile_current(binding.tenant_id(), &profile_id)?;
             assert_eq!(
@@ -3815,7 +4680,14 @@ mod windows {
                 expected_version: version,
                 status: InitialProfileStatus::Ready,
             };
-            run_closed_sync_with_admission(&intent, &binding, &root, "https://staging.alegria.by")?;
+            run_closed_sync_with_admission(
+                &intent,
+                &binding,
+                &root,
+                "https://staging.alegria.by",
+                None,
+                &mut SaveReopenGate::default(),
+            )?;
             let after = root.open_profile_current(binding.tenant_id(), &profile_id)?;
             assert_eq!(after.profile_version(), version + 1);
             assert_eq!(after.base_generation_id(), Some(current.generation_id()));

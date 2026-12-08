@@ -10,6 +10,7 @@ export function ProfileObservationStatus({ observation, compact = false }: { obs
       {!compact && <small>Last checked: {observation.lastCheckedAt === null
         ? '—' : new Date(observation.lastCheckedAt).toLocaleTimeString()}</small>
       }
+      {observation.ownershipLabel && <small>{observation.ownershipLabel}</small>}
       {observation.feedback && <small role="status">{observation.feedback}</small>}
       {!compact && observation.requiresDiagnostics && (
         <button type="button" className="secondary" onClick={invokeProfileBridgeDiagnostics}>Copy diagnostics</button>

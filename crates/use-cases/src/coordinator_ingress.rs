@@ -2,6 +2,8 @@ use application_ports::coordinator_ingress::{
     CoordinatorIngressApplicationPort, CoordinatorIngressClockPort, CoordinatorIngressPortError,
     CoordinatorIngressPortErrorClass, CoordinatorProfileAccess, CoordinatorRuntimeResult,
 };
+use application_ports::generation_initialization::InitialGenerationApplicationPort;
+use application_ports::profiles::ProfileStatus;
 use core::fmt;
 use identity_access_domain::MembershipRole;
 use profile_platform_primitives::{
@@ -9,7 +11,7 @@ use profile_platform_primitives::{
     ProfileId, SessionId, UnixMillis,
 };
 use session_domain::coordinator::{
-    CoordinatorCommand, CoordinatorCommandEnvelope, ReleaseDisposition,
+    CoordinatorCommand, CoordinatorCommandEnvelope, NativeProfileActivity, ReleaseDisposition,
 };
 
 const MIN_INTENT_TTL_MS: u64 = 1_000;
@@ -109,6 +111,7 @@ pub enum CoordinatorCommandInput {
         session_id: SessionId,
         epoch: u64,
         fencing_token: FencingToken,
+        native_activity: Option<NativeProfileActivity>,
     },
     Release {
         session_id: SessionId,
@@ -126,12 +129,76 @@ pub async fn prepare_coordinator_ingress<P: CoordinatorIngressApplicationPort>(
     profile_id: &ProfileId,
     port: &P,
 ) -> Result<CoordinatorIngressAccess, CoordinatorIngressOperationError> {
+    prepare_visible_coordinator_ingress(actor, role, profile_id, port, false).await
+}
+
+/// A visible DRAFT can have a live native owner before its first Commit.
+/// Only the read surface is extended; human mutation admission is unchanged.
+pub async fn prepare_coordinator_snapshot_ingress<P: CoordinatorIngressApplicationPort>(
+    actor: &ActorContext,
+    role: MembershipRole,
+    profile_id: &ProfileId,
+    port: &P,
+) -> Result<CoordinatorIngressAccess, CoordinatorIngressOperationError> {
+    prepare_visible_coordinator_ingress(actor, role, profile_id, port, true).await
+}
+
+async fn prepare_visible_coordinator_ingress<P: CoordinatorIngressApplicationPort>(
+    actor: &ActorContext,
+    role: MembershipRole,
+    profile_id: &ProfileId,
+    port: &P,
+    allow_draft_snapshot: bool,
+) -> Result<CoordinatorIngressAccess, CoordinatorIngressOperationError> {
     let profile = port
         .find_visible_profile(actor, role, profile_id)
         .await
         .map_err(map_port_error)?
         .ok_or(CoordinatorIngressOperationError::NotFound)?;
-    require_coordinatable(&profile)?;
+    if !(allow_draft_snapshot && profile.status() == "DRAFT" && !profile.has_active_generation()) {
+        require_coordinatable(&profile)?;
+    }
+    Ok(CoordinatorIngressAccess {
+        profile_id: profile_id.clone(),
+    })
+}
+
+/// Machine Open/Close ownership includes a DRAFT with no generation yet.
+/// The human mutation surface retains its existing READY-only policy.
+pub async fn prepare_machine_coordinator_ingress<P: InitialGenerationApplicationPort>(
+    actor: &ActorContext,
+    role: MembershipRole,
+    profile_id: &ProfileId,
+    port: &P,
+) -> Result<CoordinatorIngressAccess, CoordinatorIngressOperationError> {
+    use crate::generations::GenerationOperationError as E;
+    let context = crate::generation_initialization::authorize_initial_generation_access(
+        actor, role, profile_id, port,
+    )
+    .await
+    .map_err(|error| match error {
+        E::NotFound => CoordinatorIngressOperationError::NotFound,
+        E::InvalidRequest => CoordinatorIngressOperationError::InvalidRequest,
+        E::VersionConflict | E::InvalidState | E::Conflict => {
+            CoordinatorIngressOperationError::Conflict
+        }
+        E::IntegrityFailure => CoordinatorIngressOperationError::IntegrityFailure,
+        E::InternalFailure => CoordinatorIngressOperationError::InternalFailure,
+        E::DependencyUnavailable => CoordinatorIngressOperationError::DependencyUnavailable,
+    })?;
+    if !matches!(
+        (context.status, context.active_generation_id.is_some()),
+        (ProfileStatus::Draft, false)
+            | (
+                ProfileStatus::Ready
+                    | ProfileStatus::InUse
+                    | ProfileStatus::DirtyLocal
+                    | ProfileStatus::Syncing,
+                true,
+            )
+    ) {
+        return Err(CoordinatorIngressOperationError::Conflict);
+    }
     Ok(CoordinatorIngressAccess {
         profile_id: profile_id.clone(),
     })
@@ -275,11 +342,13 @@ fn build_envelope<P: CoordinatorIngressApplicationPort, C: CoordinatorIngressClo
             session_id,
             epoch,
             fencing_token,
+            native_activity,
         } => CoordinatorCommand::RenewLease {
             session_id,
             epoch,
             fencing_token,
             now,
+            native_activity,
         },
         CoordinatorCommandInput::Release {
             session_id,

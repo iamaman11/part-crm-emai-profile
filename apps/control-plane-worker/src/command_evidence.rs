@@ -34,6 +34,37 @@ pub fn from_profile_initialization<T: Serialize>(
     payload: &T,
     launch: bool,
 ) -> Result<CommandExecutionEvidence> {
+    profile_initialization_evidence(
+        actor,
+        generation_id,
+        fingerprint_typed_request(request, payload)?,
+        launch,
+    )
+}
+
+/// The exact logical initial Commit is replayed by the Coordinator alarm
+/// without an incoming HTTP request or a fresh client lease. The normalized
+/// operation fingerprint is independent of the transient transport and fence.
+pub(crate) fn from_reserved_initial_commit<T: Serialize>(
+    actor: &ActorContext,
+    generation_id: &profile_platform_primitives::GenerationId,
+    payload: &T,
+) -> Result<CommandExecutionEvidence> {
+    let path = cloudflare_adapters::profile_generation_successor_runtime::INITIAL_COMMIT_PATH;
+    profile_initialization_evidence(
+        actor,
+        generation_id,
+        fingerprint_typed_parts("POST", path, payload)?,
+        false,
+    )
+}
+
+fn profile_initialization_evidence(
+    actor: &ActorContext,
+    generation_id: &profile_platform_primitives::GenerationId,
+    fingerprint: PayloadFingerprint,
+    launch: bool,
+) -> Result<CommandExecutionEvidence> {
     let material = format!(
         "profile-initialization-v1\n{}\n{}\n{}\n{launch}",
         actor.tenant_scope().tenant_id().as_str(),
@@ -42,7 +73,7 @@ pub fn from_profile_initialization<T: Serialize>(
     );
     let key = IdempotencyKey::parse(format!("initial_{}", hex_digest(material.as_bytes())))
         .map_err(|error| Error::RustError(error.to_string()))?;
-    evidence(actor, key, fingerprint_typed_request(request, payload)?)
+    evidence(actor, key, fingerprint)
 }
 
 #[allow(clippy::too_many_arguments)]

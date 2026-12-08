@@ -3,13 +3,13 @@ import { useState } from 'react';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { TenantProvider } from '../../app/TenantContext';
-import { dispatchBrowserProfileOpen, getProfile, listProfiles } from './api';
+import { dispatchBrowserProfileOpen, getCoordinator, getProfile, listProfiles } from './api';
 import type { ProfileListPageDto } from './api';
 import { ApiProblem } from '../../shared/api/openapi-runtime';
 import { ProfileDirectory, type ProfileDirectoryFilters } from './ProfileDirectory';
 import { reconcileObservedProfile } from './useProfileObservation';
 
-vi.mock('./api', () => ({ listProfiles: vi.fn(), getProfile: vi.fn(), dispatchBrowserProfileOpen: vi.fn() }));
+vi.mock('./api', () => ({ listProfiles: vi.fn(), getProfile: vi.fn(), getCoordinator: vi.fn(), dispatchBrowserProfileOpen: vi.fn() }));
 
 const mockedListProfiles = vi.mocked(listProfiles);
 const mockedGetProfile = vi.mocked(getProfile);
@@ -382,6 +382,17 @@ describe('ProfileDirectory tenant bootstrap boundary', () => {
     mockedGetProfile.mockResolvedValue({
       profileId: 'profile_first_cloud', displayName: 'Fresh browser', status: 'READY', version: 2,
       metadataVersion: 1, linkedClientId: null, activeGenerationId: 'generation_first_cloud', canOperate: true,
+    });
+    vi.mocked(getCoordinator).mockResolvedValue({
+      outcome: 'snapshot', version: 3, sequence: 2, replayed: false,
+      fencing_token: null, epoch: null,
+      projection: {
+        tenant_id: 'tenant_01JAUTH', profile_id: 'profile_first_cloud', status: 'idle',
+        version: 3, sequence: 2, next_epoch: 2, active_session_id: null,
+        active_device_id: null, active_epoch: null, idle_expires_at_ms: null,
+        hard_expires_at_ms: null, drain_deadline_ms: null,
+        pending_launch_intent_id: null, pending_intent_expires_at_ms: null,
+      },
     });
     renderDirectory(async () => ({ tenants: [{
       tenantId: 'tenant_01JAUTH', displayName: 'Organization', actorId: 'actor_01JAUTH', role: 'MEMBER',

@@ -22,6 +22,12 @@ pub const BRIDGE_PROFILE_DELETE_READBACK_PATH_TEMPLATE: &str =
 /// generation before an intentional clean local READY copy eviction.
 pub const BRIDGE_PROFILE_LOCAL_COPY_READBACK_PATH_TEMPLATE: &str =
     "/bridge/v1/tenants/{tenantId}/profiles/{profileId}/local-copy-readback";
+/// Fresh machine-authorized profile state before native browser Open.
+pub const BRIDGE_PROFILE_OPEN_READBACK_PATH_TEMPLATE: &str =
+    "/bridge/v1/tenants/{tenantId}/profiles/{profileId}/open-readback";
+/// Machine-bound DRAFT launch intent in the existing Coordinator.
+pub const BRIDGE_PROFILE_DRAFT_OPEN_PATH_TEMPLATE: &str =
+    "/bridge/v1/tenants/{tenantId}/profiles/{profileId}/draft-open";
 pub const BRIDGE_PROFILE_GENERATION_UPLOAD_CAPABILITY_PATH_TEMPLATE: &str =
     "/bridge/v1/tenants/{tenantId}/profiles/{profileId}/generation-successor/upload-capability";
 pub const BRIDGE_PROFILE_GENERATION_COMMIT_PATH_TEMPLATE: &str =
@@ -179,6 +185,31 @@ pub struct BridgeReadyLocalCopyReadback {
     pub profile_id: String,
     pub profile_version: u64,
     pub generation_id: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BridgeProfileOpenReadback {
+    pub profile_id: String,
+    pub profile_version: u64,
+    pub status: ProfileStatusDto,
+    pub generation_id: Option<String>,
+    pub device_authorized: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BridgeDraftOpenRequest {
+    pub profile_version: u64,
+    pub attempt_id: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BridgeDraftOpenResponse {
+    pub profile_id: String,
+    pub profile_version: u64,
+    pub launch_intent_id: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

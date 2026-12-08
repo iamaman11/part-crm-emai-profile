@@ -1,3 +1,6 @@
+use crate::profile_generation_successor_ingress::initialization::{
+    commit_authority_digest, execute_fenced_initial_commit, failure as initial_generation_failure,
+};
 use application_ports::device_generation_commit::{
     DeviceGenerationCommitError, DeviceGenerationCommitErrorClass, DeviceGenerationCommitRequest,
 };
@@ -20,19 +23,21 @@ use cloudflare_adapters::profile_coordinator::{
     StoredCoordinatorDocument, StoredCoordinatorEnvelope, outcome_name,
 };
 use cloudflare_adapters::profile_generation_successor_runtime::{
-    PROFILE_GENERATION_SUCCESSOR_COMMIT_PATH, PROFILE_GENERATION_WRITER_AUTHORITY_PATH,
-    ProfileGenerationSuccessorInternalErrorClass, ProfileGenerationSuccessorInternalErrorResponse,
-    ProfileGenerationSuccessorInternalOutcome, ProfileGenerationSuccessorInternalRequest,
-    ProfileGenerationSuccessorInternalResponse, ProfileGenerationWriterAuthorityInternalRequest,
+    INITIAL_COMMIT_PATH, InitialCommitInternalRequest, PROFILE_GENERATION_SUCCESSOR_COMMIT_PATH,
+    PROFILE_GENERATION_WRITER_AUTHORITY_PATH, ProfileGenerationSuccessorInternalErrorClass,
+    ProfileGenerationSuccessorInternalErrorResponse, ProfileGenerationSuccessorInternalOutcome,
+    ProfileGenerationSuccessorInternalRequest, ProfileGenerationSuccessorInternalResponse,
+    ProfileGenerationWriterAuthorityInternalRequest,
     ProfileGenerationWriterAuthorityInternalResponse,
 };
 use control_plane_contract::D1_CATALOG_BINDING;
 use profile_platform_primitives::{
-    DeviceId, FencingToken, ProfileId, SessionId, TenantId, UnixMillis,
+    ActorId, DeviceId, FencingToken, ProfileId, SessionId, TenantId, UnixMillis,
 };
 use serde::{Deserialize, Serialize};
 use session_domain::coordinator::{
-    CoordinatorConfig, CoordinatorOutcome, CoordinatorStatus, ProfileCoordinatorState,
+    CoordinatorCommand, CoordinatorConfig, CoordinatorOutcome, CoordinatorStatus,
+    ProfileCoordinatorState,
 };
 use worker::{
     Date, DateInit, DurableObject, Env, Error, Method, Request, Response, Result, ScheduledTime,
@@ -70,12 +75,24 @@ impl DurableObject for ProfileCoordinator {
             (Method::Post, PROFILE_GENERATION_SUCCESSOR_COMMIT_PATH) => {
                 self.profile_generation_successor(&mut request).await
             }
+            (Method::Post, INITIAL_COMMIT_PATH) => {
+                self.profile_initial_generation_commit(&mut request).await
+            }
             _ => Response::error("Not Found", 404),
         }
     }
 
     async fn alarm(&self) -> Result<Response> {
-        if self.load_generation_commit_gate().await?.is_some() {
+        if let Some(gate) = self.load_generation_commit_gate().await? {
+            if let Some(initial) = gate.initial_commit {
+                let response = self.apply_initial_generation_commit(initial).await?;
+                // Retain the exact reservation after any uncertain or
+                // inconsistent result. Never synthesize a fresh generation.
+                if self.load_generation_commit_gate().await?.is_some() {
+                    schedule_gate_retry_alarm(&self.state).await?;
+                }
+                return Ok(response);
+            }
             schedule_gate_retry_alarm(&self.state).await?;
             return Response::ok("generation commit reserved");
         }
@@ -115,18 +132,48 @@ impl ProfileCoordinator {
         let tenant_id = TenantId::parse(body.tenant_id).map_err(identifier_error)?;
         let profile_id = ProfileId::parse(body.profile_id).map_err(identifier_error)?;
         let document = self.load_document(&tenant_id, &profile_id).await?;
-        let projection = document.projection().map_err(adapter_error)?;
+        let mut projection = document.projection().map_err(adapter_error)?;
+        // An alarm may be delayed by a reserved Commit. Never present an
+        // expired native report as evidence of a currently open browser.
+        let now = Date::now().as_millis();
+        if projection
+            .idle_expires_at_ms
+            .is_none_or(|deadline| deadline <= now)
+            || projection
+                .hard_expires_at_ms
+                .is_none_or(|deadline| deadline <= now)
+            || projection
+                .drain_deadline_ms
+                .is_some_and(|deadline| deadline <= now)
+        {
+            projection.native_activity = None;
+        }
         Response::from_json(&CoordinatorObjectResponse::from_snapshot(projection))
     }
 
     async fn command(&self, request: &mut Request) -> Result<Response> {
-        if self.load_generation_commit_gate().await?.is_some() {
-            return coordinator_busy();
-        }
         let body = request.json::<CoordinatorInternalCommandOwned>().await?;
         let tenant_id = TenantId::parse(body.tenant_id).map_err(identifier_error)?;
         let profile_id = ProfileId::parse(body.profile_id).map_err(identifier_error)?;
         let mut document = self.load_document(&tenant_id, &profile_id).await?;
+        let gate = self.load_generation_commit_gate().await?;
+        if let Some(gate) = &gate {
+            let envelope = body.envelope.to_domain().map_err(adapter_error)?;
+            let coordinator = document.replay().map_err(adapter_error)?;
+            if !gate.allows_initial_renewal(&coordinator, envelope.command()) {
+                return coordinator_busy();
+            }
+        }
+        if let Some(binding) = body.machine_release {
+            let actor = ActorId::parse(binding.actor_id).map_err(identifier_error)?;
+            let device = DeviceId::parse(binding.device_id).map_err(identifier_error)?;
+            let command = body.envelope.to_domain().map_err(adapter_error)?;
+            match command.command() {
+                CoordinatorCommand::Release { session_id, .. }
+                    if document.last_claim_session_matches(&actor, &device, session_id) => {}
+                _ => return Response::error("Not Found", 404),
+            }
+        }
         let applied = match document.apply(body.envelope) {
             Ok(value) => value,
             Err(error) => return coordinator_conflict(error),
@@ -134,7 +181,11 @@ impl ProfileCoordinator {
         if applied.appended() {
             self.state.storage().put(STORAGE_KEY, &document).await?;
         }
-        schedule_alarm(&self.state, applied.next_alarm_at()).await?;
+        // Renewal of the already-reserved initial writer must not replace
+        // the recovery alarm. Completion restores the latest lease deadline.
+        if gate.is_none() {
+            schedule_alarm(&self.state, applied.next_alarm_at()).await?;
+        }
         Response::from_json(&CoordinatorObjectResponse::from_applied(&applied))
     }
 
@@ -276,6 +327,146 @@ impl ProfileCoordinator {
             coordinator_version: coordinator.version().value(),
             coordinator_sequence: coordinator.last_sequence(),
         })
+    }
+
+    async fn profile_initial_generation_commit(&self, request: &mut Request) -> Result<Response> {
+        let internal = request.json::<InitialCommitInternalRequest>().await?;
+        self.apply_initial_generation_commit(internal).await
+    }
+
+    async fn apply_initial_generation_commit(
+        &self,
+        internal: InitialCommitInternalRequest,
+    ) -> Result<Response> {
+        use use_cases::generations::GenerationOperationError as E;
+        let (actor, authority, command) = match internal.clone().into_domain() {
+            Ok(value) => value,
+            Err(_) => return Response::error("Invalid initial commit", 400),
+        };
+        let digest = commit_authority_digest(&actor, &authority, &command)?;
+        let existing_gate = self.load_generation_commit_gate().await?;
+        let observed_at = existing_gate.as_ref().map_or_else(
+            || UnixMillis::new(Date::now().as_millis()),
+            |gate| UnixMillis::new(gate.authorized_at_ms),
+        );
+        let tenant_id = actor.tenant_scope().tenant_id().clone();
+        let document = self
+            .load_document(&tenant_id, authority.profile_id())
+            .await?;
+        let coordinator = document.replay().map_err(adapter_error)?;
+        let provenance = document
+            .active_claim_matches(
+                actor.actor_id(),
+                authority.device_id(),
+                authority.session_id(),
+            )
+            .map_err(adapter_error)?;
+        if !provenance {
+            return initial_generation_failure(&actor, E::VersionConflict);
+        }
+        match existing_gate {
+            Some(gate) => {
+                // A reserved initial Commit was proven live before its
+                // reservation. Only exact renewals may advance the cursor
+                // while this gate exists. Never reject the identical
+                // reserved Commit merely because that owner renewed.
+                if gate.initial_commit.is_none()
+                    || !gate.matches(&digest, command.generation_id())
+                    || !coordinator.active_lease().is_some_and(|lease| {
+                        lease.device_id() == authority.device_id()
+                            && lease.accepts_writer(
+                                authority.session_id(),
+                                authority.epoch(),
+                                authority.fencing_token(),
+                            )
+                    })
+                {
+                    return initial_generation_failure(&actor, E::VersionConflict);
+                }
+            }
+            None => {
+                if !coordinator_generation_authority_is_live(
+                    &coordinator,
+                    authority.device_id(),
+                    authority.session_id(),
+                    authority.epoch(),
+                    authority.fencing_token(),
+                    coordinator.version().value(),
+                    coordinator.last_sequence(),
+                    observed_at,
+                ) {
+                    return initial_generation_failure(&actor, E::VersionConflict);
+                }
+                let mut gate = StoredGenerationCommitGate::new(
+                    digest.clone(),
+                    command.generation_id(),
+                    observed_at,
+                );
+                gate.initial_commit = Some(internal);
+                self.state
+                    .storage()
+                    .put(GENERATION_COMMIT_GATE_KEY, &gate)
+                    .await?;
+            }
+        }
+
+        match execute_fenced_initial_commit(&self.env, &actor, &authority, &command).await {
+            Ok(receipt) => {
+                self.finish_initial_commit_gate(&digest, &tenant_id, authority.profile_id())
+                    .await?;
+                let mut response = Response::from_json(&receipt)?;
+                response.headers_mut().set("cache-control", "no-store")?;
+                Ok(response)
+            }
+            Err(error) => {
+                if matches!(
+                    error,
+                    E::NotFound
+                        | E::InvalidRequest
+                        | E::VersionConflict
+                        | E::InvalidState
+                        | E::Conflict
+                ) {
+                    self.finish_initial_commit_gate(&digest, &tenant_id, authority.profile_id())
+                        .await?;
+                } else {
+                    schedule_gate_retry_alarm(&self.state).await?;
+                }
+                initial_generation_failure(&actor, error)
+            }
+        }
+    }
+
+    async fn finish_initial_commit_gate(
+        &self,
+        digest: &str,
+        tenant_id: &TenantId,
+        profile_id: &ProfileId,
+    ) -> Result<()> {
+        // A delayed exact replay may finish after another request has
+        // already resolved its reservation. Never delete a different gate.
+        if self
+            .load_generation_commit_gate()
+            .await?
+            .is_some_and(|gate| gate.initial_commit.is_some() && gate.authority_digest == digest)
+        {
+            self.clear_generation_commit_gate().await?;
+            let coordinator = self
+                .load_document(tenant_id, profile_id)
+                .await?
+                .replay()
+                .map_err(adapter_error)?;
+            let deadline = coordinator.active_lease().map(|lease| {
+                let deadline = lease.idle_expires_at().min(lease.hard_expires_at());
+                coordinator
+                    .drain_deadline()
+                    .map_or(deadline, |drain| deadline.min(drain))
+            });
+            // An alarm may be the recovery caller; restore the normal
+            // lease deadline even if it is already due.
+            schedule_alarm(&self.state, deadline).await?;
+        }
+        Ok(())
     }
 
     async fn profile_generation_successor(&self, request: &mut Request) -> Result<Response> {
@@ -426,6 +617,10 @@ struct StoredGenerationCommitGate {
     authority_digest: String,
     generation_id: String,
     authorized_at_ms: u64,
+    // Existing successor/job reservations need no initial command payload.
+    // The DRAFT reservation must retain its exact replay input across crash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    initial_commit: Option<InitialCommitInternalRequest>,
 }
 
 impl StoredGenerationCommitGate {
@@ -434,7 +629,47 @@ impl StoredGenerationCommitGate {
             authority_digest,
             generation_id: generation_id.to_owned(),
             authorized_at_ms: authorized_at.value(),
+            initial_commit: None,
         }
+    }
+
+    /// First-generation D1 initialization does not consume a moving
+    /// coordinator sequence. Only the exact existing live writer may renew
+    /// during its reservation. Release, claim and timeout remain excluded.
+    fn allows_initial_renewal(
+        &self,
+        coordinator: &ProfileCoordinatorState,
+        command: &CoordinatorCommand,
+    ) -> bool {
+        let Some(initial) = &self.initial_commit else {
+            return false;
+        };
+        let Ok((_, authority, _)) = initial.clone().into_domain() else {
+            return false;
+        };
+        let CoordinatorCommand::RenewLease {
+            session_id,
+            epoch,
+            fencing_token,
+            now,
+            ..
+        } = command
+        else {
+            return false;
+        };
+        session_id == authority.session_id()
+            && *epoch == authority.epoch()
+            && fencing_token == authority.fencing_token()
+            && coordinator_generation_authority_is_live(
+                coordinator,
+                authority.device_id(),
+                session_id,
+                *epoch,
+                fencing_token,
+                coordinator.version().value(),
+                coordinator.last_sequence(),
+                *now,
+            )
     }
 
     fn matches(&self, authority_digest: &str, generation_id: &str) -> bool {
@@ -535,6 +770,13 @@ struct CoordinatorInternalCommandOwned {
     tenant_id: String,
     profile_id: String,
     envelope: StoredCoordinatorEnvelope,
+    machine_release: Option<MachineReleaseBinding>,
+}
+
+#[derive(Deserialize)]
+struct MachineReleaseBinding {
+    actor_id: String,
+    device_id: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -752,4 +994,121 @@ fn adapter_error(error: CoordinatorAdapterError) -> Error {
 
 fn domain_error(error: session_domain::coordinator::CoordinatorError) -> Error {
     Error::RustError(error.to_string())
+}
+
+#[cfg(test)]
+mod initial_commit_renewal_tests {
+    use super::*;
+    use application_ports::profile_generation_successor::ProfileGenerationWriterAuthorityRequest;
+    use control_plane_contract::generation_initialization_api::{
+        InitialGenerationRequest, InitialGenerationWriter,
+    };
+    use profile_platform_primitives::{ActorContext, CorrelationId, TenantScope};
+
+    #[test]
+    fn only_the_live_reserved_initial_writer_can_renew()
+    -> core::result::Result<(), Box<dyn std::error::Error>> {
+        let tenant = TenantId::parse("tenant_initial_gate_test")?;
+        let profile = ProfileId::parse("profile_initial_gate_test")?;
+        let actor_id = ActorId::parse("actor_initial_gate_test")?;
+        let device = DeviceId::parse("device_initial_gate_test")?;
+        let session = SessionId::parse("session_initial_gate_test")?;
+        let fence = FencingToken::parse("fence_initial_gate_test")?;
+        let mut document =
+            StoredCoordinatorDocument::new(&tenant, &profile, CoordinatorConfig::new(30, 100, 20)?);
+        document.apply(StoredCoordinatorEnvelope::new(
+            "idem_initial_gate_issue",
+            1,
+            1,
+            StoredCoordinatorCommand::IssueLaunchIntent {
+                launch_intent_id: "intent_initial_gate_test".to_owned(),
+                actor_id: actor_id.as_str().to_owned(),
+                device_id: device.as_str().to_owned(),
+                now_ms: 10,
+                expires_at_ms: 20,
+            },
+        ))?;
+        document.apply(StoredCoordinatorEnvelope::new(
+            "idem_initial_gate_claim",
+            2,
+            2,
+            StoredCoordinatorCommand::Claim {
+                launch_intent_id: "intent_initial_gate_test".to_owned(),
+                actor_id: actor_id.as_str().to_owned(),
+                device_id: device.as_str().to_owned(),
+                session_id: session.as_str().to_owned(),
+                fencing_token: fence.as_str().to_owned(),
+                now_ms: 11,
+            },
+        ))?;
+        let actor = ActorContext::new(
+            TenantScope::new(tenant),
+            actor_id,
+            CorrelationId::parse("corr_initial_gate_test")?,
+        );
+        let authority = ProfileGenerationWriterAuthorityRequest::new(
+            device,
+            profile,
+            session.clone(),
+            fence.clone(),
+            1,
+        );
+        let command = InitialGenerationRequest::Commit {
+            generation_id: "generation_initial_gate_test".to_owned(),
+            expected_profile_version: 1,
+            writer: InitialGenerationWriter {
+                session_id: session.as_str().to_owned(),
+                epoch: 1,
+                fencing_token: fence.as_str().to_owned(),
+            },
+            metadata_digest: "a".repeat(64),
+            container_digest: "b".repeat(64),
+            container_bytes: 4096,
+        };
+        let mut gate = StoredGenerationCommitGate::new(
+            "digest".to_owned(),
+            command.generation_id(),
+            UnixMillis::new(12),
+        );
+        let renewal = CoordinatorCommand::RenewLease {
+            session_id: session.clone(),
+            epoch: 1,
+            fencing_token: fence.clone(),
+            now: UnixMillis::new(13),
+            native_activity: None,
+        };
+        let coordinator = document.replay()?;
+        assert!(!gate.allows_initial_renewal(&coordinator, &renewal));
+        gate.initial_commit = Some(InitialCommitInternalRequest::from_domain(
+            &actor, &authority, command,
+        ));
+        assert!(gate.allows_initial_renewal(&coordinator, &renewal));
+        assert!(!gate.allows_initial_renewal(
+            &coordinator,
+            &CoordinatorCommand::RenewLease {
+                session_id: session.clone(),
+                epoch: 2,
+                fencing_token: fence.clone(),
+                now: UnixMillis::new(13),
+                native_activity: None,
+            },
+        ));
+        assert!(!gate.allows_initial_renewal(
+            &coordinator,
+            &CoordinatorCommand::RenewLease {
+                session_id: session,
+                epoch: 1,
+                fencing_token: fence,
+                now: UnixMillis::new(41),
+                native_activity: None,
+            },
+        ));
+        assert!(!gate.allows_initial_renewal(
+            &coordinator,
+            &CoordinatorCommand::Tick {
+                now: UnixMillis::new(41),
+            },
+        ));
+        Ok(())
+    }
 }

@@ -12,7 +12,8 @@ use session_domain::coordinator::CoordinatorStatus;
 use sha2::{Digest, Sha256};
 use use_cases::coordinator_ingress::{
     CoordinatorCommandInput, CoordinatorIngressOperationError, CoordinatorIngressRequest,
-    ExecuteCoordinatorCommand, execute_prepared_coordinator_ingress, prepare_coordinator_ingress,
+    ExecuteCoordinatorCommand, execute_prepared_coordinator_ingress,
+    prepare_machine_coordinator_ingress,
 };
 use use_cases::{ApplicationError, ProblemCode};
 use worker::Env;
@@ -21,7 +22,7 @@ const BRIDGE_LAUNCH_INTENT_TTL_MS: u64 = 30_000;
 const INTENT_DOMAIN: &str = "part-crm:bridge-launch-intent:v1";
 const IDEMPOTENCY_DOMAIN: &str = "part-crm:bridge-launch-intent-idempotency:v1";
 
-pub(super) async fn ensure_bridge_launch_intent(
+pub(crate) async fn ensure_bridge_launch_intent(
     env: &Env,
     actor: &ActorContext,
     role: MembershipRole,
@@ -46,7 +47,9 @@ pub(super) async fn ensure_bridge_launch_intent(
         PROFILE_COORDINATOR_BINDING,
     );
     let clock = CloudflareCoordinatorClock;
-    let access = prepare_coordinator_ingress(actor, role, profile_id, &application)
+    let profiles = crate::composition::profile_generation_application(env)
+        .map_err(|_| ApplicationError::new(ProblemCode::DependencyUnavailable))?;
+    let access = prepare_machine_coordinator_ingress(actor, role, profile_id, &profiles)
         .await
         .map_err(map_coordinator_error)?;
     let snapshot = execute_prepared_coordinator_ingress(

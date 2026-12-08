@@ -65,7 +65,7 @@ thiserror = "=2.0.21"
 tracing = "=0.1.44"
 tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["fmt", "json"] }
 reqwest = { version = "=0.13.5", default-features = false, features = ["native-tls", "http2", "stream", "system-proxy"] }
-tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "macros"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "macros", "sync"] }
 windows-device-key = { path = "../../platform/windows-device-key" }
 windows-desktop-ui = { path = "../../platform/windows-desktop-ui" }
 windows-delivery-signature = { path = "../../platform/windows-delivery-signature" }

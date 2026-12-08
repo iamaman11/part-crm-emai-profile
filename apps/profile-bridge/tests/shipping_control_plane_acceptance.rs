@@ -143,6 +143,7 @@ fn projection_base(
         drain_deadline_ms: None,
         pending_launch_intent_id: None,
         pending_intent_expires_at_ms: None,
+        native_activity: None,
     }
 }
 
@@ -202,6 +203,7 @@ fn command_response(
             session_id,
             epoch,
             fencing_token,
+            ..
         } => {
             assert_eq!(request.expected_version, 2);
             assert_eq!(request.sequence, 2);
