@@ -20,7 +20,7 @@ function coordinator(status: 'idle' | 'active' | 'uncertain', sequence = 1): Coo
     fencing_token: null, epoch: status === 'active' ? 1 : null,
     projection: {
       tenant_id: 'tenant_test', profile_id: profile.profileId, status, version: sequence + 1,
-      sequence, next_epoch: status === 'active' ? 2 : 1, active_session_id: status === 'active' ? 'session_test' : null,
+      sequence, next_epoch: 1, active_session_id: status === 'active' ? 'session_test' : null,
       active_device_id: status === 'active' ? 'device_test' : null,
       active_epoch: status === 'active' ? 1 : null,
       idle_expires_at_ms: status === 'active' ? Date.now() + 30_000 : null,

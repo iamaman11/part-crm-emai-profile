@@ -365,6 +365,21 @@ def test_native_current_proof_retires_skipped_ancestor() -> None:
         ).fetchall()
         assert {row["generation_id"] for row in receipts} == {FX["BASE"], FX["CANDIDATE"]}
         assert all(row["admission_provenance"] == "NATIVE_COLD_CURRENT" for row in receipts)
+        # Exact response reconciliation survives retirement, but cannot borrow
+        # an earlier CURRENT, a different actor/device or a different proof.
+        journal = (ROOT / "crates/cloudflare-adapters/src/d1_profile_generation_successor/current_retirement.rs").read_text(
+            encoding="utf-8"
+        )
+        observe = journal.split('const OBSERVE_CURRENT_PROOF_ADMISSION: &str = r#"', 1)[1].split('"#;', 1)[0]
+        observation = (FX["TENANT"], FX["PROFILE"], newest, 4,
+                       FX["canonical_key"](newest), "1" * 64, "2" * 64,
+                       "f" * 64, "f" * 64, FX["OWNER"], FX["DEVICE"])
+        assert db.execute(observe, observation).fetchone() is not None
+        for index, value in ((2, FX["CANDIDATE"]), (3, 3), (7, "9" * 64),
+                             (9, "actor_wrong_test"), (10, "device_wrong_test")):
+            wrong = list(observation)
+            wrong[index] = value
+            assert db.execute(observe, wrong).fetchone() is None
         assert db.execute(
             "SELECT status FROM device_authorizations WHERE generation_id=? AND device_id=?",
             (newest, FX["DEVICE"]),

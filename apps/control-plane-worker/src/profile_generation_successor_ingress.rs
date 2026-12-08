@@ -912,6 +912,23 @@ async fn dispatch_cold_current_retirement(
         }
         admitted = true;
     }
+    if !admitted {
+        // Lost ACK or an already completed exact intent is not a new R2
+        // operation. A different proof, actor, device or CURRENT cannot replay it.
+        admitted = match journal
+            .observe_cold_current_retirement_admission(
+                actor,
+                device_id,
+                &selected,
+                actual_version,
+                &body.restored_native_sha256,
+            )
+            .await
+        {
+            Ok(value) => value,
+            Err(_) => return version_conflict(correlation),
+        };
+    }
     machine_json(&BridgeCurrentColdRetirementResponse { admitted })
 }
 
