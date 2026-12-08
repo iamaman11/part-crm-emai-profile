@@ -12,7 +12,7 @@ use application_ports::device_jobs::{DeviceJobAuthorizationPort, DeviceJobCapabi
 use application_ports::generation_objects::{
     ActiveGenerationObjectReferencePort, GenerationObjectDescriptor,
     GenerationObjectDescriptorReadPort, GenerationObjectDescriptorVerifyPort,
-    VerifiedPredecessorObjectReferencePort,
+    VerifiedRetirementAncestorReferencePort,
 };
 use application_ports::generations::GenerationPortErrorClass;
 use application_ports::profile_generation_successor::{
@@ -870,43 +870,49 @@ async fn dispatch_cold_current_retirement(
     if actual_version != body.expected_profile_version {
         return version_conflict(correlation);
     }
-    let previous = match journal
-        .load_verified_predecessor_of_active(actor.tenant_scope(), profile_id, &current_id)
+    let candidates = match journal
+        .load_verified_retirement_ancestors(actor.tenant_scope(), profile_id, &current_id, device_id)
         .await
     {
-        Ok(Some(value)) => value,
-        Ok(None) => return machine_json(&BridgeCurrentColdRetirementResponse { admitted: false }),
+        Ok(values) => values,
         Err(error) => return object_verify_failure(correlation, error.class()),
     };
     let verifier = generation_object_verifier(env)?;
-    match verifier
-        .load_generation_object_descriptor_exact(actor.tenant_scope(), &previous)
-        .await
-    {
-        Ok(Some(value)) if value.generation_id() == previous.generation_id() => {}
-        Ok(_) => return verification_conflict(correlation),
-        Err(error) => return object_verify_failure(correlation, error.class()),
+    let mut admitted = false;
+    for previous in candidates {
+        match verifier
+            .load_generation_object_descriptor_exact(actor.tenant_scope(), &previous)
+            .await
+        {
+            Ok(Some(value))
+                if value.generation_id() == previous.generation_id()
+                    && value.object_key() == previous.object_key()
+                    && value.metadata_digest() == previous.metadata_digest()
+                    && value.container_digest() == previous.container_digest() => {}
+            Ok(_) => return verification_conflict(correlation),
+            Err(error) => return object_verify_failure(correlation, error.class()),
+        }
+        if journal
+            .admit_cold_current_retirement(
+                actor,
+                device_id,
+                &previous,
+                &selected,
+                actual_version,
+                &body.restored_native_sha256,
+                &body.restored_native_sha256,
+                server_now().value(),
+            )
+            .await
+            .is_err()
+        {
+            // Every exact key is independently fenced by the same D1 trigger.
+            // A partial admission is durable, never a global cleanup receipt.
+            return version_conflict(correlation);
+        }
+        admitted = true;
     }
-    if journal
-        .admit_cold_current_retirement(
-            actor,
-            device_id,
-            &previous,
-            &selected,
-            actual_version,
-            &body.restored_native_sha256,
-            &body.restored_native_sha256,
-            server_now().value(),
-        )
-        .await
-        .is_err()
-    {
-        // Could be active other-device recovery, an offline job, Coordinator
-        // lease, stale CURRENT or expiry conflict. No destructive R2 effect
-        // on an uncertain D1 transaction.
-        return version_conflict(correlation);
-    }
-    machine_json(&BridgeCurrentColdRetirementResponse { admitted: true })
+    machine_json(&BridgeCurrentColdRetirementResponse { admitted })
 }
 
 /// Explicit one-object, tenant-owner-signed staging maintenance. It has no
