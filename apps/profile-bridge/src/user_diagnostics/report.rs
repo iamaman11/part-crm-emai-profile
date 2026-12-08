@@ -60,6 +60,7 @@ pub enum Stage {
     SyncCommitRequest,
     SyncCommitObserve,
     SyncColdProof,
+    SyncOwnershipCheck,
     SyncRetirementAdmission,
     GenerationFetchVerify,
     GenerationHttpHeaders,
@@ -727,7 +728,18 @@ fn latest_operation_summary(records: &[Observation]) -> String {
                 && record.outcome == Outcome::Succeeded
                 && record.cloud == Cloud::CommittedExact =>
         {
-            ("EXACT_CLOUD_SAVE_OBSERVED", "NORMAL_NEXT_OPEN")
+            let ownership_unconfirmed = same_operation()
+                .filter(|event| event.stage == Stage::SyncOwnershipCheck)
+                .last()
+                .is_some_and(|event| event.outcome == Outcome::Unconfirmed);
+            (
+                "EXACT_CLOUD_SAVE_OBSERVED",
+                if ownership_unconfirmed {
+                    "CHECK_CLOUD_OWNERSHIP"
+                } else {
+                    "NORMAL_NEXT_OPEN"
+                },
+            )
         }
         Some(_) => (
             "CLOUD_NOT_CONFIRMED_LOCAL_DATA_RETAINED_OR_UNPROVEN",
@@ -914,6 +926,7 @@ mod tests {
             (Stage::SyncObjectVerify, "SYNC_OBJECT_VERIFY"),
             (Stage::SyncCommitRequest, "SYNC_COMMIT_REQUEST"),
             (Stage::SyncCommitObserve, "SYNC_COMMIT_OBSERVE"),
+            (Stage::SyncOwnershipCheck, "SYNC_OWNERSHIP_CHECK"),
             (Stage::SyncRetirementAdmission, "SYNC_RETIREMENT_ADMISSION"),
             (Stage::GenerationFetchVerify, "GENERATION_FETCH_VERIFY"),
             (Stage::GenerationHttpHeaders, "GENERATION_HTTP_HEADERS"),
@@ -1082,6 +1095,30 @@ mod tests {
             latest_operation_summary(&newer_open)
                 .contains("LATEST_OPERATION_STATUS=IN_PROGRESS_OR_UNPROVEN")
         );
+    }
+
+    #[test]
+    fn post_save_unconfirmed_ownership_preserves_receipt_and_safe_next_step() {
+        let operation = "op_00000001_0000000000000001";
+        let records = [
+            observed(
+                operation,
+                Stage::CloudSaveConfirmed,
+                Outcome::Succeeded,
+                Cloud::CommittedExact,
+                Cause::None,
+            ),
+            observed(
+                operation,
+                Stage::SyncOwnershipCheck,
+                Outcome::Unconfirmed,
+                Cloud::CommittedExact,
+                Cause::CoordinatorUncertain,
+            ),
+        ];
+        let summary = latest_operation_summary(&records);
+        assert!(summary.contains("LATEST_OPERATION_STATUS=EXACT_CLOUD_SAVE_OBSERVED"));
+        assert!(summary.contains("NEXT_STEP=CHECK_CLOUD_OWNERSHIP"));
     }
 
     #[test]
