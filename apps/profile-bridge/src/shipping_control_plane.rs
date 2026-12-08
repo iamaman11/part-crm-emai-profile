@@ -1156,9 +1156,8 @@ impl<T: MachineHttpPort> SharedControlPlaneCoordinator<T> {
             .duration_since(UNIX_EPOCH)
             .map_err(|_| ShippingControlPlaneError::Clock)?
             .as_millis();
-        let observed_at = UnixMillis::new(
-            u64::try_from(millis).map_err(|_| ShippingControlPlaneError::Clock)?,
-        );
+        let observed_at =
+            UnixMillis::new(u64::try_from(millis).map_err(|_| ShippingControlPlaneError::Clock)?);
         if !safe_reconnect_writer_window(
             cursor.timing.idle_expires_at_ms(),
             cursor.timing.hard_expires_at_ms(),
@@ -2171,7 +2170,10 @@ mod tests {
             shared.with_successor_commit(&lease, || Err(Error::HttpServerUncertain)),
             Err(Error::HttpServerUncertain)
         );
-        assert!(shared.inner.try_lock().is_ok(), "an uncertain Commit releases admission");
+        assert!(
+            shared.inner.try_lock().is_ok(),
+            "an uncertain Commit releases admission"
+        );
 
         // No sleeps or scheduling assumption: the competing heartbeat
         // independently observes the same mutex held inside Commit.
@@ -2205,16 +2207,29 @@ mod tests {
             );
         });
         {
-            let locked = shared.inner.lock().map_err(|_| "coordinator lock poisoned")?;
+            let locked = shared
+                .inner
+                .lock()
+                .map_err(|_| "coordinator lock poisoned")?;
             assert_eq!(locked.transport.requests.len(), 1);
-            assert!(locked.cursor.as_ref().expect("cursor").pending_heartbeat.is_some());
+            assert!(
+                locked
+                    .cursor
+                    .as_ref()
+                    .expect("cursor")
+                    .pending_heartbeat
+                    .is_some()
+            );
         }
         assert_eq!(
             shared.with_successor_commit(&lease, || panic!("unknown renewal must block Commit")),
             Err(Error::HttpServerUncertain)
         );
         {
-            let mut locked = shared.inner.lock().map_err(|_| "coordinator lock poisoned")?;
+            let mut locked = shared
+                .inner
+                .lock()
+                .map_err(|_| "coordinator lock poisoned")?;
             let cursor = locked.cursor.as_mut().expect("cursor");
             cursor.pending_heartbeat = None;
             cursor.timing.idle_expires_at_ms = 0;

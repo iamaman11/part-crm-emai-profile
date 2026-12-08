@@ -470,8 +470,8 @@ where
         if bytes.len() > MAX_OBSERVE_RESPONSE_BYTES {
             return Err(ShippingControlPlaneError::InvalidResponse);
         }
-        let observed: BridgeGenerationSuccessorObserveResponse =
-            serde_json::from_slice(&bytes).map_err(|_| ShippingControlPlaneError::InvalidResponse)?;
+        let observed: BridgeGenerationSuccessorObserveResponse = serde_json::from_slice(&bytes)
+            .map_err(|_| ShippingControlPlaneError::InvalidResponse)?;
         if !observed.active_exact {
             return Err(ShippingControlPlaneError::HttpServerUncertain);
         }
