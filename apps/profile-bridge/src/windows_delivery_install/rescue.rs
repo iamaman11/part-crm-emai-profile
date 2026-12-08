@@ -1,7 +1,7 @@
 //! Exact, independent, immutable local rescue of browser bytes before replacing Bridge.
 //! This is an installer-owned safety copy, NOT a cloud CURRENT/WORKING assertion.
 //! No new daemon, profile owner or permissions. The caller holds DeliveryActivationGuard.
-use super::s1::inventory;
+use super::s1::{inventory, inventory_from_scan, scan_inventory};
 use crate::local_profile::MaterializationRoot;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -76,15 +76,15 @@ pub(super) fn ensure_rescue(
 ) -> Result<&'static str, RescueError> {
     #[cfg(windows)]
     let source_started = std::time::Instant::now();
-    let before = inventory(original)
+    let source = scan_inventory(original)
         .map_err(|_| RescueError::new("original profile inventory unreadable"))?;
-    #[cfg(windows)]
-    println!(
-        "PROFILE_BRIDGE_INSTALL_TIMING_V1=RESCUE_SOURCE_INVENTORY;elapsed_ms={}",
-        source_started.elapsed().as_millis()
-    );
     // A pristine first installation has only its durable admission marker.
-    if before.files == 1 && before.directories == 0 {
+    if source.is_pristine() {
+        #[cfg(windows)]
+        println!(
+            "PROFILE_BRIDGE_INSTALL_TIMING_V1=RESCUE_SOURCE_PREFLIGHT;elapsed_ms={}",
+            source_started.elapsed().as_millis()
+        );
         return Ok("EMPTY_NEW_PROFILE_ROOT");
     }
 
@@ -116,6 +116,18 @@ pub(super) fn ensure_rescue(
     let published = rescue_parent.join(SNAPSHOT);
     match fs::symlink_metadata(&published) {
         Ok(meta) if regular_directory(&meta) => {
+            // The source is not being copied or replaced on this path. Its
+            // digest cannot prove anything about the immutable older rescue.
+            // Retain the source path/entry and read-open admission, including
+            // locked WAL rejection, and fully verify the independent rescue.
+            source
+                .verify_openable()
+                .map_err(|_| RescueError::new("original profile files unreadable"))?;
+            #[cfg(windows)]
+            println!(
+                "PROFILE_BRIDGE_INSTALL_TIMING_V1=RESCUE_SOURCE_PREFLIGHT;elapsed_ms={}",
+                source_started.elapsed().as_millis()
+            );
             #[cfg(windows)]
             let snapshot_started = std::time::Instant::now();
             verify_snapshot(&published)?;
@@ -134,6 +146,13 @@ pub(super) fn ensure_rescue(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => return Err(RescueError::new("cannot inspect published rescue")),
     }
+    let before = inventory_from_scan(original, source)
+        .map_err(|_| RescueError::new("original profile inventory unreadable"))?;
+    #[cfg(windows)]
+    println!(
+        "PROFILE_BRIDGE_INSTALL_TIMING_V1=RESCUE_SOURCE_INVENTORY;elapsed_ms={}",
+        source_started.elapsed().as_millis()
+    );
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| RescueError::new("clock unavailable"))?
@@ -465,6 +484,39 @@ mod tests {
         drop(guard);
         drop(lock);
         assert_eq!(fs::read(&wal)?, b"uncommitted sqlite data");
+        fs::remove_dir_all(parent)?;
+        Ok(())
+    }
+
+    #[test]
+    fn existing_rescue_still_rejects_locked_source_wal() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let parent = temp("existing-wal-lock");
+        fs::create_dir_all(&parent)?;
+        let installed = parent.join("ProfileBridge");
+        let root = MaterializationRoot::open_or_create(installed.join("profiles"))?;
+        let wal = root.path().join("cookies.sqlite-wal");
+        fs::write(&wal, b"initial data")?;
+        let guard = DeliveryActivationGuard::acquire(&root)?;
+        assert_eq!(
+            ensure_rescue(&installed, &root)?,
+            "NEW_RESCUE_BYTES_VERIFIED"
+        );
+        fs::write(&wal, b"new pending data")?;
+        let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&wal)?;
+        assert!(ensure_rescue(&installed, &root).is_err());
+        drop(lock);
+        assert_eq!(fs::read(&wal)?, b"new pending data");
+        assert_eq!(
+            fs::read(
+                parent
+                    .join("ProfileBridge-recovery")
+                    .join(SNAPSHOT)
+                    .join("profiles/cookies.sqlite-wal")
+            )?,
+            b"initial data"
+        );
+        drop(guard);
         fs::remove_dir_all(parent)?;
         Ok(())
     }

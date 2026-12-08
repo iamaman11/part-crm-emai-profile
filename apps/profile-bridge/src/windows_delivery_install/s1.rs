@@ -420,9 +420,17 @@ fn sha256_lower_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-pub(super) fn inventory(
-    root: &MaterializationRoot,
-) -> Result<ProfileObservation, InventoryFailure> {
+/// Shared structural scan. A Rescue already published does not compare the
+/// current source bytes with its historical receipt; only a new Rescue needs
+/// a content inventory of the current source.
+pub(super) struct InventoryScan {
+    answer: ProfileObservation,
+    files: Vec<PathBuf>,
+    directories: Vec<PathBuf>,
+    sidecars: Vec<PathBuf>,
+}
+
+pub(super) fn scan_inventory(root: &MaterializationRoot) -> Result<InventoryScan, InventoryFailure> {
     let mut answer = ProfileObservation::default();
     let mut sidecars = Vec::new();
     let mut files: Vec<PathBuf> = Vec::new();
@@ -487,6 +495,48 @@ pub(super) fn inventory(
             }
         }
     }
+    Ok(InventoryScan {
+        answer,
+        files,
+        directories,
+        sidecars,
+    })
+}
+
+impl InventoryScan {
+    pub(super) fn is_pristine(&self) -> bool {
+        self.answer.files == 1 && self.answer.directories == 0
+    }
+
+    /// Check that all source files are ordinary and can be opened, including
+    /// SQLite/WAL. This is not a content or CURRENT verification. The existing
+    /// independent rescue is still fully hashed against its own receipt.
+    pub(super) fn verify_openable(&self) -> Result<(), InventoryFailure> {
+        for path in &self.files {
+            let file = read_at(File::open(path), "OPEN_FILE", path)?;
+            let metadata = read_at(file.metadata(), "FILE_METADATA", path)?;
+            if !metadata.is_file() || is_reparse(&metadata) {
+                return Err(InventoryFailure::at("SPECIAL_ENTRY", path));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn inventory(root: &MaterializationRoot) -> Result<ProfileObservation, InventoryFailure> {
+    inventory_from_scan(root, scan_inventory(root)?)
+}
+
+pub(super) fn inventory_from_scan(
+    root: &MaterializationRoot,
+    scan: InventoryScan,
+) -> Result<ProfileObservation, InventoryFailure> {
+    let InventoryScan {
+        mut answer,
+        mut files,
+        mut directories,
+        sidecars,
+    } = scan;
     // Full content evidence includes WAL/N+1. Never open a SQLite connection or
     // checkpoint a database. Hash only regular files with bounded streaming reads.
     files.sort();
