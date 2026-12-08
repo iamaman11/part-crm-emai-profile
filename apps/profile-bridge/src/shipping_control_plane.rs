@@ -326,6 +326,20 @@ impl ControlPlaneLeaseTiming {
     }
 }
 
+// The same reserve protects reconnect, Save, and the final Commit window.
+#[cfg(any(windows, test))]
+pub(crate) fn safe_reconnect_writer_window(
+    idle_expires_at_ms: u64,
+    hard_expires_at_ms: u64,
+    observed_at: UnixMillis,
+) -> bool {
+    const SAVE_RECONNECT_AUTHORITY_RESERVE_MS: u64 = 5_000;
+    observed_at
+        .value()
+        .checked_add(SAVE_RECONNECT_AUTHORITY_RESERVE_MS)
+        .is_some_and(|finish_by| finish_by < idle_expires_at_ms.min(hard_expires_at_ms))
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct CoordinatorCursor {
     tenant_id: TenantId,
@@ -1118,6 +1132,68 @@ impl<T> SharedControlPlaneCoordinator<T> {
 
 #[cfg(any(windows, test))]
 impl<T: MachineHttpPort> SharedControlPlaneCoordinator<T> {
+    /// READY Commit freezes the server's coordinator sequence. Hold the
+    /// existing cursor owner only across Commit and exact read-only observation;
+    /// long snapshot and R2 transfer still permit the normal heartbeat.
+    pub(crate) fn with_successor_commit(
+        &self,
+        lease: &ProfileLease,
+        commit: impl FnOnce() -> Result<(), ShippingControlPlaneError>,
+    ) -> Result<(), ShippingControlPlaneError> {
+        let locked = self
+            .inner
+            .lock()
+            .map_err(|_| ShippingControlPlaneError::InvalidResponse)?;
+        let cursor = locked
+            .cursor
+            .as_ref()
+            .filter(|cursor| cursor_matches_lease(cursor, lease))
+            .ok_or(ShippingControlPlaneError::InvalidResponse)?;
+        if cursor.pending_heartbeat.is_some() || cursor.pending_release.is_some() {
+            return Err(ShippingControlPlaneError::HttpServerUncertain);
+        }
+        let millis = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| ShippingControlPlaneError::Clock)?
+            .as_millis();
+        let observed_at =
+            UnixMillis::new(u64::try_from(millis).map_err(|_| ShippingControlPlaneError::Clock)?);
+        if !safe_reconnect_writer_window(
+            cursor.timing.idle_expires_at_ms(),
+            cursor.timing.hard_expires_at_ms(),
+            observed_at,
+        ) {
+            return Err(ShippingControlPlaneError::HttpServerUncertain);
+        }
+        let result = commit();
+        drop(locked);
+        result
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_with_lease(transport: T, lease: &ProfileLease) -> Self {
+        Self::new(ControlPlaneCoordinator {
+            transport,
+            local_current_restore: false,
+            cursor: Some(CoordinatorCursor {
+                tenant_id: lease.tenant_id().clone(),
+                profile_id: lease.profile_id().clone(),
+                device_id: lease.device_id().clone(),
+                session_id: lease.session_id().clone(),
+                epoch: lease.epoch(),
+                fencing_token: lease.fencing_token().clone(),
+                version: 1,
+                sequence: 0,
+                timing: ControlPlaneLeaseTiming {
+                    idle_expires_at_ms: u64::MAX,
+                    hard_expires_at_ms: u64::MAX,
+                },
+                pending_heartbeat: None,
+                pending_release: None,
+            }),
+        })
+    }
+
     #[cfg(windows)]
     pub(crate) fn renew_native_lease(
         &self,
@@ -2069,6 +2145,100 @@ mod tests {
             ));
             self.responses.pop_front().ok_or(())
         }
+    }
+
+    #[test]
+    fn ready_successor_commit_excludes_concurrent_heartbeat_and_preserves_uncertainty()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use ShippingControlPlaneError as Error;
+        let lease = ProfileLease::issue(
+            TenantId::parse("tenant_commit_heartbeat_01")?,
+            ProfileId::parse("profile_commit_heartbeat_01")?,
+            SessionId::parse("session_commit_heartbeat_01")?,
+            DeviceId::parse("device_commit_heartbeat_01")?,
+            7,
+            FencingToken::parse("fence_commit_heartbeat_01")?,
+        )?;
+        let shared = SharedControlPlaneCoordinator::test_with_lease(
+            SealingMachineHttp {
+                responses: VecDeque::new(),
+                requests: Vec::new(),
+            },
+            &lease,
+        );
+        assert_eq!(
+            shared.with_successor_commit(&lease, || Err(Error::HttpServerUncertain)),
+            Err(Error::HttpServerUncertain)
+        );
+        assert!(
+            shared.inner.try_lock().is_ok(),
+            "an uncertain Commit releases admission"
+        );
+
+        // No sleeps or scheduling assumption: the competing heartbeat
+        // independently observes the same mutex held inside Commit.
+        let (begin_tx, begin_rx) = std::sync::mpsc::channel();
+        let (contended_tx, contended_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|threads| {
+            let mut heartbeat = shared.clone();
+            let heartbeat_lease = lease.clone();
+            let task = threads.spawn(move || {
+                begin_rx.recv().map_err(|_| Error::InvalidResponse)?;
+                let contended = matches!(
+                    heartbeat.inner.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                );
+                contended_tx
+                    .send(contended)
+                    .map_err(|_| Error::InvalidResponse)?;
+                heartbeat.heartbeat_lease(&heartbeat_lease)
+            });
+            assert_eq!(
+                shared.with_successor_commit(&lease, move || {
+                    begin_tx.send(()).map_err(|_| Error::InvalidResponse)?;
+                    assert!(contended_rx.recv().map_err(|_| Error::InvalidResponse)?);
+                    Ok(())
+                }),
+                Ok(())
+            );
+            assert!(matches!(task.join(), Ok(Err(Error::Transport))));
+        });
+        {
+            let locked = shared
+                .inner
+                .lock()
+                .map_err(|_| "coordinator lock poisoned")?;
+            assert_eq!(locked.transport.requests.len(), 1);
+            let cursor = locked.cursor.as_ref().ok_or(Error::InvalidResponse)?;
+            assert!(cursor.pending_heartbeat.is_some());
+        }
+        let mut rejected_commit_calls = 0;
+        assert_eq!(
+            shared.with_successor_commit(&lease, || {
+                rejected_commit_calls += 1;
+                Ok(())
+            }),
+            Err(Error::HttpServerUncertain)
+        );
+        assert_eq!(rejected_commit_calls, 0);
+        {
+            let mut locked = shared
+                .inner
+                .lock()
+                .map_err(|_| "coordinator lock poisoned")?;
+            let cursor = locked.cursor.as_mut().ok_or(Error::InvalidResponse)?;
+            cursor.pending_heartbeat = None;
+            cursor.timing.idle_expires_at_ms = 0;
+        }
+        assert_eq!(
+            shared.with_successor_commit(&lease, || {
+                rejected_commit_calls += 1;
+                Ok(())
+            }),
+            Err(Error::HttpServerUncertain)
+        );
+        assert_eq!(rejected_commit_calls, 0);
+        Ok(())
     }
 
     #[test]

@@ -16,6 +16,8 @@ use crate::generation_snapshot::{GenerationSnapshotError, WorkspaceSnapshotReade
 use crate::local_profile::{
     BridgeWorkspaceLock, LocalGenerationRecord, LocalProfileError, MaterializationRoot,
 };
+#[cfg(windows)]
+use crate::shipping_control_plane::SharedControlPlaneCoordinator;
 use crate::shipping_control_plane::ShippingControlPlaneError;
 #[cfg(any(windows, test, feature = "synthetic-test-bin"))]
 use crate::shipping_control_plane::{
@@ -327,19 +329,21 @@ where
 /// BPGC body source is a verified file instead of an in-memory Vec.
 #[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn publish_closed_streamed_successor<T, U>(
+pub(crate) fn publish_closed_streamed_successor<T, U, C>(
     tenant: &TenantId,
     profile: &ProfileId,
     base: &GenerationId,
     candidate: &GenerationId,
     encrypted: &crate::generation_snapshot::ClosedProfileEncryptedStream,
     lease: &ProfileLease,
+    coordinator: &SharedControlPlaneCoordinator<C>,
     transport: &mut T,
     uploader: &mut U,
 ) -> Result<(), ShippingControlPlaneError>
 where
     T: MachineHttpPort,
     U: SignedGenerationObjectStreamPutPort,
+    C: MachineHttpPort,
 {
     if lease.tenant_id() != tenant
         || lease.profile_id() != profile
@@ -421,57 +425,59 @@ where
             report::record_generation_phase(Stage::SyncObjectVerify, started);
         }
     }
-    let commit_path = successor_path(
-        BRIDGE_PROFILE_GENERATION_COMMIT_PATH_TEMPLATE,
-        tenant,
-        profile,
-    );
-    let started = std::time::Instant::now();
-    let committed = post(transport, &commit_path, &request).and_then(|response| {
-        if response.len() > MAX_COMMIT_RESPONSE_BYTES {
-            return Err(ShippingControlPlaneError::InvalidResponse);
-        }
-        serde_json::from_slice::<BridgeGenerationSuccessorCommitResponse>(&response)
-            .map_err(|_| ShippingControlPlaneError::InvalidResponse)
-    });
-    if committed.is_ok() {
-        report::record_generation_phase(Stage::SyncCommitRequest, started);
-        return Ok(());
-    }
-    // Lost reply might follow a real D1 CAS. Only exact read-only D1
-    // ACTIVE_EXACT observation of this original object grants completion.
-    let observation = BridgeGenerationSuccessorObserveRequest {
-        base_generation_id: base.as_str().to_owned(),
-        generation_id: candidate.as_str().to_owned(),
-        object_key,
-        metadata_digest,
-        container_digest,
-        container_bytes: encrypted.container_bytes(),
-    };
-    let started = std::time::Instant::now();
-    let bytes = post_json::<T, core::convert::Infallible, _>(
-        transport,
-        &successor_path(
-            BRIDGE_PROFILE_GENERATION_OBSERVE_PATH_TEMPLATE,
+    coordinator.with_successor_commit(lease, || {
+        let commit_path = successor_path(
+            BRIDGE_PROFILE_GENERATION_COMMIT_PATH_TEMPLATE,
             tenant,
             profile,
-        ),
-        &observation,
-    )
-    .map_err(|reason| match reason {
-        GenerationSuccessorControlError::ControlPlane(error) => error,
-        GenerationSuccessorControlError::WriteAdmission(never) => match never {},
-    })?;
-    if bytes.len() > MAX_OBSERVE_RESPONSE_BYTES {
-        return Err(ShippingControlPlaneError::InvalidResponse);
-    }
-    let observed: BridgeGenerationSuccessorObserveResponse =
-        serde_json::from_slice(&bytes).map_err(|_| ShippingControlPlaneError::InvalidResponse)?;
-    if !observed.active_exact {
-        return Err(ShippingControlPlaneError::HttpServerUncertain);
-    }
-    report::record_generation_phase(Stage::SyncCommitObserve, started);
-    Ok(())
+        );
+        let started = std::time::Instant::now();
+        let committed = post(transport, &commit_path, &request).and_then(|response| {
+            if response.len() > MAX_COMMIT_RESPONSE_BYTES {
+                return Err(ShippingControlPlaneError::InvalidResponse);
+            }
+            serde_json::from_slice::<BridgeGenerationSuccessorCommitResponse>(&response)
+                .map_err(|_| ShippingControlPlaneError::InvalidResponse)
+        });
+        if committed.is_ok() {
+            report::record_generation_phase(Stage::SyncCommitRequest, started);
+            return Ok(());
+        }
+        // Lost reply might follow a real D1 CAS. Only exact read-only D1
+        // ACTIVE_EXACT observation of this original object grants completion.
+        let observation = BridgeGenerationSuccessorObserveRequest {
+            base_generation_id: base.as_str().to_owned(),
+            generation_id: candidate.as_str().to_owned(),
+            object_key,
+            metadata_digest,
+            container_digest,
+            container_bytes: encrypted.container_bytes(),
+        };
+        let started = std::time::Instant::now();
+        let bytes = post_json::<T, core::convert::Infallible, _>(
+            transport,
+            &successor_path(
+                BRIDGE_PROFILE_GENERATION_OBSERVE_PATH_TEMPLATE,
+                tenant,
+                profile,
+            ),
+            &observation,
+        )
+        .map_err(|reason| match reason {
+            GenerationSuccessorControlError::ControlPlane(error) => error,
+            GenerationSuccessorControlError::WriteAdmission(never) => match never {},
+        })?;
+        if bytes.len() > MAX_OBSERVE_RESPONSE_BYTES {
+            return Err(ShippingControlPlaneError::InvalidResponse);
+        }
+        let observed: BridgeGenerationSuccessorObserveResponse = serde_json::from_slice(&bytes)
+            .map_err(|_| ShippingControlPlaneError::InvalidResponse)?;
+        if !observed.active_exact {
+            return Err(ShippingControlPlaneError::HttpServerUncertain);
+        }
+        report::record_generation_phase(Stage::SyncCommitObserve, started);
+        Ok(())
+    })
 }
 
 #[cfg(any(windows, test))]
@@ -2143,6 +2149,14 @@ mod tests {
                 observe_body: None,
             };
             let mut upload = HashingStreamPut::default();
+            let coordinator =
+                crate::shipping_control_plane::SharedControlPlaneCoordinator::test_with_lease(
+                    Transport {
+                        responses: VecDeque::new(),
+                        paths: Vec::new(),
+                    },
+                    &fixture.lease,
+                );
             let result = super::publish_closed_streamed_successor(
                 &fixture.tenant,
                 &fixture.profile,
@@ -2150,6 +2164,7 @@ mod tests {
                 &candidate,
                 &encrypted,
                 &fixture.lease,
+                &coordinator,
                 &mut network,
                 &mut upload,
             );
