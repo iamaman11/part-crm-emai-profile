@@ -203,7 +203,7 @@ mod windows {
     use crate::shipping_control_plane::SyncEnrollmentPort;
     use crate::shipping_control_plane::{
         ClosedOwnershipObservation, ControlPlaneCoordinator, ControlPlaneEnrollment,
-        SharedControlPlaneCoordinator, ShippingControlPlaneError,
+        SharedControlPlaneCoordinator, ShippingControlPlaneError, safe_reconnect_writer_window,
     };
     #[cfg(test)]
     use crate::shipping_control_plane::{MachineHttpMethod, MachineHttpPort, MachineHttpResponse};
@@ -249,7 +249,6 @@ mod windows {
     const HEARTBEAT_TRANSPORT_RETRY_MS: u64 = 1_000;
     const NATIVE_FILE_RELEASE_TIMEOUT: Duration = Duration::from_secs(120);
     const MAX_CLOSED_SYNC_ATTEMPTS: u64 = 3;
-    const SAVE_RECONNECT_AUTHORITY_RESERVE_MS: u64 = 5_000;
     const SAVE_HEARTBEAT_PERIOD_MS: u64 = 5_000;
 
     // Test observation only, confined to the invoking Sync/test thread. This
@@ -452,6 +451,7 @@ mod windows {
         candidate: &profile_platform_primitives::GenerationId,
         encrypted: &crate::generation_snapshot::ClosedProfileEncryptedStream,
         lease: &ProfileLease,
+        coordinator: &SharedControlPlaneCoordinator<WindowsApplicationSessionHttp>,
         transport: &mut WindowsApplicationSessionHttp,
         upload: &mut WindowsSignedGenerationObjectPut,
     ) -> Result<(), ShippingControlPlaneError> {
@@ -470,6 +470,7 @@ mod windows {
                 candidate,
                 encrypted,
                 lease,
+                coordinator,
                 transport,
                 upload,
             );
@@ -483,6 +484,7 @@ mod windows {
             candidate,
             encrypted,
             lease,
+            coordinator,
             &mut masked,
             upload,
         );
@@ -2027,6 +2029,7 @@ mod windows {
                 candidate,
                 encrypted,
                 lease,
+                &scope.coordinator,
                 transport,
                 &mut upload,
             );
@@ -2038,6 +2041,7 @@ mod windows {
                 candidate,
                 encrypted,
                 lease,
+                &scope.coordinator,
                 transport,
                 &mut upload,
             );
@@ -3920,19 +3924,6 @@ mod windows {
         // The OS releases the exclusive admission handle when this process terminates. Retaining it
         // closes the window between durable handoff evidence and the old process actually exiting.
         std::mem::forget(guard);
-    }
-
-    // Keep the existing coordinator heartbeat alive only while the
-    // same confirmed lease has a safe native-save completion window.
-    fn safe_reconnect_writer_window(
-        idle_expires_at_ms: u64,
-        hard_expires_at_ms: u64,
-        observed_at: UnixMillis,
-    ) -> bool {
-        observed_at
-            .value()
-            .checked_add(SAVE_RECONNECT_AUTHORITY_RESERVE_MS)
-            .is_some_and(|finish_by| finish_by < idle_expires_at_ms.min(hard_expires_at_ms))
     }
 
     fn now() -> Result<UnixMillis, ShippingCompositionError> {
