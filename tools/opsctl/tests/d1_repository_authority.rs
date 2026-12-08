@@ -664,7 +664,10 @@ fn legacy_and_successor_pas2_revisions_have_distinct_governed_roles() -> Result<
         current_successor_files[14]["name"],
         STAGING_LEGACY_RETIREMENT_REVISION
     );
-    assert_eq!(current_successor_files[15]["name"], RETIREMENT_ANCESTRY_REVISION);
+    assert_eq!(
+        current_successor_files[15]["name"],
+        RETIREMENT_ANCESTRY_REVISION
+    );
     assert_eq!(
         current_successor_files[10]["name"],
         CURRENT_COLD_RETIREMENT_REVISION
