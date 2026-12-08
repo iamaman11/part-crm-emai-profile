@@ -106,6 +106,7 @@ pub enum Cause {
     BrowserUnavailable,
     BrowserConfigMismatch,
     BrowserProfileBusy,
+    BrowserOperationInProgress,
     BrowserLocalCacheUnavailable,
     BrowserRecoveryRequired,
     BrowserRouteUnstable,
@@ -664,6 +665,11 @@ fn next_safe_step(record: &Observation) -> &'static str {
         (Stage::BrowserPreflight | Stage::CamouhostLaunch, Outcome::Failed, _) => {
             "RETRY_THROUGH_OWNED_OPEN"
         }
+        (Stage::OpenRequested, Outcome::Failed, _)
+            if record.cause == Cause::BrowserOperationInProgress =>
+        {
+            "WAIT_FOR_EXISTING_PROFILE_OPERATION"
+        }
         (Stage::OpenRequested, Outcome::Failed, _) => "RECHECK_OWNED_RECOVERY",
         _ => "NO_RECOMMENDATION",
     }
@@ -718,6 +724,17 @@ fn latest_operation_summary(records: &[Observation]) -> String {
             "CLOUD_NOT_CONFIRMED_LOCAL_DATA_RETAINED_OR_UNPROVEN",
             "PRESERVE_LOCAL_CHECK_NETWORK_THEN_OWNED_SYNC",
         ),
+        None if same_operation().any(|record| {
+            record.stage == Stage::OpenRequested
+                && record.outcome == Outcome::Failed
+                && record.cause == Cause::BrowserOperationInProgress
+        }) =>
+        {
+            (
+                "OPEN_BLOCKED_BY_EXISTING_OPERATION",
+                "WAIT_FOR_EXISTING_PROFILE_OPERATION",
+            )
+        }
         None if same_operation().any(|record| {
             record.stage == Stage::OpenRequested && record.outcome == Outcome::Failed
         }) =>
@@ -1115,6 +1132,31 @@ mod tests {
         assert!(summary.contains("LATEST_OPERATION_STATUS=OPEN_FAILED"));
         assert!(summary.contains("LATEST_FAILURE_STAGE=CamouhostIdentity;CAUSE=RuntimeUnexpected"));
         assert!(!summary.contains("EXACT_CLOUD_SAVE_OBSERVED"));
+    }
+
+    #[test]
+    fn duplicate_open_reports_existing_operation_without_cloud_authority()
+    -> Result<(), serde_json::Error> {
+        let cause = Cause::BrowserOperationInProgress;
+        let serialized = serde_json::to_string(&cause)?;
+        assert_eq!(serialized, "\"BROWSER_OPERATION_IN_PROGRESS\"");
+        assert_eq!(serde_json::from_str::<Cause>(&serialized)?, cause);
+        let record = observed(
+            "op_00000001_0000000000000001",
+            Stage::OpenRequested,
+            Outcome::Failed,
+            Cloud::Unknown,
+            cause,
+        );
+        assert_eq!(
+            next_safe_step(&record),
+            "WAIT_FOR_EXISTING_PROFILE_OPERATION"
+        );
+        let summary = latest_operation_summary(&[record]);
+        assert!(summary.contains("LATEST_OPERATION_STATUS=OPEN_BLOCKED_BY_EXISTING_OPERATION"));
+        assert!(summary.contains("AUTHORITY=OBSERVATION_ONLY"));
+        assert!(!summary.contains("EXACT_CLOUD_SAVE_OBSERVED"));
+        Ok(())
     }
 
     #[test]
