@@ -126,6 +126,9 @@ export function ProfileOpenAction({
             onError(null);
             try {
               openProfileSaveStatus(tenantId, actorId, profile.profileId, profile.version, intentStatus);
+              // Recovery may outlast a paused Open observation. Resume the
+              // existing read-only window without replaying either command.
+              void observation.startRecovery();
             } catch {
               onError(new Error('Could not open Save status in the installed Profile Bridge.'));
             }

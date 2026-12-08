@@ -60,8 +60,14 @@ pub enum Stage {
     SyncCommitRequest,
     SyncCommitObserve,
     SyncColdProof,
+    SyncOwnershipCheck,
     SyncRetirementAdmission,
     GenerationFetchVerify,
+    GenerationHttpHeaders,
+    GenerationHttpBodyWait,
+    GenerationSinkWrite,
+    GenerationSpoolFlush,
+    GenerationSpoolReadback,
     GenerationSha256Open,
     GenerationMetadataVerify,
     GenerationSha256StreamCopy,
@@ -249,7 +255,11 @@ pub fn record_current(
 /// existing disposable Windows QA runner's stderr. Only successful boundaries
 /// call this; a diagnostic never grants Save, retry, Restore or R2 retirement.
 pub(crate) fn record_generation_phase(stage: Stage, started: Instant) {
-    let elapsed_ms = u64::try_from(started.elapsed().as_millis())
+    record_generation_duration(stage, started.elapsed());
+}
+
+pub(crate) fn record_generation_duration(stage: Stage, elapsed: std::time::Duration) {
+    let elapsed_ms = u64::try_from(elapsed.as_millis())
         .unwrap_or(u64::MAX)
         .min(86_400_000);
     record_current(
@@ -718,7 +728,18 @@ fn latest_operation_summary(records: &[Observation]) -> String {
                 && record.outcome == Outcome::Succeeded
                 && record.cloud == Cloud::CommittedExact =>
         {
-            ("EXACT_CLOUD_SAVE_OBSERVED", "NORMAL_NEXT_OPEN")
+            let ownership_unconfirmed = same_operation()
+                .rev()
+                .find(|event| event.stage == Stage::SyncOwnershipCheck)
+                .is_some_and(|event| event.outcome == Outcome::Unconfirmed);
+            (
+                "EXACT_CLOUD_SAVE_OBSERVED",
+                if ownership_unconfirmed {
+                    "CHECK_CLOUD_OWNERSHIP"
+                } else {
+                    "NORMAL_NEXT_OPEN"
+                },
+            )
         }
         Some(_) => (
             "CLOUD_NOT_CONFIRMED_LOCAL_DATA_RETAINED_OR_UNPROVEN",
@@ -905,8 +926,14 @@ mod tests {
             (Stage::SyncObjectVerify, "SYNC_OBJECT_VERIFY"),
             (Stage::SyncCommitRequest, "SYNC_COMMIT_REQUEST"),
             (Stage::SyncCommitObserve, "SYNC_COMMIT_OBSERVE"),
+            (Stage::SyncOwnershipCheck, "SYNC_OWNERSHIP_CHECK"),
             (Stage::SyncRetirementAdmission, "SYNC_RETIREMENT_ADMISSION"),
             (Stage::GenerationFetchVerify, "GENERATION_FETCH_VERIFY"),
+            (Stage::GenerationHttpHeaders, "GENERATION_HTTP_HEADERS"),
+            (Stage::GenerationHttpBodyWait, "GENERATION_HTTP_BODY_WAIT"),
+            (Stage::GenerationSinkWrite, "GENERATION_SINK_WRITE"),
+            (Stage::GenerationSpoolFlush, "GENERATION_SPOOL_FLUSH"),
+            (Stage::GenerationSpoolReadback, "GENERATION_SPOOL_READBACK"),
             (Stage::GenerationSha256Open, "GENERATION_SHA256_OPEN"),
             (
                 Stage::GenerationMetadataVerify,
@@ -1068,6 +1095,30 @@ mod tests {
             latest_operation_summary(&newer_open)
                 .contains("LATEST_OPERATION_STATUS=IN_PROGRESS_OR_UNPROVEN")
         );
+    }
+
+    #[test]
+    fn post_save_unconfirmed_ownership_preserves_receipt_and_safe_next_step() {
+        let operation = "op_00000001_0000000000000001";
+        let records = [
+            observed(
+                operation,
+                Stage::CloudSaveConfirmed,
+                Outcome::Succeeded,
+                Cloud::CommittedExact,
+                Cause::None,
+            ),
+            observed(
+                operation,
+                Stage::SyncOwnershipCheck,
+                Outcome::Unconfirmed,
+                Cloud::CommittedExact,
+                Cause::CoordinatorUncertain,
+            ),
+        ];
+        let summary = latest_operation_summary(&records);
+        assert!(summary.contains("LATEST_OPERATION_STATUS=EXACT_CLOUD_SAVE_OBSERVED"));
+        assert!(summary.contains("NEXT_STEP=CHECK_CLOUD_OWNERSHIP"));
     }
 
     #[test]

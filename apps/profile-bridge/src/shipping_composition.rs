@@ -2885,18 +2885,66 @@ mod windows {
             message,
             status == ProfileSaveStatus::Pending,
         ) {
-            let saved = run_closed_sync(intent)?;
-            let result = if saved {
-                "Cloud save confirmed."
-            } else {
-                "There were no pending changes to save."
-            };
-            windows_desktop_ui::show_profile_save_status(result, false);
+            let completion = run_closed_sync(intent)?;
+            windows_desktop_ui::show_profile_save_status(completion.message(), false);
         }
         Ok(())
     }
 
-    pub fn run_closed_sync(intent: &InitialProfileOpen) -> Result<bool, ShippingCompositionError> {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum ClosedSyncCompletion {
+        NoPendingChanges,
+        SavedOwnershipAvailable,
+        SavedOwnershipUnconfirmed,
+    }
+
+    impl ClosedSyncCompletion {
+        fn message(self) -> &'static str {
+            match self {
+                Self::NoPendingChanges => "There were no pending changes to save.",
+                Self::SavedOwnershipAvailable => {
+                    "Cloud save confirmed. Ownership was available at the last check."
+                }
+                Self::SavedOwnershipUnconfirmed => {
+                    "Cloud save confirmed. Current ownership could not be confirmed. Check Save status before reopening."
+                }
+            }
+        }
+    }
+
+    fn confirmed_save_completion(
+        ownership: Result<ClosedOwnershipObservation, ShippingCompositionError>,
+    ) -> ClosedSyncCompletion {
+        match ownership {
+            Ok(ClosedOwnershipObservation::Free) => ClosedSyncCompletion::SavedOwnershipAvailable,
+            _ => ClosedSyncCompletion::SavedOwnershipUnconfirmed,
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn confirmed_save_is_not_revoked_by_unconfirmed_ownership() {
+        use ClosedSyncCompletion::*;
+        assert_eq!(
+            confirmed_save_completion(Ok(ClosedOwnershipObservation::Free)),
+            SavedOwnershipAvailable
+        );
+        for observation in [
+            Ok(ClosedOwnershipObservation::Blocked),
+            Ok(ClosedOwnershipObservation::RecoveryRequired),
+            Err(ShippingCompositionError::SyncUnconfirmed),
+            Err(ShippingCompositionError::SyncVersionConflict),
+        ] {
+            assert_eq!(
+                confirmed_save_completion(observation),
+                SavedOwnershipUnconfirmed
+            );
+        }
+    }
+
+    pub fn run_closed_sync(
+        intent: &InitialProfileOpen,
+    ) -> Result<ClosedSyncCompletion, ShippingCompositionError> {
         // One short-lived process owns explicit closed-profile recovery.
         // The same bounded Sync code runs inline after normal native Close.
         // Dirty/pending evidence survives exhausted retries and process death.
@@ -2933,20 +2981,52 @@ mod windows {
             None,
             &mut SaveReopenGate::default(),
         )?;
-        // A no-op closed recovery can still have an uncertain previous
-        // Release. Verify the existing cloud copy and recover only through
-        // the same original-device Coordinator owner, without a new Save.
-        if confirmed.is_none() && initial.base_generation_id().is_some() {
-            if recover_clean_cloud_ownership(intent, &binding, &root, &config.control_plane_origin)?
-                != ClosedOwnershipObservation::Free
+        // A reconciled exact Save may have completed without a fresh lease.
+        // Recover ownership under the same closed-operation admission, using
+        // the existing original-device claim only if the Coordinator requires
+        // it. Never replay a Commit or turn a confirmed Save into a failure.
+        let completion = if confirmed.is_some() {
+            let started = Instant::now();
+            let ownership = recover_clean_cloud_ownership(
+                intent,
+                &binding,
+                &root,
+                &config.control_plane_origin,
+            );
+            let result = confirmed_save_completion(ownership);
+            let (outcome, cause) = if result == ClosedSyncCompletion::SavedOwnershipAvailable {
+                (Outcome::Succeeded, Cause::None)
+            } else {
+                (Outcome::Unconfirmed, Cause::CoordinatorUncertain)
+            };
+            report::record_current(
+                Stage::SyncOwnershipCheck,
+                outcome,
+                Cloud::CommittedExact,
+                cause,
+                u64::try_from(started.elapsed().as_millis())
+                    .unwrap_or(u64::MAX)
+                    .min(86_400_000),
+            );
+            result
+        } else {
+            // A no-op closed recovery may also need to clear a previous
+            // uncertain Release, but it has no new Save receipt.
+            if initial.base_generation_id().is_some()
+                && recover_clean_cloud_ownership(
+                    intent,
+                    &binding,
+                    &root,
+                    &config.control_plane_origin,
+                )? != ClosedOwnershipObservation::Free
             {
                 return Err(ShippingCompositionError::SyncLeaseConflict);
             }
-        }
+            ClosedSyncCompletion::NoPendingChanges
+        };
         // The expensive optional cold GET must not hold the per-profile Sync
         // admission. The next Close can now commit without waiting for it.
         drop(sync_owner);
-        let saved = confirmed.is_some();
         if let Some((generation, version)) = confirmed {
             try_admit_retirement_after_confirmed_save(
                 intent,
@@ -2957,7 +3037,7 @@ mod windows {
                 version,
             );
         }
-        Ok(saved)
+        Ok(completion)
     }
 
     // Called only with the profile admission already held by either the normal

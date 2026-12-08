@@ -420,9 +420,19 @@ fn sha256_lower_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-pub(super) fn inventory(
+/// Shared structural scan. A Rescue already published does not compare the
+/// current source bytes with its historical receipt; only a new Rescue needs
+/// a content inventory of the current source.
+pub(super) struct InventoryScan {
+    answer: ProfileObservation,
+    files: Vec<PathBuf>,
+    directories: Vec<PathBuf>,
+    sidecars: Vec<PathBuf>,
+}
+
+pub(super) fn scan_inventory(
     root: &MaterializationRoot,
-) -> Result<ProfileObservation, InventoryFailure> {
+) -> Result<InventoryScan, InventoryFailure> {
     let mut answer = ProfileObservation::default();
     let mut sidecars = Vec::new();
     let mut files: Vec<PathBuf> = Vec::new();
@@ -487,6 +497,72 @@ pub(super) fn inventory(
             }
         }
     }
+    Ok(InventoryScan {
+        answer,
+        files,
+        directories,
+        sidecars,
+    })
+}
+
+impl InventoryScan {
+    pub(super) fn is_pristine(&self) -> bool {
+        self.answer.files == 1 && self.answer.directories == 0
+    }
+
+    /// Preserve complete source readability, including SQLite/WAL, without
+    /// calculating an unused digest or revalidating historical sidecar bindings.
+    /// This is not a content identity or CURRENT verification. The existing
+    /// independent rescue is still fully hashed against its own receipt.
+    pub(super) fn verify_readable(&self) -> Result<(), InventoryFailure> {
+        let mut buffer = [0u8; 64 * 1024];
+        for path in &self.files {
+            let mut file = read_at(File::open(path), "OPEN_FILE", path)?;
+            let before = read_at(file.metadata(), "FILE_METADATA", path)?;
+            if !before.is_file() || is_reparse(&before) {
+                return Err(InventoryFailure::at("SPECIAL_ENTRY", path));
+            }
+            let mut total = 0u64;
+            loop {
+                let read = read_at(file.read(&mut buffer), "READ_FILE", path)?;
+                if read == 0 {
+                    break;
+                }
+                total = total
+                    .checked_add(read as u64)
+                    .ok_or_else(|| InventoryFailure::at("SIZE_LIMIT", path))?;
+                if total > before.len() {
+                    return Err(InventoryFailure::at("CONCURRENT_MODIFICATION", path));
+                }
+            }
+            let after = read_at(file.metadata(), "FILE_METADATA", path)?;
+            if total != before.len()
+                || after.len() != before.len()
+                || after.modified().ok() != before.modified().ok()
+            {
+                return Err(InventoryFailure::at("CONCURRENT_MODIFICATION", path));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn inventory(
+    root: &MaterializationRoot,
+) -> Result<ProfileObservation, InventoryFailure> {
+    inventory_from_scan(root, scan_inventory(root)?)
+}
+
+pub(super) fn inventory_from_scan(
+    root: &MaterializationRoot,
+    scan: InventoryScan,
+) -> Result<ProfileObservation, InventoryFailure> {
+    let InventoryScan {
+        mut answer,
+        mut files,
+        mut directories,
+        sidecars,
+    } = scan;
     // Full content evidence includes WAL/N+1. Never open a SQLite connection or
     // checkpoint a database. Hash only regular files with bounded streaming reads.
     files.sort();
