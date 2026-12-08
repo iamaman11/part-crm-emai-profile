@@ -1148,7 +1148,10 @@ mod tests {
             Cloud::Unknown,
             cause,
         );
-        assert_eq!(next_safe_step(&record), "WAIT_FOR_EXISTING_PROFILE_OPERATION");
+        assert_eq!(
+            next_safe_step(&record),
+            "WAIT_FOR_EXISTING_PROFILE_OPERATION"
+        );
         let summary = latest_operation_summary(&[record]);
         assert!(summary.contains("LATEST_OPERATION_STATUS=OPEN_BLOCKED_BY_EXISTING_OPERATION"));
         assert!(summary.contains("AUTHORITY=OBSERVATION_ONLY"));
