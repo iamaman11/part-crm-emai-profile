@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Read-only D1 proof: only CURRENT's exact journal-linked VERIFIED predecessor is visible.
+"""Read-only D1 proof: eligible VERIFIED ancestors of exact CURRENT only.
 
-This is a candidate descriptor, NOT a durable Camoufox WORKING/LKG certificate,
-old-key availability proof, signed R2 capability or prune permission.
+The descriptor is not a native cold-restore proof or an R2 deletion permission.
+The D1 retirement admission remains independently guarded.
 """
 
 from __future__ import annotations
@@ -16,13 +16,13 @@ ADAPTER = ROOT / "crates/cloudflare-adapters/src/d1_profile_generation_successor
 FIXTURE = ROOT / "scripts/test-device-generation-commit-d1.py"
 
 
-def predecessor_query() -> str:
+def retirement_query() -> str:
     # Execute the actual production D1 adapter query, not a separately
     # paraphrased SQL test. The fixture's D1 mutations are governed by the
     # canonical migrations and existing trigger-owned successor command.
     source = ADAPTER.read_text(encoding="utf-8")
     match = re.search(
-        r'const LOAD_VERIFIED_PREDECESSOR_OF_ACTIVE: &str = r#"(.*?)"#;',
+        r'const LOAD_VERIFIED_RETIREMENT_ANCESTORS: &str = r#"(.*?)"#;',
         source,
         flags=re.DOTALL,
     )
@@ -38,13 +38,20 @@ def main() -> int:
     base = fixture["BASE"]
     current = fixture["CANDIDATE"]
     winner = fixture["WINNER"]
-    query = predecessor_query()
+    query = retirement_query()
     connection = fixture["seed"]()
     try:
-        def find(target: str, *, tenant_id: str = tenant):
-            return connection.execute(query, (tenant_id, profile, target)).fetchone()
+        # The production query reads retirement receipts as well as the immutable
+        # successor journal. Execute it against the actual upgraded D1 schema.
+        for revision in range(37, 48):
+            matches = list((ROOT / "migrations/d1-successor-v2").glob(f"{revision:04d}_*.sql"))
+            assert len(matches) == 1, (revision, matches)
+            connection.executescript(matches[0].read_text(encoding="utf-8"))
 
-        # A VERIFIED base without a committed N+1 does not invent a previous LKG.
+        def find(target: str, *, tenant_id: str = tenant, device: str = fixture["DEVICE"]):
+            return connection.execute(query, (tenant_id, profile, target, device, target)).fetchone()
+
+        # A VERIFIED base without a committed N+1 does not invent an ancestor.
         assert find(base) is None
         fixture["insert_device_commit"](connection, fixture["command_values"]())
         connection.commit()
@@ -56,10 +63,11 @@ def main() -> int:
         assert row["container_digest"] == "b" * 64
         assert find(base) is None
         assert find(current, tenant_id="tenant_foreign_history") is None
+        assert find(current, device="device_foreign_history") is None
 
         # Even a previously valid historical descriptor becomes ineligible
         # if CURRENT advances by an independent governed activation. Never
-        # scan by age or silently step back more than one generation.
+        # infer ancestry by age or cross an independent activation.
         fixture["owner_register"](connection, winner, 110)
         fixture["owner_verify"](connection, winner, 115)
         fixture["owner_activate"](connection, winner, 3, 120)
@@ -71,7 +79,7 @@ def main() -> int:
         assert connection.execute(
             "SELECT COUNT(*) FROM profile_generation_successor_commands"
         ).fetchone()[0] == 1
-        print("K2 D1 exact historical predecessor is read-only and fail-closed.")
+        print("K2 D1 exact retirement ancestor query is read-only and fail-closed.")
     finally:
         connection.close()
     return 0

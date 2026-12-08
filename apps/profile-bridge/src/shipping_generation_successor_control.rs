@@ -395,22 +395,30 @@ where
                 }
             })
         };
-    match authorization(transport)? {
+    use crate::user_diagnostics::report::{self, Stage};
+    let started = std::time::Instant::now();
+    let authorization_result = authorization(transport)?;
+    report::record_generation_phase(Stage::SyncUploadAuthorization, started);
+    match authorization_result {
         GenerationUploadAuthorization::Verified => {}
         GenerationUploadAuthorization::UploadRequired(capability) => {
             let mut exact = encrypted
                 .verified_file()
                 .map_err(|_| ShippingControlPlaneError::InvalidResponse)?;
+            let started = std::time::Instant::now();
             uploader
                 .put_verified_stream(&capability, &mut exact)
                 .map_err(|_| ShippingControlPlaneError::Transport)?;
+            report::record_generation_phase(Stage::SyncObjectPut, started);
             // A completed HTTP PUT is NOT verified storage.
+            let started = std::time::Instant::now();
             if !matches!(
                 authorization(transport)?,
                 GenerationUploadAuthorization::Verified
             ) {
                 return Err(ShippingControlPlaneError::HttpServerUncertain);
             }
+            report::record_generation_phase(Stage::SyncObjectVerify, started);
         }
     }
     let commit_path = successor_path(
@@ -418,6 +426,7 @@ where
         tenant,
         profile,
     );
+    let started = std::time::Instant::now();
     let committed = post(transport, &commit_path, &request).and_then(|response| {
         if response.len() > MAX_COMMIT_RESPONSE_BYTES {
             return Err(ShippingControlPlaneError::InvalidResponse);
@@ -426,6 +435,7 @@ where
             .map_err(|_| ShippingControlPlaneError::InvalidResponse)
     });
     if committed.is_ok() {
+        report::record_generation_phase(Stage::SyncCommitRequest, started);
         return Ok(());
     }
     // Lost reply might follow a real D1 CAS. Only exact read-only D1
@@ -438,6 +448,7 @@ where
         container_digest,
         container_bytes: encrypted.container_bytes(),
     };
+    let started = std::time::Instant::now();
     let bytes = post_json::<T, core::convert::Infallible, _>(
         transport,
         &successor_path(
@@ -459,6 +470,7 @@ where
     if !observed.active_exact {
         return Err(ShippingControlPlaneError::HttpServerUncertain);
     }
+    report::record_generation_phase(Stage::SyncCommitObserve, started);
     Ok(())
 }
 
@@ -1237,22 +1249,31 @@ where
             }
         })
     };
-    match authorization(transport)? {
+    use crate::user_diagnostics::report::{self, Stage};
+    let started = std::time::Instant::now();
+    let authorization_result = authorization(transport)?;
+    report::record_generation_phase(Stage::SyncUploadAuthorization, started);
+    match authorization_result {
         GenerationUploadAuthorization::Verified => {}
         GenerationUploadAuthorization::UploadRequired(capability) => {
+            let started = std::time::Instant::now();
             upload
                 .put_verified_stream(&capability, exact.ciphertext())
                 .map_err(|_| RestartExactLocalCompletionError::UploadOrCommitUncertain)?;
+            report::record_generation_phase(Stage::SyncObjectPut, started);
+            let started = std::time::Instant::now();
             if !matches!(
                 authorization(transport)?,
                 GenerationUploadAuthorization::Verified
             ) {
                 return Err(RestartExactLocalCompletionError::UploadOrCommitUncertain);
             }
+            report::record_generation_phase(Stage::SyncObjectVerify, started);
         }
     }
     // Existing Worker independently rechecks the exact uploaded R2
     // descriptor and fresh coordinator fence before its atomic D1 commit.
+    let started = std::time::Instant::now();
     let response = post_json::<T, core::convert::Infallible, _>(
         transport,
         &successor_path(
@@ -1279,6 +1300,7 @@ where
                 ShippingControlPlaneError::InvalidResponse,
             )
         })?;
+    report::record_generation_phase(Stage::SyncCommitRequest, started);
     exact
         .ciphertext()
         .recheck_and_rewind()

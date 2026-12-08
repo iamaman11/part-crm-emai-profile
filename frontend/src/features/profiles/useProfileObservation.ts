@@ -81,7 +81,9 @@ function ownershipOf(snapshot: CoordinatorResponse | null, tenantId: string, pro
     || snapshot.version < 1 || snapshot.projection.version !== snapshot.version
     || snapshot.projection.sequence !== snapshot.sequence
     || snapshot.projection.tenant_id !== tenantId || snapshot.projection.profile_id !== profileId
-    || snapshot.fencing_token !== null || snapshot.epoch !== null) return unknownOwner;
+    // Snapshot envelopes expose the same active epoch as the projection, never a fence.
+    || snapshot.fencing_token !== null || snapshot.epoch !== snapshot.projection.active_epoch
+    || (snapshot.epoch !== null && (!Number.isSafeInteger(snapshot.epoch) || snapshot.epoch < 1))) return unknownOwner;
   const p = snapshot.projection;
   if (p.status === 'dirty' || p.status === 'uncertain') return { ownership: 'recovery', activeDeviceId: null, nativeActivity: null };
   if (p.status === 'active' || p.status === 'draining'

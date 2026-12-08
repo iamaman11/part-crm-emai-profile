@@ -646,20 +646,25 @@ pub fn sync_closed_local_draft<T: MachineHttpPort, U: SignedGenerationObjectStre
             container_digest: container_digest.clone(),
             container_bytes,
         };
+        use crate::user_diagnostics::report::{self, Stage};
+        let started = std::time::Instant::now();
         let authorization: BridgeGenerationUploadCapabilityResponse =
             decode(post(transport, &path, &descriptor)?)?;
-        if let GenerationUploadAuthorization::UploadRequired(capability) =
-            decode_upload_authorization::<core::convert::Infallible>(authorization)
-                .map_err(|_| InitialProfileError::Upload)?
-        {
+        let authorization = decode_upload_authorization::<core::convert::Infallible>(authorization)
+            .map_err(|_| InitialProfileError::Upload)?;
+        report::record_generation_phase(Stage::SyncUploadAuthorization, started);
+        if let GenerationUploadAuthorization::UploadRequired(capability) = authorization {
             let mut sealed_file = encrypted
                 .verified_file()
                 .map_err(|_| InitialProfileError::Upload)?;
+            let started = std::time::Instant::now();
             uploader
                 .put_verified_stream(&capability, &mut sealed_file)
                 .map_err(|_| InitialProfileError::Upload)?;
+            report::record_generation_phase(Stage::SyncObjectPut, started);
         }
         // Worker re-verifies exact R2 BPGC descriptor before its atomic D1 CAS.
+        let started = std::time::Instant::now();
         let receipt: InitialGenerationCommitted = decode(post(
             transport,
             &path,
@@ -678,6 +683,7 @@ pub fn sync_closed_local_draft<T: MachineHttpPort, U: SignedGenerationObjectStre
         {
             return Err(InitialProfileError::Commit);
         }
+        report::record_generation_phase(Stage::SyncCommitRequest, started);
         Ok(())
     })();
     // Even an unknown publication must stop accepting native reopens and

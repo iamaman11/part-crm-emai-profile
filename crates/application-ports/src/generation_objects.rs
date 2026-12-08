@@ -1,6 +1,6 @@
 use crate::generations::GenerationPortError;
 use core::future::Future;
-use profile_platform_primitives::{GenerationId, ProfileId, TenantScope};
+use profile_platform_primitives::{DeviceId, GenerationId, ProfileId, TenantScope};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GenerationObjectUploadOutcome {
@@ -212,17 +212,18 @@ pub trait GenerationObjectDescriptorVerifyPort {
     ) -> impl Future<Output = Result<bool, GenerationPortError>>;
 }
 
-/// Read-only predecessor candidate from the existing D1 successor journal.
-/// Not WORKING/LKG evidence: R2 bytes, old root key and compatible Camoufox
-/// must independently pass an authorized cold launch before any recovery or prune.
-/// The requester may name CURRENT but never choose the historical generation.
-pub trait VerifiedPredecessorObjectReferencePort {
-    fn load_verified_predecessor_of_active(
+/// Bounded, read-only retirement candidates from the existing successor journal.
+/// Only verified ancestors of exact CURRENT may be considered. Selection never
+/// grants deletion: the Worker verifies descriptors and D1 rechecks authority.
+/// The requester may name CURRENT but never choose historical generations.
+pub trait VerifiedRetirementAncestorReferencePort {
+    fn load_verified_retirement_ancestors(
         &self,
         scope: &TenantScope,
         profile_id: &ProfileId,
         current_generation_id: &GenerationId,
-    ) -> impl Future<Output = Result<Option<GenerationObjectCatalogReference>, GenerationPortError>>;
+        device_id: &DeviceId,
+    ) -> impl Future<Output = Result<Vec<GenerationObjectCatalogReference>, GenerationPortError>>;
 }
 
 /// Loads the one server-authoritative active VERIFIED generation object reference for a Profile.

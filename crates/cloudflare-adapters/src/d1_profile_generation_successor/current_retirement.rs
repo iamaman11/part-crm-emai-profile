@@ -45,6 +45,19 @@ FROM profile_generation_retirement_intents
 WHERE tenant_id=? AND profile_id=? AND generation_id=?
 "#;
 
+// An admission may have succeeded before its HTTP response was lost.
+// Re-observe the same native CURRENT proof, never a new deletion grant.
+const OBSERVE_CURRENT_PROOF_ADMISSION: &str = r#"
+SELECT generation_id FROM profile_generation_retirement_intents
+WHERE tenant_id=? AND profile_id=? AND observed_current_generation_id=?
+ AND expected_profile_version=?
+ AND current_object_key=? AND current_metadata_digest=? AND current_container_digest=?
+ AND sealed_current_native_sha256=? AND restored_current_native_sha256=?
+ AND admitted_by_actor_id=? AND admitted_by_device_id=?
+ AND admission_provenance='NATIVE_COLD_CURRENT'
+LIMIT 1
+"#;
+
 const DUE: &str = r#"
 SELECT tenant_id,profile_id,generation_id,object_key,metadata_digest,
  container_digest,not_before_at_ms
@@ -183,6 +196,36 @@ impl D1ProfileGenerationSuccessorCommitJournal {
         Err(result
             .err()
             .unwrap_or_else(|| invalid("retirement admission missing")))
+    }
+
+    /// Read-only replay after the Worker has independently verified the same
+    /// CURRENT proof. A prior exact intent remains evidence after R2 deletion.
+    pub async fn observe_cold_current_retirement_admission(
+        &self,
+        actor: &ActorContext,
+        device: &DeviceId,
+        current: &GenerationObjectCatalogReference,
+        expected_version: u64,
+        native_sha256: &str,
+    ) -> Result<bool> {
+        Ok(query!(
+            &self.database,
+            OBSERVE_CURRENT_PROOF_ADMISSION,
+            actor.tenant_scope().tenant_id().as_str(),
+            current.profile_id().as_str(),
+            current.generation_id().as_str(),
+            signed(expected_version)?,
+            current.object_key(),
+            current.metadata_digest(),
+            current.container_digest(),
+            native_sha256,
+            native_sha256,
+            actor.actor_id().as_str(),
+            device.as_str(),
+        )?
+        .first::<String>(Some("generation_id"))
+        .await?
+        .is_some())
     }
 
     /// Explicit historical staging admission for an already-saved VERIFIED

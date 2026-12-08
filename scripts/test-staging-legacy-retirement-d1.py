@@ -260,11 +260,141 @@ def test_signed_old_put_expiry_is_an_admission_fence() -> None:
         db.close()
 
 
+def test_native_current_proof_retires_skipped_ancestor() -> None:
+    db = setup()
+    try:
+        # Publish one more exact successor through the actual governed journal.
+        newest = "generation_rapid_reopen_current"
+        db.execute(
+            "UPDATE profile_coordinator_projections SET coordinator_status='active',"
+            "active_session_id=?,active_device_id=?,active_epoch=1,"
+            "idle_expires_at_ms=1000,hard_expires_at_ms=2000 "
+            "WHERE tenant_id=? AND profile_id=?",
+            (FX["SESSION"], FX["DEVICE"], FX["TENANT"], FX["PROFILE"]),
+        )
+        db.execute(
+            "INSERT INTO profile_generation_successor_commands "
+            "(tenant_id,profile_id,base_generation_id,generation_id,command_actor_id,"
+            "device_id,authority_kind,object_key,metadata_digest,container_digest,"
+            "container_bytes,expected_profile_version,coordinator_session_id,"
+            "coordinator_fencing_token_digest,coordinator_epoch,coordinator_version,"
+            "coordinator_sequence,executed_at_ms) "
+            "SELECT tenant_id,profile_id,generation_id,?,command_actor_id,device_id,"
+            "'INTERACTIVE_LAUNCH',?,?,?,container_bytes,3,coordinator_session_id,"
+            "coordinator_fencing_token_digest,coordinator_epoch,coordinator_version,"
+            "coordinator_sequence,400 FROM profile_generation_successor_commands "
+            "WHERE tenant_id=? AND profile_id=? AND generation_id=?",
+            (newest, FX["canonical_key"](newest), "1" * 64, "2" * 64,
+             FX["TENANT"], FX["PROFILE"], FX["CANDIDATE"]),
+        )
+        db.execute(
+            "INSERT INTO device_authorizations "
+            "(tenant_id,device_id,profile_id,generation_id,version,status,"
+            "evidence_reference,authorized_by_actor_id,updated_by_actor_id,"
+            "authorized_at_ms,updated_at_ms,revoked_at_ms) "
+            "VALUES (?,?,?,?,1,'ACTIVE','rapid_reopen_current',?,?,450,450,NULL)",
+            (FX["TENANT"], FX["DEVICE"], FX["PROFILE"], newest,
+             FX["OWNER"], FX["OWNER"]),
+        )
+        db.execute(
+            "UPDATE profile_coordinator_projections SET coordinator_status='idle',"
+            "active_session_id=NULL,active_device_id=NULL,active_epoch=NULL,"
+            "idle_expires_at_ms=NULL,hard_expires_at_ms=NULL,projected_at_ms=460 "
+            "WHERE tenant_id=? AND profile_id=?",
+            (FX["TENANT"], FX["PROFILE"]),
+        )
+        current = dict(
+            observed_current_generation_id=newest,
+            expected_profile_version=4,
+            current_object_key=FX["canonical_key"](newest),
+            current_metadata_digest="1" * 64,
+            current_container_digest="2" * 64,
+        )
+        assert tuple(db.execute(
+            "SELECT status,version,active_generation_id FROM browser_profiles "
+            "WHERE tenant_id=? AND profile_id=?",
+            (FX["TENANT"], FX["PROFILE"]),
+        ).fetchone()) == ("READY", 4, newest)
+        NATIVE["denied"](db, **current)
+        # 0046 admits only the immediate predecessor, leaving BASE stranded.
+        NATIVE["admit"](
+            db, **current, generation_id=FX["CANDIDATE"],
+            object_key=FX["canonical_key"](FX["CANDIDATE"]),
+            metadata_digest=FX["METADATA_DIGEST"], container_digest=FX["CONTAINER_DIGEST"],
+        )
+        db.execute("UPDATE profile_generation_retirement_intents SET deleted_at_ms=360500")
+        db.commit()
+
+        ancestor_migration = ROOT / "migrations/d1-successor-v2/0047_profile_retirement_ancestry.sql"
+        db.executescript(ancestor_migration.read_text(encoding="utf-8"))
+        # Exercise the actual Rust D1 selection SQL, not a second query fixture.
+        rust = (ROOT / "crates/cloudflare-adapters/src/d1_profile_generation_successor.rs").read_text(
+            encoding="utf-8"
+        )
+        query = rust.split('const LOAD_VERIFIED_RETIREMENT_ANCESTORS: &str = r#"', 1)[1].split('"#;', 1)[0]
+        params = (FX["TENANT"], FX["PROFILE"], newest, FX["DEVICE"], newest)
+        assert [row["generation_id"] for row in db.execute(query, params)] == [FX["BASE"]]
+
+        # A verified unrelated generation is not an ancestor and cannot borrow
+        # the native proof even if the same device holds its grant.
+        NATIVE["denied"](
+            db, **current, generation_id=OLDER, object_key=FX["canonical_key"](OLDER),
+        )
+        db.execute(
+            "INSERT INTO device_authorizations "
+            "(tenant_id,device_id,profile_id,generation_id,version,status,"
+            "evidence_reference,authorized_by_actor_id,updated_by_actor_id,"
+            "authorized_at_ms,updated_at_ms,revoked_at_ms) "
+            "VALUES (?,?,?,?,1,'ACTIVE','other_device',?,?,470,470,NULL)",
+            (FX["TENANT"], "device_other_ancestor_test", FX["PROFILE"], FX["BASE"],
+             FX["OWNER"], FX["OWNER"]),
+        )
+        assert db.execute(query, params).fetchall() == []
+        NATIVE["denied"](db, **current)
+        db.execute(
+            "DELETE FROM device_authorizations WHERE generation_id=? AND device_id=?",
+            (FX["BASE"], "device_other_ancestor_test"),
+        )
+        NATIVE["denied"](db, **{**current, "expected_profile_version": 3})
+        NATIVE["denied"](db, **current, not_before_at_ms=360499)
+        NATIVE["admit"](db, **current)
+        assert db.execute(query, params).fetchall() == []
+        receipts = db.execute(
+            "SELECT generation_id,admission_provenance,deleted_at_ms "
+            "FROM profile_generation_retirement_intents ORDER BY generation_id"
+        ).fetchall()
+        assert {row["generation_id"] for row in receipts} == {FX["BASE"], FX["CANDIDATE"]}
+        assert all(row["admission_provenance"] == "NATIVE_COLD_CURRENT" for row in receipts)
+        # Exact response reconciliation survives retirement, but cannot borrow
+        # an earlier CURRENT, a different actor/device or a different proof.
+        journal = (ROOT / "crates/cloudflare-adapters/src/d1_profile_generation_successor/current_retirement.rs").read_text(
+            encoding="utf-8"
+        )
+        observe = journal.split('const OBSERVE_CURRENT_PROOF_ADMISSION: &str = r#"', 1)[1].split('"#;', 1)[0]
+        observation = (FX["TENANT"], FX["PROFILE"], newest, 4,
+                       FX["canonical_key"](newest), "1" * 64, "2" * 64,
+                       "f" * 64, "f" * 64, FX["OWNER"], FX["DEVICE"])
+        assert db.execute(observe, observation).fetchone() is not None
+        for index, value in ((2, FX["CANDIDATE"]), (3, 3), (7, "9" * 64),
+                             (9, "actor_wrong_test"), (10, "device_wrong_test")):
+            wrong = list(observation)
+            wrong[index] = value
+            assert db.execute(observe, wrong).fetchone() is None
+        assert db.execute(
+            "SELECT status FROM device_authorizations WHERE generation_id=? AND device_id=?",
+            (newest, FX["DEVICE"]),
+        ).fetchone()[0] == "ACTIVE"
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+    finally:
+        db.close()
+
+
 def main() -> int:
     test_staging_legacy_admission()
     test_native_cold_current_still_works_after_additive_migration()
     test_existing_terminal_receipt_survives_schema_upgrade()
     test_signed_old_put_expiry_is_an_admission_fence()
+    test_native_current_proof_retires_skipped_ancestor()
     print("Staging legacy D1 exact-key retirement: native proof separation, "
           "owner/device/CURRENT fencing, old-grant revoke, one-way receipt PASS")
     return 0

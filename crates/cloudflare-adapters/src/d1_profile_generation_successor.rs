@@ -3,7 +3,7 @@ pub use current_retirement::DueCurrentRetirement;
 
 use application_ports::generation_objects::{
     GenerationObjectCatalogReference, GenerationObjectDescriptor,
-    VerifiedPredecessorObjectReferencePort,
+    VerifiedRetirementAncestorReferencePort,
 };
 use application_ports::generations::{GenerationPortError, GenerationPortErrorClass};
 use application_ports::profile_generation_successor::{
@@ -27,34 +27,65 @@ WHERE tenant_id = ? AND profile_id = ? AND status = 'READY'
   AND active_generation_id = ?
 "#;
 
-const LOAD_VERIFIED_PREDECESSOR_OF_ACTIVE: &str = r#"
-SELECT
-    base.generation_id,
-    base.object_key,
-    base.metadata_digest,
-    base.container_digest
-FROM browser_profiles AS profile
-JOIN profile_generations AS current
-  ON current.tenant_id = profile.tenant_id
- AND current.profile_id = profile.profile_id
- AND current.generation_id = profile.active_generation_id
-JOIN profile_generation_successor_commands AS command
-  ON command.tenant_id = profile.tenant_id
- AND command.profile_id = profile.profile_id
- AND command.generation_id = current.generation_id
+const LOAD_VERIFIED_RETIREMENT_ANCESTORS: &str = r#"
+WITH RECURSIVE lineage(tenant_id, profile_id, generation_id, before_version) AS (
+    SELECT profile.tenant_id, profile.profile_id, current.generation_id, profile.version
+    FROM browser_profiles AS profile
+    JOIN profile_generations AS current
+      ON current.tenant_id = profile.tenant_id
+     AND current.profile_id = profile.profile_id
+     AND current.generation_id = profile.active_generation_id
+    WHERE profile.tenant_id = ?
+      AND profile.profile_id = ?
+      AND profile.status = 'READY'
+      AND profile.active_generation_id = ?
+      AND current.status = 'VERIFIED'
+      AND current.verification_reference IS NOT NULL
+    UNION ALL
+    SELECT command.tenant_id, command.profile_id, command.base_generation_id,
+           command.expected_profile_version
+    FROM lineage
+    JOIN profile_generation_successor_commands AS command
+      ON command.tenant_id = lineage.tenant_id
+     AND command.profile_id = lineage.profile_id
+     AND command.generation_id = lineage.generation_id
+     AND command.expected_profile_version < lineage.before_version
+)
+SELECT base.generation_id, base.object_key, base.metadata_digest, base.container_digest
+FROM lineage
 JOIN profile_generations AS base
-  ON base.tenant_id = command.tenant_id
- AND base.profile_id = command.profile_id
- AND base.generation_id = command.base_generation_id
-WHERE profile.tenant_id = ?
-  AND profile.profile_id = ?
-  AND profile.status = 'READY'
-  AND profile.active_generation_id = ?
-  AND current.status = 'VERIFIED'
-  AND current.verification_reference IS NOT NULL
+  ON base.tenant_id = lineage.tenant_id
+ AND base.profile_id = lineage.profile_id
+ AND base.generation_id = lineage.generation_id
+JOIN device_authorizations AS own
+  ON own.tenant_id = base.tenant_id
+ AND own.profile_id = base.profile_id
+ AND own.generation_id = base.generation_id
+ AND own.device_id = ?
+ AND own.status = 'ACTIVE'
+ AND own.revoked_at_ms IS NULL
+WHERE base.generation_id <> ?
   AND base.status = 'VERIFIED'
   AND base.verification_reference IS NOT NULL
-  AND base.generation_id <> current.generation_id
+  AND NOT EXISTS (
+      SELECT 1 FROM profile_generation_retirement_intents AS retired
+      WHERE retired.tenant_id = base.tenant_id AND retired.profile_id = base.profile_id
+        AND retired.generation_id = base.generation_id
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM device_authorizations AS other
+      WHERE other.tenant_id = base.tenant_id AND other.profile_id = base.profile_id
+        AND other.generation_id = base.generation_id AND other.status = 'ACTIVE'
+        AND other.device_id <> own.device_id
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM device_jobs AS job
+      WHERE job.tenant_id = base.tenant_id AND job.profile_id = base.profile_id
+        AND job.generation_id = base.generation_id
+        AND job.status NOT IN ('SUCCEEDED', 'FAILED', 'CANCELLED')
+  )
+ORDER BY lineage.before_version ASC
+LIMIT 16
 "#;
 
 #[derive(Deserialize)]
@@ -406,40 +437,44 @@ impl D1ProfileGenerationSuccessorCommitJournal {
     }
 }
 
-impl VerifiedPredecessorObjectReferencePort for D1ProfileGenerationSuccessorCommitJournal {
-    async fn load_verified_predecessor_of_active(
+impl VerifiedRetirementAncestorReferencePort for D1ProfileGenerationSuccessorCommitJournal {
+    async fn load_verified_retirement_ancestors(
         &self,
         scope: &TenantScope,
         profile_id: &ProfileId,
         current_generation_id: &GenerationId,
-    ) -> Result<Option<GenerationObjectCatalogReference>, GenerationPortError> {
-        // Maintenance cold-probe selection ALWAYS follows CURRENT's exact
-        // journal predecessor. An older live LKG must not permanently block
-        // probing/promoting a newly saved successor after key/runtime rotation.
-        let row = query!(
+        device_id: &DeviceId,
+    ) -> Result<Vec<GenerationObjectCatalogReference>, GenerationPortError> {
+        // Oldest eligible ancestors first. The immutable journal survives R2
+        // removal of intermediate generations; a rapid reopen cannot strand an
+        // earlier ancestor. The D1 admission trigger repeats all safety checks.
+        let rows = query!(
             &self.database,
-            LOAD_VERIFIED_PREDECESSOR_OF_ACTIVE,
+            LOAD_VERIFIED_RETIREMENT_ANCESTORS,
             scope.tenant_id().as_str(),
             profile_id.as_str(),
             current_generation_id.as_str(),
+            device_id.as_str(),
+            current_generation_id.as_str(),
         )
         .map_err(|_| historical_dependency_failure())?
-        .first::<HistoricalPredecessorRow>(None)
+        .all()
         .await
+        .map_err(|_| historical_dependency_failure())?
+        .results::<HistoricalPredecessorRow>()
         .map_err(|_| historical_dependency_failure())?;
-        historical_reference_from_row(row, scope, profile_id, current_generation_id)
+        rows.into_iter()
+            .map(|row| historical_reference_from_row(row, scope, profile_id, current_generation_id))
+            .collect()
     }
 }
 
 fn historical_reference_from_row(
-    row: Option<HistoricalPredecessorRow>,
+    row: HistoricalPredecessorRow,
     scope: &TenantScope,
     profile_id: &ProfileId,
     current_generation_id: &GenerationId,
-) -> Result<Option<GenerationObjectCatalogReference>, GenerationPortError> {
-    let Some(row) = row else {
-        return Ok(None);
-    };
+) -> Result<GenerationObjectCatalogReference, GenerationPortError> {
     let generation_id =
         GenerationId::parse(row.generation_id).map_err(|_| historical_integrity_failure())?;
     if generation_id == *current_generation_id
@@ -450,13 +485,13 @@ fn historical_reference_from_row(
     {
         return Err(historical_integrity_failure());
     }
-    Ok(Some(GenerationObjectCatalogReference::new(
+    Ok(GenerationObjectCatalogReference::new(
         profile_id.clone(),
         generation_id,
         row.object_key,
         row.metadata_digest,
         row.container_digest,
-    )))
+    ))
 }
 
 const fn historical_dependency_failure() -> GenerationPortError {
@@ -881,17 +916,21 @@ mod tests {
     };
 
     #[test]
-    fn only_immediate_active_verified_predecessor_is_discoverable() {
-        let query = super::LOAD_VERIFIED_PREDECESSOR_OF_ACTIVE;
+    fn retirement_discovery_follows_exact_current_lineage_and_filters_candidates() {
+        let query = super::LOAD_VERIFIED_RETIREMENT_ANCESTORS;
+        assert!(query.contains("WITH RECURSIVE lineage"));
         assert!(query.contains("profile.active_generation_id = ?"));
         assert!(query.contains("profile.status = 'READY'"));
         assert!(query.contains("current.status = 'VERIFIED'"));
-        assert!(query.contains("current.verification_reference IS NOT NULL"));
         assert!(query.contains("base.status = 'VERIFIED'"));
-        assert!(query.contains("base.verification_reference IS NOT NULL"));
-        assert!(query.contains("command.generation_id = current.generation_id"));
-        assert!(query.contains("base.generation_id = command.base_generation_id"));
-        assert!(!query.contains("ORDER BY"));
+        assert!(query.contains("command.generation_id = lineage.generation_id"));
+        assert!(query.contains("command.expected_profile_version < lineage.before_version"));
+        assert!(query.contains("base.generation_id <> ?"));
+        assert!(query.contains("own.device_id = ?"));
+        assert!(query.contains("other.device_id <> own.device_id"));
+        assert!(query.contains("profile_generation_retirement_intents AS retired"));
+        assert!(query.contains("device_jobs AS job"));
+        assert!(query.contains("LIMIT 16"));
         assert!(!query.contains("DELETE "));
         assert!(!query.contains("UPDATE "));
     }

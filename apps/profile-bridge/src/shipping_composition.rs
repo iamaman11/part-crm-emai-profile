@@ -2461,47 +2461,60 @@ mod windows {
             )
             .map_err(cold_current_proof_failure_cause)
         })();
-        let (admitted, outcome, cause) = match evidence {
-            Ok((digest, prelude)) => match cold_current_has_retirable_predecessor(&prelude) {
-                Ok(false) => {
-                    // First confirmed generation: full cold read-back passed,
-                    // but no predecessor exists and no retirement is needed.
-                    (false, Outcome::Succeeded, Cause::None)
-                }
-                Ok(true) => {
-                    let admitted = try_admit_retirement_after_cold_restore(
-                        intent, binding, origin, generation, version, digest, &prelude,
-                    );
-                    (
-                        admitted,
-                        if admitted {
-                            Outcome::Succeeded
-                        } else {
-                            Outcome::Unconfirmed
-                        },
-                        if admitted {
-                            Cause::None
-                        } else {
-                            Cause::OtherSafeFailure
-                        },
-                    )
-                }
-                Err(cause) => (false, Outcome::Unconfirmed, cause),
-            },
-            Err(cause) => {
-                eprintln!("BRIDGE_COLD_CURRENT_RETIREMENT_PROOF_DEFERRED");
-                (false, Outcome::Unconfirmed, cause)
-            }
-        };
+        let proof = evidence.and_then(|(digest, prelude)| {
+            let has_predecessor = cold_current_has_retirable_predecessor(&prelude)?;
+            Ok((digest, prelude, has_predecessor))
+        });
         let duration_ms = u64::try_from(started.elapsed().as_millis())
             .unwrap_or(u64::MAX)
             .min(86_400_000);
+        let (digest, prelude, has_predecessor) = match proof {
+            Ok(proof) => {
+                report::record_current(
+                    Stage::SyncColdProof,
+                    Outcome::Succeeded,
+                    Cloud::CommittedExact,
+                    Cause::None,
+                    duration_ms,
+                );
+                proof
+            }
+            Err(cause) => {
+                eprintln!("BRIDGE_COLD_CURRENT_RETIREMENT_PROOF_DEFERRED");
+                report::record_current(
+                    Stage::SyncColdProof,
+                    Outcome::Unconfirmed,
+                    Cloud::CommittedExact,
+                    cause,
+                    duration_ms,
+                );
+                return false;
+            }
+        };
+        if !has_predecessor {
+            // A first generation has nothing to retire.
+            return false;
+        }
+        let started = Instant::now();
+        let admitted = try_admit_retirement_after_cold_restore(
+            intent, binding, origin, generation, version, digest, &prelude,
+        );
         report::record_current(
-            Stage::SyncColdProof,
-            outcome,
+            Stage::SyncRetirementAdmission,
+            if admitted {
+                Outcome::Succeeded
+            } else {
+                Outcome::Unconfirmed
+            },
             Cloud::CommittedExact,
-            cause,
-            duration_ms,
+            if admitted {
+                Cause::None
+            } else {
+                Cause::OtherSafeFailure
+            },
+            u64::try_from(started.elapsed().as_millis())
+                .unwrap_or(u64::MAX)
+                .min(86_400_000),
         );
         admitted
     }
