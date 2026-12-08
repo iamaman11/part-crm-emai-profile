@@ -2201,10 +2201,7 @@ mod tests {
                 }),
                 Ok(())
             );
-            assert_eq!(
-                task.join().expect("heartbeat thread"),
-                Err(Error::Transport)
-            );
+            assert!(matches!(task.join(), Ok(Err(Error::Transport))));
         });
         {
             let locked = shared
@@ -2212,32 +2209,35 @@ mod tests {
                 .lock()
                 .map_err(|_| "coordinator lock poisoned")?;
             assert_eq!(locked.transport.requests.len(), 1);
-            assert!(
-                locked
-                    .cursor
-                    .as_ref()
-                    .expect("cursor")
-                    .pending_heartbeat
-                    .is_some()
-            );
+            let cursor = locked.cursor.as_ref().ok_or(Error::InvalidResponse)?;
+            assert!(cursor.pending_heartbeat.is_some());
         }
+        let mut rejected_commit_calls = 0;
         assert_eq!(
-            shared.with_successor_commit(&lease, || panic!("unknown renewal must block Commit")),
+            shared.with_successor_commit(&lease, || {
+                rejected_commit_calls += 1;
+                Ok(())
+            }),
             Err(Error::HttpServerUncertain)
         );
+        assert_eq!(rejected_commit_calls, 0);
         {
             let mut locked = shared
                 .inner
                 .lock()
                 .map_err(|_| "coordinator lock poisoned")?;
-            let cursor = locked.cursor.as_mut().expect("cursor");
+            let cursor = locked.cursor.as_mut().ok_or(Error::InvalidResponse)?;
             cursor.pending_heartbeat = None;
             cursor.timing.idle_expires_at_ms = 0;
         }
         assert_eq!(
-            shared.with_successor_commit(&lease, || panic!("expired authority must block Commit")),
+            shared.with_successor_commit(&lease, || {
+                rejected_commit_calls += 1;
+                Ok(())
+            }),
             Err(Error::HttpServerUncertain)
         );
+        assert_eq!(rejected_commit_calls, 0);
         Ok(())
     }
 
