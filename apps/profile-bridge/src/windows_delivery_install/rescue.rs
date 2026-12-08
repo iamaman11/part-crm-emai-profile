@@ -118,10 +118,10 @@ pub(super) fn ensure_rescue(
         Ok(meta) if regular_directory(&meta) => {
             // The source is not being copied or replaced on this path. Its
             // digest cannot prove anything about the immutable older rescue.
-            // Retain the source path/entry and read-open admission, including
-            // locked WAL rejection, and fully verify the independent rescue.
+            // Retain complete source readability and concurrent modification
+            // checks, including WAL, and fully verify the independent rescue.
             source
-                .verify_openable()
+                .verify_readable()
                 .map_err(|_| RescueError::new("original profile files unreadable"))?;
             #[cfg(windows)]
             println!(

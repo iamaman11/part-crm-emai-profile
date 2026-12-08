@@ -917,16 +917,10 @@ mod tests {
             (Stage::SyncRetirementAdmission, "SYNC_RETIREMENT_ADMISSION"),
             (Stage::GenerationFetchVerify, "GENERATION_FETCH_VERIFY"),
             (Stage::GenerationHttpHeaders, "GENERATION_HTTP_HEADERS"),
-            (
-                Stage::GenerationHttpBodyWait,
-                "GENERATION_HTTP_BODY_WAIT",
-            ),
+            (Stage::GenerationHttpBodyWait, "GENERATION_HTTP_BODY_WAIT"),
             (Stage::GenerationSinkWrite, "GENERATION_SINK_WRITE"),
             (Stage::GenerationSpoolFlush, "GENERATION_SPOOL_FLUSH"),
-            (
-                Stage::GenerationSpoolReadback,
-                "GENERATION_SPOOL_READBACK",
-            ),
+            (Stage::GenerationSpoolReadback, "GENERATION_SPOOL_READBACK"),
             (Stage::GenerationSha256Open, "GENERATION_SHA256_OPEN"),
             (
                 Stage::GenerationMetadataVerify,

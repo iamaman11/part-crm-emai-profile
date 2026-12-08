@@ -62,7 +62,7 @@ function profileItem(profileId: string, version: number) {
 
 function idleObservation(profile: Parameters<typeof useProfileObservation>[0]['profile']) {
   return {
-    start: vi.fn(), check: vi.fn(), latestProfile: null, accessLost: false,
+    start: vi.fn(), check: vi.fn(), startRecovery: vi.fn(), latestProfile: null, accessLost: false,
     statusLabel: profile.status === 'DRAFT' ? 'Draft' : 'Ready',
     cloudCopyLabel: profile.activeGenerationId ? 'Cloud copy available' : 'Cloud copy not confirmed',
     lastCheckedAt: null, feedback: null, checking: false, problem: null,

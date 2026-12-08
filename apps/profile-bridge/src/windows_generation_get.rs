@@ -40,9 +40,7 @@ impl SignedGenerationObjectStreamGetPort for WindowsSignedGenerationObjectGet {
         use crate::native_transport::{
             HttpFailure, HttpOperation, completed, failure, note_failure,
         };
-        use crate::user_diagnostics::report::{
-            Stage, record_generation_duration,
-        };
+        use crate::user_diagnostics::report::{Stage, record_generation_duration};
         let transport = crate::native_transport::shared()?;
         let started = std::time::Instant::now();
         transport.runtime.block_on(async {

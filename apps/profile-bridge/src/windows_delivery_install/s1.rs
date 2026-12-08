@@ -510,15 +510,37 @@ impl InventoryScan {
         self.answer.files == 1 && self.answer.directories == 0
     }
 
-    /// Check that all source files are ordinary and can be opened, including
-    /// SQLite/WAL. This is not a content or CURRENT verification. The existing
+    /// Preserve complete source readability, including SQLite/WAL, without
+    /// calculating an unused digest or revalidating historical sidecar bindings.
+    /// This is not a content identity or CURRENT verification. The existing
     /// independent rescue is still fully hashed against its own receipt.
-    pub(super) fn verify_openable(&self) -> Result<(), InventoryFailure> {
+    pub(super) fn verify_readable(&self) -> Result<(), InventoryFailure> {
+        let mut buffer = [0u8; 64 * 1024];
         for path in &self.files {
-            let file = read_at(File::open(path), "OPEN_FILE", path)?;
-            let metadata = read_at(file.metadata(), "FILE_METADATA", path)?;
-            if !metadata.is_file() || is_reparse(&metadata) {
+            let mut file = read_at(File::open(path), "OPEN_FILE", path)?;
+            let before = read_at(file.metadata(), "FILE_METADATA", path)?;
+            if !before.is_file() || is_reparse(&before) {
                 return Err(InventoryFailure::at("SPECIAL_ENTRY", path));
+            }
+            let mut total = 0u64;
+            loop {
+                let read = read_at(file.read(&mut buffer), "READ_FILE", path)?;
+                if read == 0 {
+                    break;
+                }
+                total = total
+                    .checked_add(read as u64)
+                    .ok_or_else(|| InventoryFailure::at("SIZE_LIMIT", path))?;
+                if total > before.len() {
+                    return Err(InventoryFailure::at("CONCURRENT_MODIFICATION", path));
+                }
+            }
+            let after = read_at(file.metadata(), "FILE_METADATA", path)?;
+            if total != before.len()
+                || after.len() != before.len()
+                || after.modified().ok() != before.modified().ok()
+            {
+                return Err(InventoryFailure::at("CONCURRENT_MODIFICATION", path));
             }
         }
         Ok(())
