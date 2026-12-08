@@ -276,6 +276,10 @@ fn diagnostic_cause(result: &Result<(), BridgeCliError>) -> Cause {
         ))) => Cause::BrowserProfileBusy,
         #[cfg(windows)]
         Err(BridgeCliError::LaunchFailed(ShippingCompositionError::LocalOpen(
+            profile_bridge::local_browser_open::LocalOpenError::OperationInProgress,
+        ))) => Cause::BrowserOperationInProgress,
+        #[cfg(windows)]
+        Err(BridgeCliError::LaunchFailed(ShippingCompositionError::LocalOpen(
             profile_bridge::local_browser_open::LocalOpenError::BrowserNotClosedCleanly,
         ))) => Cause::BrowserRecoveryRequired,
         #[cfg(windows)]
@@ -649,18 +653,18 @@ mod tests {
             ))),
             Cause::BrowserIdentityPreparationFailed,
         );
-        for sibling in [
-            LocalOpenError::OperationInProgress,
-            LocalOpenError::LaunchConfirmation,
-        ] {
-            assert_eq!(
-                diagnostic_cause(&Err(BridgeCliError::LaunchFailed(
-                    ShippingCompositionError::LocalOpen(sibling),
-                ))),
-                Cause::BrowserUnavailable,
-                "{sibling:?} is not a proven ProfileBusy refusal",
-            );
-        }
+        assert_eq!(
+            diagnostic_cause(&Err(BridgeCliError::LaunchFailed(
+                ShippingCompositionError::LocalOpen(LocalOpenError::OperationInProgress),
+            ))),
+            Cause::BrowserOperationInProgress,
+        );
+        assert_eq!(
+            diagnostic_cause(&Err(BridgeCliError::LaunchFailed(
+                ShippingCompositionError::LocalOpen(LocalOpenError::LaunchConfirmation),
+            ))),
+            Cause::BrowserUnavailable,
+        );
     }
 
     #[test]
