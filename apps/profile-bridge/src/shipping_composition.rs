@@ -801,6 +801,29 @@ mod windows {
         }
     }
 
+    #[cfg(test)]
+    #[test]
+    fn native_activity_reports_verified_milestones_without_reopening_on_late_ready() {
+        let (wake, _receiver) = mpsc::channel();
+        let activity = NativeActivityReporter {
+            current: Arc::new(Mutex::new(None)),
+            wake,
+        };
+        activity.set(Some(NativeActivity::Opening));
+        let ready = activity.ready_callback(NativeActivity::Opening, NativeActivity::BrowserOpen);
+        ready();
+        assert_eq!(activity.activity(), Some(NativeActivity::BrowserOpen));
+        activity.closed(&Ok(()));
+        assert_eq!(activity.activity(), Some(NativeActivity::Saving));
+        activity.ready(NativeActivity::Opening, NativeActivity::BrowserOpen);
+        assert_eq!(activity.activity(), Some(NativeActivity::Saving));
+        activity.set(Some(NativeActivity::Reopening));
+        activity.ready(NativeActivity::Reopening, NativeActivity::BrowserOpenDuringSave);
+        assert_eq!(activity.activity(), Some(NativeActivity::BrowserOpenDuringSave));
+        activity.closed(&Err(crate::local_browser_open::LocalOpenError::BrowserNotClosedCleanly));
+        assert_eq!(activity.activity(), None);
+    }
+
     struct RetainedSaveHeartbeat {
         activity: NativeActivityReporter,
         thread: Option<thread::JoinHandle<()>>,

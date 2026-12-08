@@ -2245,7 +2245,7 @@ mod tests {
                 drain_deadline_ms: None,
                 pending_launch_intent_id: None,
                 pending_intent_expires_at_ms: None,
-                native_activity: None,
+                native_activity: Some(super::CoordinatorNativeActivityDto::BrowserOpen),
             },
         };
         let replay = MachineHttpResponse::new(200, serde_json::to_vec(&original)?);
@@ -2289,7 +2289,13 @@ mod tests {
             } else {
                 ShippingControlPlaneError::Transport
             };
-            assert_eq!(coordinator.heartbeat_lease(&lease), Err(first_error));
+            assert_eq!(
+                coordinator.renew_native_lease(
+                    &lease,
+                    Some(super::CoordinatorNativeActivityDto::BrowserOpen),
+                ),
+                Err(first_error)
+            );
             assert!(coordinator.heartbeat_transport_uncertain(&first_error));
             assert!(
                 coordinator
@@ -2300,7 +2306,11 @@ mod tests {
                     .is_some()
             );
             assert_eq!(coordinator.runtime_timing()?.idle_expires_at_ms(), 30_000);
-            coordinator.heartbeat_lease(&lease)?;
+            // The newer phase cannot replace an unacknowledged request.
+            coordinator.renew_native_lease(
+                &lease,
+                Some(super::CoordinatorNativeActivityDto::Saving),
+            )?;
             assert_eq!(coordinator.transport.requests.len(), 2);
             assert_eq!(coordinator.transport.snapshot_reads, 1);
             assert_eq!(
@@ -2313,7 +2323,10 @@ mod tests {
             assert_eq!(actual.sequence, 14);
             assert!(matches!(
                 actual.command,
-                CoordinatorCommandDto::RenewLease { .. }
+                CoordinatorCommandDto::RenewLease {
+                    native_activity: Some(super::CoordinatorNativeActivityDto::BrowserOpen),
+                    ..
+                }
             ));
             assert!(
                 coordinator

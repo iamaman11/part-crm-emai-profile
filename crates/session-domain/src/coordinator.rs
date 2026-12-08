@@ -694,7 +694,14 @@ impl ProfileCoordinatorState {
                 fencing_token,
                 now,
                 native_activity,
-            } => self.heartbeat(session_id, *epoch, fencing_token, *now, true, *native_activity),
+            } => self.heartbeat(
+                session_id,
+                *epoch,
+                fencing_token,
+                *now,
+                true,
+                *native_activity,
+            ),
             CoordinatorCommand::Release {
                 session_id,
                 epoch,
@@ -1620,7 +1627,7 @@ mod tests {
                     epoch: 1,
                     fencing_token: FencingToken::parse("fence_01JCOORDINATOR")?,
                     now: UnixMillis::new(at),
-                    native_activity: None,
+                    native_activity: Some(super::NativeProfileActivity::BrowserOpen),
                 },
             )?)?;
             assert_eq!(
@@ -1632,6 +1639,10 @@ mod tests {
             assert_eq!(
                 state.active_lease().map(|lease| lease.hard_expires_at()),
                 Some(UnixMillis::new(at + 100))
+            );
+            assert_eq!(
+                state.active_lease().and_then(|lease| lease.native_activity()),
+                Some(super::NativeProfileActivity::BrowserOpen)
             );
         }
         assert_eq!(state.status(), CoordinatorStatus::Active);

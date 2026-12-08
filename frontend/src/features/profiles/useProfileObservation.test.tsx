@@ -51,6 +51,7 @@ describe('Bounded profile status observation', () => {
   it('checks the selected card ownership without another metadata read or native Open', async () => {
     vi.useFakeTimers();
     vi.mocked(getCoordinator).mockResolvedValue(coordinator('active'));
+    vi.mocked(getProfile).mockResolvedValue({ ...profile, displayName: 'Status test', canOperate: true });
     function SelectedCard() {
       const observation = useProfileObservation({ tenantId: 'tenant_test', profile, observeSelected: true });
       return <div>{observation.ownershipLabel}<p>{observation.activeDeviceId}</p></div>;
@@ -66,7 +67,7 @@ describe('Bounded profile status observation', () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(15_100); });
     expect(screen.getByText('Cloud ownership available at last check')).toBeTruthy();
     expect(screen.queryByText('device_test')).toBeNull();
-    expect(getProfile).not.toHaveBeenCalled();
+    expect(getProfile).toHaveBeenCalledTimes(1); // Refresh exact CURRENT on release.
     // A different device can acquire the profile while the card stays open.
     vi.mocked(getCoordinator).mockResolvedValue(coordinator('active', 3));
     await act(async () => { await vi.advanceTimersByTimeAsync(15_100); });
@@ -75,6 +76,49 @@ describe('Bounded profile status observation', () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(15_100); });
     expect(screen.getByText('Cloud ownership not confirmed')).toBeTruthy();
     expect(screen.queryByText('device_test')).toBeNull();
+    expect(getProfile).toHaveBeenCalledTimes(1);
+  });
+
+  it('renders only native activity attached to an authenticated active lease', async () => {
+    vi.useFakeTimers();
+    const active = coordinator('active', 2);
+    const report = (native_activity: NonNullable<CoordinatorResponse['projection']['native_activity']>): CoordinatorResponse => ({
+      ...active,
+      projection: {
+        ...active.projection, native_activity,
+        idle_expires_at_ms: Date.now() + 30_000,
+        hard_expires_at_ms: Date.now() + 900_000,
+      },
+    });
+    vi.mocked(getCoordinator).mockResolvedValue(report('opening'));
+    function SelectedCard() {
+      const observation = useProfileObservation({ tenantId: 'tenant_test', profile, observeSelected: true });
+      return <div>{observation.ownershipLabel}</div>;
+    }
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(<QueryClientProvider client={client}><SelectedCard /></QueryClientProvider>);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(screen.getByText('Opening browser (last device report)')).toBeTruthy();
+    for (const [phase, label] of [
+      ['browser_open', 'Browser open (last device report)'],
+      ['saving', 'Saving closed profile (last device report)'],
+      ['reopening', 'Reopening during Save (last device report)'],
+      ['browser_open_during_save', 'Browser open during Save (last device report)'],
+    ] as const) {
+      vi.mocked(getCoordinator).mockResolvedValue(report(phase));
+      await act(async () => { await vi.advanceTimersByTimeAsync(15_100); });
+      expect(screen.getByText(label)).toBeTruthy();
+    }
+    // A server snapshot with expired evidence omits the activity.
+    vi.mocked(getCoordinator).mockResolvedValue(coordinator('active', 3));
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_100); });
+    expect(screen.getByText('Profile reserved or in use; browser or Save may be active')).toBeTruthy();
+    const inconsistent = coordinator('idle', 4);
+    vi.mocked(getCoordinator).mockResolvedValue({
+      ...inconsistent, projection: { ...inconsistent.projection, native_activity: 'browser_open' },
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_100); });
+    expect(screen.getByText('Cloud ownership not confirmed')).toBeTruthy();
     expect(getProfile).not.toHaveBeenCalled();
   });
 

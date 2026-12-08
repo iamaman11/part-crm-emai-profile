@@ -67,12 +67,14 @@ function statusLabel(status: ProfileProjection['status']): string {
 }
 
 type Ownership = 'free' | 'held' | 'recovery' | 'unknown';
+type NativeActivity = NonNullable<CoordinatorResponse['projection']['native_activity']>;
 interface OwnerObservation {
   readonly ownership: Ownership;
   readonly activeDeviceId: string | null;
+  readonly nativeActivity: NativeActivity | null;
 }
 
-const unknownOwner: OwnerObservation = { ownership: 'unknown', activeDeviceId: null };
+const unknownOwner: OwnerObservation = { ownership: 'unknown', activeDeviceId: null, nativeActivity: null };
 
 function ownershipOf(snapshot: CoordinatorResponse | null, tenantId: string, profileId: string): OwnerObservation {
   if (!snapshot || snapshot.outcome !== 'snapshot' || !snapshot.projection
@@ -81,19 +83,31 @@ function ownershipOf(snapshot: CoordinatorResponse | null, tenantId: string, pro
     || snapshot.projection.tenant_id !== tenantId || snapshot.projection.profile_id !== profileId
     || snapshot.fencing_token !== null || snapshot.epoch !== null) return unknownOwner;
   const p = snapshot.projection;
-  if (p.status === 'dirty' || p.status === 'uncertain') return { ownership: 'recovery', activeDeviceId: null };
+  if (p.status === 'dirty' || p.status === 'uncertain') return { ownership: 'recovery', activeDeviceId: null, nativeActivity: null };
   if (p.status === 'active' || p.status === 'draining'
     || p.active_session_id || p.active_device_id || p.active_epoch || p.pending_launch_intent_id
     || p.pending_intent_expires_at_ms || p.idle_expires_at_ms || p.hard_expires_at_ms || p.drain_deadline_ms) {
-    // Device identity is evidence of ownership, not the current browser
-    // window or whether the local CRM tab is running on that machine.
-    return { ownership: 'held', activeDeviceId: p.active_device_id ?? null };
+    // The DO filters expired native observations at read time. Activity
+    // requires an exact active lease, not merely an issued launch intent.
+    const nativeActivity = p.status === 'active' && p.active_session_id && p.active_device_id
+      && p.active_epoch && p.idle_expires_at_ms && p.hard_expires_at_ms
+      && p.idle_expires_at_ms <= p.hard_expires_at_ms
+      ? p.native_activity ?? null : null;
+    return { ownership: 'held', activeDeviceId: p.active_device_id ?? null, nativeActivity };
   }
-  return p.status === 'idle' ? { ownership: 'free', activeDeviceId: null } : unknownOwner;
+  return p.status === 'idle' && !p.native_activity
+    ? { ownership: 'free', activeDeviceId: null, nativeActivity: null } : unknownOwner;
 }
 
-function ownershipLabel(ownership: Ownership): string {
-  switch (ownership) {
+function ownershipLabel(owner: OwnerObservation): string {
+  switch (owner.nativeActivity) {
+    case 'opening': return 'Opening browser (last device report)';
+    case 'browser_open': return 'Browser open (last device report)';
+    case 'saving': return 'Saving closed profile (last device report)';
+    case 'reopening': return 'Reopening during Save (last device report)';
+    case 'browser_open_during_save': return 'Browser open during Save (last device report)';
+  }
+  switch (owner.ownership) {
     case 'free': return 'Cloud ownership available at last check';
     case 'held': return 'Profile reserved or in use; browser or Save may be active';
     case 'recovery': return 'Cloud ownership requires recovery';
@@ -196,6 +210,21 @@ export function useProfileObservation({ tenantId, profile, observeSelected = fal
   const owner = accessLost ? unknownOwner : selectedIsNewer
     ? selectedOwner.data ?? unknownOwner : pairedOwner;
   const ownership = owner.ownership;
+  // Refresh CURRENT once when a separately observed remote owner releases.
+  // Never poll metadata for the entire catalog or run an Open command here.
+  const priorSelectedOwner = useRef<{ tenantId: string; profileId: string; ownership: Ownership } | null>(null);
+  useEffect(() => {
+    if (!selectedOwner.data || !observeSelected || accessLost || terminal) {
+      priorSelectedOwner.current = null;
+      return;
+    }
+    const previous = priorSelectedOwner.current;
+    priorSelectedOwner.current = { tenantId, profileId: profile.profileId, ownership: selectedOwner.data.ownership };
+    if (previous?.tenantId === tenantId && previous.profileId === profile.profileId
+      && previous.ownership !== 'free' && selectedOwner.data.ownership === 'free') {
+      void query.refetch({ cancelRefetch: false });
+    }
+  }, [selectedOwner.data, observeSelected, accessLost, terminal, tenantId, profile.profileId, query.refetch]);
   const paused = activeWindow !== null && expiredWindow === activeWindow && !settled && ownership !== 'held';
   const polling = activeWindow !== null && !accessLost && !settled && !paused && !terminal;
 
@@ -280,7 +309,7 @@ export function useProfileObservation({ tenantId, profile, observeSelected = fal
       : status === 'DELETED' || status === 'DELETING'
         ? 'No available cloud copy'
         : generationId ? 'Cloud copy available' : 'Cloud copy not confirmed',
-    ownershipLabel: !terminal && !accessLost && (observeSelected || latest) ? ownershipLabel(ownership) : null,
+    ownershipLabel: !terminal && !accessLost && (observeSelected || latest) ? ownershipLabel(owner) : null,
     activeDeviceId: !terminal && !accessLost ? owner.activeDeviceId : null,
     lastCheckedAt: selectedIsNewer ? selectedOwner.dataUpdatedAt : latest ? query.dataUpdatedAt : null,
     feedback,
