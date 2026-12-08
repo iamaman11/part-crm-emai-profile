@@ -136,9 +136,15 @@ impl ProfileCoordinator {
         // An alarm may be delayed by a reserved Commit. Never present an
         // expired native report as evidence of a currently open browser.
         let now = Date::now().as_millis();
-        if projection.idle_expires_at_ms.is_none_or(|deadline| deadline <= now)
-            || projection.hard_expires_at_ms.is_none_or(|deadline| deadline <= now)
-            || projection.drain_deadline_ms.is_some_and(|deadline| deadline <= now)
+        if projection
+            .idle_expires_at_ms
+            .is_none_or(|deadline| deadline <= now)
+            || projection
+                .hard_expires_at_ms
+                .is_none_or(|deadline| deadline <= now)
+            || projection
+                .drain_deadline_ms
+                .is_some_and(|deadline| deadline <= now)
         {
             projection.native_activity = None;
         }

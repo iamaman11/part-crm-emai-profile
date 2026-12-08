@@ -31,7 +31,9 @@ pub const fn native_activity_to_wire(value: NativeProfileActivity) -> Coordinato
 }
 
 #[must_use]
-pub const fn native_activity_from_wire(value: CoordinatorNativeActivityDto) -> NativeProfileActivity {
+pub const fn native_activity_from_wire(
+    value: CoordinatorNativeActivityDto,
+) -> NativeProfileActivity {
     match value {
         CoordinatorNativeActivityDto::Opening => NativeProfileActivity::Opening,
         CoordinatorNativeActivityDto::BrowserOpen => NativeProfileActivity::BrowserOpen,

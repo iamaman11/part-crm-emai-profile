@@ -230,6 +230,7 @@ impl BackendState {
             drain_deadline_ms: None,
             pending_launch_intent_id: None,
             pending_intent_expires_at_ms: None,
+            native_activity: None,
         }
     }
 

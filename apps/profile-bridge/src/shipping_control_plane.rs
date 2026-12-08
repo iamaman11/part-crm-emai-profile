@@ -738,7 +738,10 @@ where
                 return Err(error);
             }
         };
-        let CoordinatorCommandDto::RenewLease { native_activity, .. } = &request.command else {
+        let CoordinatorCommandDto::RenewLease {
+            native_activity, ..
+        } = &request.command
+        else {
             return Err(ShippingControlPlaneError::InvalidResponse);
         };
         if response.projection.native_activity != *native_activity {
@@ -766,14 +769,16 @@ where
         if pending && response.replayed {
             self.prove_replayed_heartbeat_is_still_current(&cursor, &response)?;
         }
-        let current = self.cursor.as_mut().ok_or(ShippingControlPlaneError::InvalidResponse)?;
+        let current = self
+            .cursor
+            .as_mut()
+            .ok_or(ShippingControlPlaneError::InvalidResponse)?;
         current.version = response.version;
         current.sequence = response.sequence;
         current.timing = timing;
         current.pending_heartbeat = None;
         Ok(())
     }
-
 }
 
 impl<T> ProfileCoordinatorRuntimePort for ControlPlaneCoordinator<T>
@@ -2307,10 +2312,8 @@ mod tests {
             );
             assert_eq!(coordinator.runtime_timing()?.idle_expires_at_ms(), 30_000);
             // The newer phase cannot replace an unacknowledged request.
-            coordinator.renew_native_lease(
-                &lease,
-                Some(super::CoordinatorNativeActivityDto::Saving),
-            )?;
+            coordinator
+                .renew_native_lease(&lease, Some(super::CoordinatorNativeActivityDto::Saving))?;
             assert_eq!(coordinator.transport.requests.len(), 2);
             assert_eq!(coordinator.transport.snapshot_reads, 1);
             assert_eq!(

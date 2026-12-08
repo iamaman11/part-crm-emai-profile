@@ -1641,7 +1641,9 @@ mod tests {
                 Some(UnixMillis::new(at + 100))
             );
             assert_eq!(
-                state.active_lease().and_then(|lease| lease.native_activity()),
+                state
+                    .active_lease()
+                    .and_then(super::CoordinatorLease::native_activity),
                 Some(super::NativeProfileActivity::BrowserOpen)
             );
         }

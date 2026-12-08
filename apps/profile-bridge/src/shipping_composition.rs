@@ -222,9 +222,9 @@ mod windows {
     use crate::windows_generation_put::WindowsSignedGenerationObjectPut;
     use crate::windows_reopen_handoff::{SaveReopenGate, pipe_name, request_reopen};
     use application_ports::ProfileCoordinatorPort;
-    use control_plane_contract::coordinator_api::CoordinatorNativeActivityDto as NativeActivity;
     #[cfg(test)]
     use bridge_domain::BridgePortError;
+    use control_plane_contract::coordinator_api::CoordinatorNativeActivityDto as NativeActivity;
     use control_plane_contract::generation_initialization_api::InitialGenerationWriter;
     #[cfg(test)]
     use control_plane_contract::profile_generation_api::{
@@ -751,40 +751,33 @@ mod windows {
     /// A scoped helper for the existing one-shot Sync's long native-seal/R2-PUT path.
     /// It shares that Sync's coordinator cursor; it creates no second writer or
     /// persisted state. Dropping the scope joins the heartbeat before exit.
-    enum HeartbeatSignal {
-        ActivityChanged,
-        Stop,
+    #[derive(Default)]
+    struct NativeActivityState {
+        phase: Option<NativeActivity>,
+        revision: u64,
     }
 
     /// The one existing lease owner reports native milestones. Updating a
     /// milestone never waits for cloud I/O or becomes launch authority.
-    #[derive(Clone)]
+    /// The existing renewal cadence carries the latest report; there is no
+    /// additional network traffic just for diagnostics.
+    #[derive(Clone, Default)]
     struct NativeActivityReporter {
-        current: Arc<Mutex<Option<NativeActivity>>>,
-        wake: mpsc::Sender<HeartbeatSignal>,
+        current: Arc<Mutex<NativeActivityState>>,
     }
 
     impl NativeActivityReporter {
         fn set(&self, next: Option<NativeActivity>) {
             if let Ok(mut current) = self.current.lock()
-                && *current != next
+                && current.phase != next
             {
-                *current = next;
-                let _ = self.wake.send(HeartbeatSignal::ActivityChanged);
-            }
-        }
-
-        fn ready(&self, opening: NativeActivity, ready: NativeActivity) {
-            if let Ok(mut current) = self.current.lock()
-                && *current == Some(opening)
-            {
-                *current = Some(ready);
-                let _ = self.wake.send(HeartbeatSignal::ActivityChanged);
+                current.phase = next;
+                current.revision = current.revision.saturating_add(1);
             }
         }
 
         fn activity(&self) -> Option<NativeActivity> {
-            self.current.lock().ok().and_then(|current| *current)
+            self.current.lock().ok().and_then(|current| current.phase)
         }
 
         fn ready_callback(
@@ -792,8 +785,20 @@ mod windows {
             opening: NativeActivity,
             ready: NativeActivity,
         ) -> crate::local_browser_open::NativeReadyObservation {
+            // An old stderr reader can outlive a closed driver pipe. Bind its
+            // one-shot Ready to the exact native attempt, even if a subsequent
+            // attempt has the same Reopening phase.
+            let revision = self.current.lock().ok().map(|current| current.revision);
             let reporter = self.clone();
-            Box::new(move || reporter.ready(opening, ready))
+            Box::new(move || {
+                if let Ok(mut current) = reporter.current.lock()
+                    && Some(current.revision) == revision
+                    && current.phase == Some(opening)
+                {
+                    current.phase = Some(ready);
+                    current.revision = current.revision.saturating_add(1);
+                }
+            })
         }
 
         fn closed(&self, result: &Result<(), crate::local_browser_open::LocalOpenError>) {
@@ -804,27 +809,39 @@ mod windows {
     #[cfg(test)]
     #[test]
     fn native_activity_reports_verified_milestones_without_reopening_on_late_ready() {
-        let (wake, _receiver) = mpsc::channel();
-        let activity = NativeActivityReporter {
-            current: Arc::new(Mutex::new(None)),
-            wake,
-        };
+        let activity = NativeActivityReporter::default();
         activity.set(Some(NativeActivity::Opening));
         let ready = activity.ready_callback(NativeActivity::Opening, NativeActivity::BrowserOpen);
         ready();
         assert_eq!(activity.activity(), Some(NativeActivity::BrowserOpen));
         activity.closed(&Ok(()));
         assert_eq!(activity.activity(), Some(NativeActivity::Saving));
-        activity.ready(NativeActivity::Opening, NativeActivity::BrowserOpen);
-        assert_eq!(activity.activity(), Some(NativeActivity::Saving));
         activity.set(Some(NativeActivity::Reopening));
-        activity.ready(NativeActivity::Reopening, NativeActivity::BrowserOpenDuringSave);
-        assert_eq!(activity.activity(), Some(NativeActivity::BrowserOpenDuringSave));
-        activity.closed(&Err(crate::local_browser_open::LocalOpenError::BrowserNotClosedCleanly));
+        let late = activity.ready_callback(
+            NativeActivity::Reopening,
+            NativeActivity::BrowserOpenDuringSave,
+        );
+        activity.closed(&Ok(()));
+        activity.set(Some(NativeActivity::Reopening));
+        late();
+        assert_eq!(activity.activity(), Some(NativeActivity::Reopening));
+        let ready = activity.ready_callback(
+            NativeActivity::Reopening,
+            NativeActivity::BrowserOpenDuringSave,
+        );
+        ready();
+        assert_eq!(
+            activity.activity(),
+            Some(NativeActivity::BrowserOpenDuringSave)
+        );
+        activity.closed(&Err(
+            crate::local_browser_open::LocalOpenError::BrowserNotClosedCleanly,
+        ));
         assert_eq!(activity.activity(), None);
     }
 
     struct RetainedSaveHeartbeat {
+        stop: mpsc::Sender<()>,
         activity: NativeActivityReporter,
         thread: Option<thread::JoinHandle<()>>,
         healthy: Arc<AtomicBool>,
@@ -835,18 +852,15 @@ mod windows {
             coordinator: SharedControlPlaneCoordinator<WindowsApplicationSessionHttp>,
             lease: ProfileLease,
         ) -> Self {
-            let (wake, receiver) = mpsc::channel();
-            let activity = NativeActivityReporter {
-                current: Arc::new(Mutex::new(None)),
-                wake,
-            };
+            let (stop, receiver) = mpsc::channel();
+            let activity = NativeActivityReporter::default();
             let reporter = activity.clone();
             let healthy = Arc::new(AtomicBool::new(true));
             let observed = Arc::clone(&healthy);
             let thread = thread::spawn(move || {
                 while matches!(
                     receiver.recv_timeout(Duration::from_millis(SAVE_HEARTBEAT_PERIOD_MS)),
-                    Ok(HeartbeatSignal::ActivityChanged) | Err(mpsc::RecvTimeoutError::Timeout)
+                    Err(mpsc::RecvTimeoutError::Timeout)
                 ) {
                     match (coordinator.runtime_timing(), now()) {
                         (Ok(timing), Ok(observed_at))
@@ -896,6 +910,7 @@ mod windows {
                 }
             });
             Self {
+                stop,
                 activity,
                 thread: Some(thread),
                 healthy,
@@ -909,7 +924,7 @@ mod windows {
 
     impl Drop for RetainedSaveHeartbeat {
         fn drop(&mut self) {
-            let _ = self.activity.wake.send(HeartbeatSignal::Stop);
+            let _ = self.stop.send(());
             if let Some(task) = self.thread.take() {
                 let _ = task.join();
             }
@@ -1137,10 +1152,9 @@ mod windows {
             move |authority| {
                 let coordinator = reopen_coordinator.clone();
                 let healthy = Arc::clone(&reopen_healthy);
-                let launching = reopen_activity.clone();
+                reopen_activity.set(Some(NativeActivity::Reopening));
                 let before_launch: crate::local_browser_open::BeforeLaunch = Box::new(move || {
                     if confirmed_lease_window(&coordinator, healthy.load(Ordering::Acquire)) {
-                        launching.set(Some(NativeActivity::Reopening));
                         Ok(None)
                     } else {
                         Err(())

@@ -14,7 +14,9 @@ use cloudflare_adapters::coordinator_ingress::{
     CloudflareCoordinatorClock, CloudflareCoordinatorIngressApplication,
 };
 use cloudflare_adapters::d1_active_membership::D1ActiveMembership;
-use cloudflare_adapters::profile_coordinator::{native_activity_from_wire, native_activity_to_wire};
+use cloudflare_adapters::profile_coordinator::{
+    native_activity_from_wire, native_activity_to_wire,
+};
 use control_plane_contract::coordinator_api::{
     CoordinatorCommandDto, CoordinatorCommandRequestDto, CoordinatorOutcomeDto,
     CoordinatorProjectionDto, CoordinatorReleaseDispositionDto, CoordinatorResponseDto,
