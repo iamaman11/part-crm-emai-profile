@@ -33,6 +33,8 @@ FORBIDDEN_DISCOVERY = (
     " MATCH ",
     "COUNT(",
 )
+PROFILE_NAME_PREDICATE = "AND profile.display_name GLOB ?"
+PROFILE_DIRECTORY_IMPL = "impl ProfileReadModelPort for D1QueryRepository"
 CONFIDENTIAL_SINKS = (
     "println!(",
     "eprintln!(",
@@ -66,6 +68,18 @@ def sql_literals(source: str) -> str:
 
 
 def assert_no_discovery_sql(name: str, source: str) -> None:
+    if name == "d1_query.rs" and PROFILE_DIRECTORY_IMPL in source:
+        before, _, profile_directory = source.partition(PROFILE_DIRECTORY_IMPL)
+        directory, _, after = profile_directory.partition("impl ClientProfileReadModelPort")
+        # Permit literal display-name filtering only in the bounded, grant-scoped profile list.
+        if directory.count(PROFILE_NAME_PREDICATE) == 1 and all(marker in directory for marker in (
+            "WHERE profile.tenant_id = ?",
+            "membership.status = 'ACTIVE'",
+            "grant_row.profile_id = profile.profile_id",
+            "LIMIT ?",
+            "literal_search_pattern(filter.search())",
+        )):
+            source = before + directory.replace(PROFILE_NAME_PREDICATE, "", 1) + after
     sql = sql_literals(source)
     for fragment in FORBIDDEN_DISCOVERY:
         if fragment.lower() in sql.lower():
@@ -265,6 +279,19 @@ def enforce(root: Path) -> None:
 
 
 def self_test() -> None:
+    adapters = ROOT / "crates" / "cloudflare-adapters" / "src"
+    profile_directory = read(adapters / "d1_query.rs")
+    for name, source in (
+        ("d1_global_query.rs", f'r#" SELECT profile_id WHERE 1 {PROFILE_NAME_PREDICATE} "#'),
+        ("d1_query.rs", profile_directory.replace("literal_search_pattern(filter.search())", "filter.search()")),
+        ("d1_query.rs", profile_directory.replace(PROFILE_NAME_PREDICATE, 2 * PROFILE_NAME_PREDICATE)),
+    ):
+        try:
+            assert_no_discovery_sql(name, source)
+        except AssertionError:
+            continue
+        fail(f"unsafe display-name query fixture passed: {name}")
+
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
         ports = root / "crates" / "application-ports" / "src"

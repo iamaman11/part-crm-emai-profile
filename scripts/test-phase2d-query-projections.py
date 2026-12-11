@@ -334,25 +334,14 @@ def assert_security_semantics() -> None:
     connection.close()
 
 
-def sql_literals(source: str) -> str:
-    return "\n".join(re.findall(r'r#"(.*?)"#', source, flags=re.DOTALL))
-
-
 def assert_source_privacy_boundaries() -> None:
     d1_query = D1_QUERY.read_text(encoding="utf-8")
     d1_global = D1_GLOBAL_QUERY.read_text(encoding="utf-8")
     d1_contact = D1_CONTACT_QUERY.read_text(encoding="utf-8")
     global_port = GLOBAL_PORT.read_text(encoding="utf-8")
-    profile_directory = d1_query.split("impl ProfileReadModelPort for D1QueryRepository", 1)[1]
-    profile_directory = profile_directory.split("impl ClientProfileReadModelPort", 1)[0]
-    # Allow the bound name predicate only in the tenant- and grant-scoped profile directory.
-    name_predicate = "AND profile.display_name GLOB ?"
-    allowed_directory = profile_directory.replace(name_predicate, "")
-    scoped_sql = d1_query.replace(profile_directory, allowed_directory, 1)
-    combined_sql = "\n".join(sql_literals(source) for source in (scoped_sql, d1_global, d1_contact))
-    for fragment in [" LIKE ", " GLOB ", " MATCH ", "COUNT("]:
-        if fragment.lower() in combined_sql.lower():
-            raise AssertionError(f"forbidden Phase 2D query SQL present: {fragment}")
+    guard = runpy.run_path(str(ROOT / "scripts" / "check-phase2d-query-boundaries.py"))
+    for path, source in ((D1_QUERY, d1_query), (D1_GLOBAL_QUERY, d1_global), (D1_CONTACT_QUERY, d1_contact)):
+        guard["assert_no_discovery_sql"](path.name, source)
     if "secret_handle" in d1_query + d1_global + d1_contact:
         raise AssertionError("query projections must never read mailbox secret handles")
     if "alice@example.com" not in global_port:
