@@ -41,6 +41,7 @@ pub mod d1_identity_governance;
 pub mod d1_identity_queries;
 pub mod d1_integration_events;
 pub mod d1_invitation_acceptance;
+mod d1_literal_search;
 pub mod d1_mailbox_bindings;
 pub mod d1_mailbox_client_associations;
 pub mod d1_mailbox_jobs;

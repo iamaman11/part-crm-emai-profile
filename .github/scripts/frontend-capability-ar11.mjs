@@ -54,7 +54,7 @@ if (!main.includes('<CapabilityProvider>') || !main.includes('<TenantProvider>')
 }
 
 for (const marker of [
-  "enabled('mailbox_admin') ? <Link to=\"/mailboxes\">",
+  "enabled('mailbox_admin') ? <Link to=\"/mailboxes\" search={tenantSearch}>",
   '<CapabilityBoundary unit="mailbox_admin">',
   "enabled('mailbox_read')",
   "outboundMailEnabled={enabled('outbound_mail')}",

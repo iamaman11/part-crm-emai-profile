@@ -1,3 +1,4 @@
+use crate::d1_literal_search::literal_search_pattern;
 use application_ports::client_registry::{
     CLIENT_DIRECTORY_PAGE_SIZE, ClientDirectoryRequest, ClientRegistryActivityProjection,
     ClientRegistryAssignmentProjection, ClientRegistryContactProjection,
@@ -23,35 +24,6 @@ impl D1ClientRegistryProjectionRepository {
     pub const fn new(database: D1Database) -> Self {
         Self { database }
     }
-}
-
-// SQLite lower() is ASCII-only. Express simple Unicode case pairs explicitly
-// and quote GLOB metacharacters so operator-entered names remain literal.
-fn literal_search_pattern(search: &str) -> String {
-    let mut pattern = String::from("*");
-    for ch in search.chars() {
-        match ch {
-            '*' => pattern.push_str("[*]"),
-            '?' => pattern.push_str("[?]"),
-            '[' => pattern.push_str("[[]"),
-            _ => {
-                let mut lower = ch.to_lowercase();
-                let mut upper = ch.to_uppercase();
-                let pair = lower.next().zip(upper.next());
-                if let Some((lo, hi)) = pair
-                    && lo != hi
-                    && lower.next().is_none()
-                    && upper.next().is_none()
-                {
-                    pattern.extend(['[', lo, hi, ch, ']']);
-                } else {
-                    pattern.push(ch);
-                }
-            }
-        }
-    }
-    pattern.push('*');
-    pattern
 }
 
 impl ClientRegistryProjectionPort for D1ClientRegistryProjectionRepository {

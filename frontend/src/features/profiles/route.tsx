@@ -31,8 +31,9 @@ export function ProfileDirectoryPreferences({ children }: { children: ReactNode 
 
 function useProfileSelectionNavigation() {
   const navigate = useNavigate();
+  const { tenantId } = useTenant();
   return (profileId: string) => {
-    void navigate({ to: '/profiles/$profileId', params: { profileId } });
+    void navigate({ to: '/profiles/$profileId', params: { profileId }, search: { tenant: tenantId || undefined } });
   };
 }
 
@@ -50,13 +51,14 @@ function ProfilesIndexPage() {
 }
 
 function ProfileDetailPage() {
+  const { tenantId } = useTenant();
   const params = useParams({ strict: false });
   const selectedProfileId = typeof params.profileId === 'string' ? params.profileId : null;
   const onSelect = useProfileSelectionNavigation();
   return (
     <div className="page-stack">
       <div className="action-row">
-        <Link to="/profiles">← All profiles</Link>
+        <Link to="/profiles" search={{ tenant: tenantId || undefined }}>← All profiles</Link>
       </div>
       <ProfilesWorkspace selectedProfileId={selectedProfileId} onProfileSelected={onSelect} />
     </div>

@@ -334,19 +334,14 @@ def assert_security_semantics() -> None:
     connection.close()
 
 
-def sql_literals(source: str) -> str:
-    return "\n".join(re.findall(r'r#"(.*?)"#', source, flags=re.DOTALL))
-
-
 def assert_source_privacy_boundaries() -> None:
     d1_query = D1_QUERY.read_text(encoding="utf-8")
     d1_global = D1_GLOBAL_QUERY.read_text(encoding="utf-8")
     d1_contact = D1_CONTACT_QUERY.read_text(encoding="utf-8")
     global_port = GLOBAL_PORT.read_text(encoding="utf-8")
-    combined_sql = "\n".join(sql_literals(source) for source in (d1_query, d1_global, d1_contact))
-    for fragment in [" LIKE ", " GLOB ", " MATCH ", "COUNT("]:
-        if fragment.lower() in combined_sql.lower():
-            raise AssertionError(f"forbidden Phase 2D query SQL present: {fragment}")
+    guard = runpy.run_path(str(ROOT / "scripts" / "check-phase2d-query-boundaries.py"))
+    for path, source in ((D1_QUERY, d1_query), (D1_GLOBAL_QUERY, d1_global), (D1_CONTACT_QUERY, d1_contact)):
+        guard["assert_no_discovery_sql"](path.name, source)
     if "secret_handle" in d1_query + d1_global + d1_contact:
         raise AssertionError("query projections must never read mailbox secret handles")
     if "alice@example.com" not in global_port:
@@ -405,8 +400,44 @@ def assert_client_directory_pages() -> None:
         db.close()
 
 
+def assert_profile_directory_name_filter() -> None:
+    schema = runpy.run_path(str(ROOT / "scripts" / "test-atomic-create-attach.py"))
+    db = schema["database"]()
+    try:
+        owner, tenant, member = schema["OWNER"], schema["TENANT"], schema["MEMBER"]
+        profile = "profile_name_filter"
+        db.execute(
+            """INSERT INTO browser_profiles (tenant_id, profile_id, status, version, display_name,
+               created_by_actor_id, updated_by_actor_id, created_at_ms, updated_at_ms)
+               VALUES (?, ?, 'DRAFT', 1, ?, ?, ?, 30, 30)""",
+            (tenant, profile, "Профиль[*?", owner, owner),
+        )
+        source = D1_QUERY.read_text(encoding="utf-8")
+        sql = next(s for s in re.findall(r'r#"(.*?)"#', source, re.S)
+                   if "AND profile.display_name GLOB ?" in s)
+
+        def page(pattern: str, actor: str = owner) -> list[str]:
+            return values(db, sql, (actor, actor, tenant, 0, 0, 2**63 - 1, 2**63 - 1, "",
+                                    pattern, "ALL", "ALL", "ALL", "ALL", actor, 51))
+
+        assert page("*") == [profile]
+        assert page("*[пП][рР][оО][фФ][иИ][лЛ][ьЬ][[][*][?]*") == [profile]
+        assert page("*[пП][рР][оО][фФ][иИ][лЛ][ьЬ][?]*") == []
+        assert page("*[пП][рР]*", member) == []
+        db.execute(
+            """INSERT INTO profile_grants (tenant_id, actor_id, profile_id, role,
+               granted_by_actor_id, reason, created_at_ms)
+               VALUES (?, ?, ?, 'PROFILE_VIEWER', ?, 'directory test grant', 40)""",
+            (tenant, member, profile, owner),
+        )
+        assert page("*[пП][рР]*", member) == [profile]
+    finally:
+        db.close()
+
+
 def main() -> int:
     assert_client_directory_pages()
+    assert_profile_directory_name_filter()
     assert_indexed_real_schema()
     assert_security_semantics()
     assert_source_privacy_boundaries()
