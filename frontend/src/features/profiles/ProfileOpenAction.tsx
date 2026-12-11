@@ -56,6 +56,8 @@ export function ProfileOpenAction({
   // retry is offered; the installed Bridge still owns exclusive launch admission.
   const retry = unresolved && observation.requiresDiagnostics && !observation.polling;
   const pending = unresolved && !retry;
+  const launchStillUnconfirmed = !['browser_open', 'browser_open_during_save', 'saving']
+    .includes(observation.nativeActivity ?? '');
 
   useEffect(() => {
     if (unavailable !== null || observation.saveObservationComplete) {
@@ -147,7 +149,7 @@ export function ProfileOpenAction({
           Copy diagnostics
         </button>
       </details>}
-      {pending && (
+      {pending && launchStillUnconfirmed && (
         <small className="profile-open-reason" role="status">
           {profile.status === 'DRAFT' ? PROFILE_OPEN_REQUESTED : 'Open requested. Look for the browser window.'}
         </small>

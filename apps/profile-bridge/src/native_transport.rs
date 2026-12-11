@@ -3,7 +3,7 @@ use bridge_domain::BridgePortError;
 use std::{
     error::Error,
     io,
-    sync::OnceLock,
+    sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -107,6 +107,29 @@ pub(crate) struct NativeTransport {
     delivery: OnceLock<Result<reqwest::Client, HttpFailure>>,
 }
 static TRANSPORT: OnceLock<Result<NativeTransport, HttpFailure>> = OnceLock::new();
+static LAST_SAVE_CONNECTION_FAILURE: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// In-memory connection evidence for this Bridge invocation. It governs
+/// waiting only. The authenticated Save path still owns all mutations.
+pub(crate) fn last_save_connection_failure() -> Option<Instant> {
+    LAST_SAVE_CONNECTION_FAILURE
+        .lock()
+        .ok()
+        .and_then(|value| *value)
+}
+
+fn is_connection_interruption(category: HttpFailure) -> bool {
+    matches!(
+        category,
+        HttpFailure::Dns
+            | HttpFailure::Connect
+            | HttpFailure::Timeout
+            | HttpFailure::ConnectionReset
+            | HttpFailure::ConnectionAborted
+            | HttpFailure::BrokenPipe
+            | HttpFailure::UnexpectedEof
+    )
+}
 fn base_client() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .retry(reqwest::retry::never())
@@ -169,6 +192,15 @@ pub(crate) fn note_failure(
     started: Instant,
 ) -> HttpFailure {
     use crate::user_diagnostics::report::{self, Cause};
+    if matches!(
+        operation,
+        HttpOperation::Machine | HttpOperation::GenerationPut
+    ) && status.is_none()
+        && is_connection_interruption(category)
+        && let Ok(mut observed) = LAST_SAVE_CONNECTION_FAILURE.lock()
+    {
+        *observed = Some(Instant::now());
+    }
     let cause = match category {
         HttpFailure::Dns => Cause::NetworkDns,
         HttpFailure::Connect => Cause::NetworkConnect,

@@ -50,6 +50,36 @@ describe('Bounded profile status observation', () => {
     vi.resetAllMocks();
   });
 
+  it('replaces the Open hint when Windows reports a browser or a closed save', async () => {
+    vi.useFakeTimers();
+    const row = { ...profile, displayName: 'Status test', canOperate: true };
+    vi.mocked(getProfile).mockResolvedValue(row);
+    function OpenAction() {
+      const observation = useProfileObservation({ tenantId: 'tenant_test', profile: row });
+      return <ProfileOpenAction tenantId="tenant_test" actorId="actor_test"
+        profile={row} observation={observation} dispatchOpen={vi.fn()} onError={vi.fn()} />;
+    }
+    const setPhase = (native_activity: NonNullable<CoordinatorResponse['projection']['native_activity']>, sequence: number) => {
+      const active = coordinator('active', sequence);
+      vi.mocked(getCoordinator).mockResolvedValue({ ...active, projection: { ...active.projection, native_activity } });
+    };
+    setPhase('opening', 1);
+    render(<QueryClientProvider client={new QueryClient()}><OpenAction /></QueryClientProvider>);
+    fireEvent.click(screen.getByRole('button', { name: 'Open browser for Status test' }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(screen.getByText('Open requested. Look for the browser window.')).toBeTruthy();
+    for (const [phase, label, sequence] of [
+      ['browser_open', 'Browser open (last device report)', 2],
+      ['saving', 'Saving closed profile (last device report)', 3],
+    ] as const) {
+      setPhase(phase, sequence);
+      fireEvent.click(screen.getByRole('button', { name: 'Check status for Status test' }));
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      expect(screen.getByText(label)).toBeTruthy();
+      expect(screen.queryByText(/Open requested/)).toBeNull();
+    }
+  });
+
   it('checks the selected card ownership without another metadata read or native Open', async () => {
     vi.useFakeTimers();
     vi.mocked(getCoordinator).mockResolvedValue(coordinator('active'));

@@ -250,6 +250,8 @@ mod windows {
     const NATIVE_FILE_RELEASE_TIMEOUT: Duration = Duration::from_secs(120);
     const MAX_CLOSED_SYNC_ATTEMPTS: u64 = 3;
     const SAVE_HEARTBEAT_PERIOD_MS: u64 = 5_000;
+    const SAVE_RECONNECT_WINDOW: Duration = Duration::from_secs(180);
+    const RECENT_SAVE_CONNECTION_FAILURE: Duration = Duration::from_secs(30);
 
     // Test observation only, confined to the invoking Sync/test thread. This
     // cannot become a second retry or generation-state authority.
@@ -3226,6 +3228,139 @@ mod windows {
         current_seconds.saturating_mul(2).min(4)
     }
 
+    fn save_failed_during_disconnect(
+        error: ShippingCompositionError,
+        connection_failure: Option<Instant>,
+        observed_at: Instant,
+    ) -> bool {
+        use crate::generation_initialization::InitialProfileError;
+        matches!(
+            error,
+            ShippingCompositionError::SyncUnconfirmed
+                | ShippingCompositionError::Initialization(
+                    InitialProfileError::Authorization
+                        | InitialProfileError::Upload
+                        | InitialProfileError::Commit
+                )
+        ) && connection_failure.is_some_and(|when| {
+            observed_at.saturating_duration_since(when) <= RECENT_SAVE_CONNECTION_FAILURE
+        })
+    }
+
+    /// A successful authenticated, read-only request is sufficient to stop
+    /// waiting. The existing closed Sync independently revalidates CURRENT,
+    /// the device, the closed native writer and any durable pending descriptor.
+    fn wait_for_save_reconnection(
+        mut probe: impl FnMut() -> Result<(), bool>,
+        mut sleep: impl FnMut(Duration),
+        elapsed: impl Fn() -> Duration,
+    ) -> bool {
+        let mut delay = Duration::from_secs(5);
+        while elapsed() < SAVE_RECONNECT_WINDOW {
+            match probe() {
+                Ok(()) => return true,
+                Err(false) => return false,
+                Err(true) => {}
+            }
+            let remaining = SAVE_RECONNECT_WINDOW.saturating_sub(elapsed());
+            sleep(delay.min(remaining));
+            delay = (delay * 2).min(Duration::from_secs(30));
+        }
+        false
+    }
+
+    fn recover_save_after_reconnect(
+        intent: &InitialProfileOpen,
+        transport: &mut WindowsApplicationSessionHttp,
+        error: ShippingCompositionError,
+        connection_failure: Option<Instant>,
+    ) -> Result<(), ShippingCompositionError> {
+        use crate::native_transport::last_save_connection_failure;
+        let started = Instant::now();
+        if !save_failed_during_disconnect(error, connection_failure, started) {
+            return Err(error);
+        }
+
+        eprintln!("BRIDGE_CLOUD_SYNC_WAITING_FOR_CONNECTION");
+        let connected = wait_for_save_reconnection(
+            || {
+                let before = last_save_connection_failure();
+                read_open_current(intent, transport)
+                    .map(|_| ())
+                    .map_err(|_| {
+                        // A fresh transport interruption warrants waiting. A
+                        // refusal, invalid response or revoked access does not.
+                        last_save_connection_failure() != before
+                    })
+            },
+            thread::sleep,
+            || started.elapsed(),
+        );
+        if !connected {
+            return Err(error);
+        }
+        run_closed_sync(intent).map(|_| ())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn closed_save_reconnect_stops_at_server_refusal_or_deadline() {
+        use std::cell::Cell;
+
+        let elapsed = Cell::new(Duration::ZERO);
+        let attempts = Cell::new(0);
+        let sleep = |delay| elapsed.set(elapsed.get() + delay);
+        assert!(wait_for_save_reconnection(
+            || {
+                attempts.set(attempts.get() + 1);
+                if attempts.get() == 3 {
+                    Ok(())
+                } else {
+                    Err(true)
+                }
+            },
+            sleep,
+            || elapsed.get(),
+        ));
+        assert_eq!(elapsed.get(), Duration::from_secs(15));
+
+        elapsed.set(Duration::ZERO);
+        assert!(!wait_for_save_reconnection(
+            || Err(false),
+            sleep,
+            || elapsed.get()
+        ));
+        assert_eq!(elapsed.get(), Duration::ZERO);
+        assert!(!wait_for_save_reconnection(
+            || Err(true),
+            sleep,
+            || elapsed.get()
+        ));
+        assert_eq!(elapsed.get(), SAVE_RECONNECT_WINDOW);
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn only_a_recent_transport_interruption_allows_automatic_closed_recovery() {
+        let now = Instant::now();
+        let current = Some(now);
+        let eligible = ShippingCompositionError::SyncUnconfirmed;
+        assert!(save_failed_during_disconnect(eligible, current, now));
+        assert!(!save_failed_during_disconnect(eligible, None, now));
+        assert!(!save_failed_during_disconnect(
+            eligible,
+            current,
+            now + RECENT_SAVE_CONNECTION_FAILURE + Duration::from_secs(1),
+        ));
+        for error in [
+            ShippingCompositionError::SyncLeaseConflict,
+            ShippingCompositionError::SyncVersionConflict,
+            ShippingCompositionError::SyncServerRejected,
+        ] {
+            assert!(!save_failed_during_disconnect(error, current, now));
+        }
+    }
+
     #[cfg(test)]
     mod retirement_replay_tests {
         use super::{ShippingControlPlaneError, admit_retirement_with_uncertain_retry};
@@ -3879,18 +4014,41 @@ mod windows {
             },
         );
         result.map_err(ShippingCompositionError::LocalOpen)?;
-        let confirmed = saved.ok_or(ShippingCompositionError::SyncUnconfirmed)??;
-        if let Some(owner) = retained {
-            owner
-                .finish(confirmed.is_some())
-                .map_err(closed_ready_error)?;
-        }
+        let completed = saved.ok_or(ShippingCompositionError::SyncUnconfirmed)?;
+        let (completed, connection_failure) = match completed {
+            Ok(confirmed) => (
+                match retained {
+                    Some(owner) => owner
+                        .finish(confirmed.is_some())
+                        .map_err(closed_ready_error)
+                        .map(|()| confirmed),
+                    None => Ok(confirmed),
+                },
+                crate::native_transport::last_save_connection_failure(),
+            ),
+            Err(error) => {
+                let connection_failure = crate::native_transport::last_save_connection_failure();
+                drop(retained);
+                (Err(error), connection_failure)
+            }
+        };
         drop(operation);
         // Only now may a waiting pipe client retry normal Open against a
         // freshly read CURRENT. There is no second owner or timed pause.
         reopen
             .finish()
             .map_err(ShippingCompositionError::LocalOpen)?;
+        let confirmed = match completed {
+            Ok(confirmed) => confirmed,
+            Err(error) => {
+                return recover_save_after_reconnect(
+                    &effective,
+                    &mut transport,
+                    error,
+                    connection_failure,
+                );
+            }
+        };
         if let Some((generation, version)) = confirmed {
             try_admit_retirement_after_confirmed_save(
                 &effective,

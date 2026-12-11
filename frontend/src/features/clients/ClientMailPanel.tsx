@@ -154,7 +154,7 @@ function ClientMailSession({
       {authRequiredMailboxes.length > 0 && (
         <p className="muted">
           {authRequiredMailboxes.length} mailbox{authRequiredMailboxes.length === 1 ? '' : 'es'} associated with this client require re-authentication. Restore authorization in{' '}
-          <a href="/mailboxes">Mailboxes</a>; credentials and secret handles are never shown here.
+          <a href={`/mailboxes?tenant=${encodeURIComponent(tenantId)}`}>Mailboxes</a>; credentials and secret handles are never shown here.
         </p>
       )}
 
