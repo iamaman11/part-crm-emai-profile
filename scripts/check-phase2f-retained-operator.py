@@ -170,12 +170,37 @@ def check_sources(sources: dict[str, str]) -> list[str]:
     if "ClosedSyncAdmission::try_acquire(&initial)" not in function_body(shipping, "pub fn run_closed_sync("):
         failures.append("one whole-operation per-profile OS Sync owner is required")
     explicit_sync = function_body(shipping, "pub fn run_closed_sync(")
+    owned_sync = function_body(shipping, "fn run_closed_sync_owned(")
     if not re.search(
-        r"run_closed_sync_with_admission\(\s*intent,\s*&binding,\s*&root,\s*"
-        r"&config\.control_plane_origin,\s*None,\s*&mut SaveReopenGate::default\(\),?\s*\)",
+        r"run_closed_sync_owned\(\s*intent,\s*&binding,\s*&root,\s*"
+        r"&config\.control_plane_origin,\s*sync_owner,\s*None,\s*&mut SaveReopenGate::default\(\),?\s*\)",
         explicit_sync,
+    ) or not re.search(
+        r"run_closed_sync_with_admission\(\s*intent,\s*binding,\s*root,\s*origin,\s*"
+        r"None,\s*&mut SaveReopenGate::default\(\),?\s*\)",
+        owned_sync,
+    ) or "ClosedSyncAdmission::try_acquire(" in owned_sync or not (
+        0 <= owned_sync.find("run_closed_sync_with_admission(")
+        < owned_sync.find("drop(sync_owner)")
+        < owned_sync.find("try_admit_retirement_after_confirmed_save(")
     ):
         failures.append("native closed Sync and Open must share the same Sync implementation")
+
+    recovery = function_body(shipping, "fn recover_save_after_reconnect<")
+    retained = initial[initial.find("if let Err(error) = &completed"):initial.find("drop(operation)")]
+    if not (
+        0 <= retained.find(".quiesce()")
+        < retained.find("owner.stop_for_reconnect()")
+        < retained.find("recover_save_after_reconnect(")
+        < retained.find("owner.reconcile_closed_lease(&effective)")
+        < retained.find("run_closed_sync_owned(")
+        < retained.find("operation,")
+    ) or "drop(retained)" in retained.split("run_closed_sync_owned(", 1)[0] or not (
+        0 <= recovery.find("wait_for_save_reconnection(")
+        < recovery.find("reconciled?")
+        < recovery.find("resume_closed_sync()")
+    ) or "reconcile_owner)" not in recovery:
+        failures.append("reconnect must retain the original closed admission and reconcile its exact lease before Sync")
     if "attempt >= MAX_CLOSED_SYNC_ATTEMPTS" not in closed:
         failures.append("closed Sync must stop after bounded retries and preserve local evidence")
     if "BRIDGE_CLOUD_SYNC_STOPPED" not in closed:
@@ -441,6 +466,15 @@ def self_test(sources: dict[str, str]) -> list[str]:
          "native Open must not inherit cloud Sync admission"),
         ("shipping", "attempt >= MAX_CLOSED_SYNC_ATTEMPTS", "false",
          "closed Sync must stop after bounded retries"),
+        ("shipping", "owner.stop_for_reconnect()", "drop(owner)",
+         "reconnect must retain the original closed admission"),
+        ("shipping", "owner.reconcile_closed_lease(&effective)", "Ok(())",
+         "reconnect must retain the original closed admission"),
+        ("shipping", "reconciled?;", "let _ = reconciled;",
+         "reconnect must retain the original closed admission"),
+        ("shipping", "                            operation,\n                            previously_confirmed,",
+         "                            another_owner,\n                            previously_confirmed,",
+         "reconnect must retain the original closed admission"),
         ("shipping",
          "confirmed_successor_profile_version(\n                workspace.profile_version(),\n                expected_base_version,\n            )?",
          "intent.expected_version.checked_add(1).ok_or(())?",
