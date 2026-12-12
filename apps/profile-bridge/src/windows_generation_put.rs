@@ -99,7 +99,7 @@ impl WindowsSignedGenerationObjectPut {
         let started = std::time::Instant::now();
         transport.runtime.block_on(async {
             use crate::native_transport::{
-                HttpFailure, HttpOperation, completed, failure, note_failure,
+                HttpFailure, HttpOperation, classify, completed, failure, note_failure,
             };
             let mut response = request
                 .send()
@@ -107,10 +107,9 @@ impl WindowsSignedGenerationObjectPut {
                 .map_err(|e| failure(HttpOperation::GenerationPut, None, &e, started))?;
             let status = response.status().as_u16();
             let mut received = 0usize;
-            while let Some(chunk) = response
-                .chunk()
-                .await
-                .map_err(|e| failure(HttpOperation::GenerationPut, None, &e, started))?
+            while let Some(chunk) = response.chunk().await.map_err(|e| {
+                note_failure(HttpOperation::GenerationPut, None, classify(&e), Some(status), Some(received as u64), started)
+            })?
             {
                 received = received
                     .checked_add(chunk.len())

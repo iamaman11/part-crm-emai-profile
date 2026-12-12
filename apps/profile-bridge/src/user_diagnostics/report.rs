@@ -48,6 +48,7 @@ pub enum Stage {
     LocalUnsynced,
     CloudSaveAttempt,
     CloudSaveConfirmed,
+    SyncReconnect,
     SyncCurrentReadback,
     SyncSnapshot,
     SyncAdmission,
@@ -667,6 +668,8 @@ fn next_safe_step(record: &Observation) -> &'static str {
             "NORMAL_NEXT_OPEN"
         }
         (Stage::CloudSaveAttempt, _, Cloud::NotConfirmed) => "CLOUD_NOT_CONFIRMED_PRESERVE_LOCAL",
+        (Stage::SyncReconnect, Outcome::Started, _) => "WAIT_FOR_CONNECTION",
+        (Stage::SyncReconnect, Outcome::Unconfirmed, _) => "PRESERVE_LOCAL_CHECK_NETWORK_THEN_OWNED_SYNC",
         (
             Stage::InstallPrepare | Stage::InstallVerified | Stage::InstallActivate,
             Outcome::Failed,
@@ -720,6 +723,7 @@ fn latest_operation_summary(records: &[Observation]) -> String {
                 Cloud::CommittedExact
             ) | (Stage::CloudSaveAttempt, Outcome::Unconfirmed, _)
                 | (Stage::LocalUnsynced, _, _)
+                | (Stage::SyncReconnect, Outcome::Started | Outcome::Unconfirmed, _)
         )
     });
     let (status, next_step) = match save_witness {
@@ -741,6 +745,10 @@ fn latest_operation_summary(records: &[Observation]) -> String {
                 },
             )
         }
+        Some(record) if record.stage == Stage::SyncReconnect && record.outcome == Outcome::Started => (
+            "WAITING_FOR_SAVE_CONNECTION",
+            "WAIT_FOR_CONNECTION",
+        ),
         Some(_) => (
             "CLOUD_NOT_CONFIRMED_LOCAL_DATA_RETAINED_OR_UNPROVEN",
             "PRESERVE_LOCAL_CHECK_NETWORK_THEN_OWNED_SYNC",
@@ -915,6 +923,7 @@ mod tests {
     fn generation_proof_phases_remain_closed_typed_diagnostic_observations()
     -> Result<(), Box<dyn std::error::Error>> {
         for (stage, wire_name) in [
+            (Stage::SyncReconnect, "SYNC_RECONNECT"),
             (Stage::SyncCurrentReadback, "SYNC_CURRENT_READBACK"),
             (Stage::SyncSnapshot, "SYNC_SNAPSHOT"),
             (Stage::SyncAdmission, "SYNC_ADMISSION"),
