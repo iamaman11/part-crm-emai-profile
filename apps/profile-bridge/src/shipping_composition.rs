@@ -189,7 +189,7 @@ mod windows {
         reauthorize_current_ready_generation, request_draft_open, sync_closed_local_draft,
     };
     use crate::generation_reopen::{
-        GenerationObjectDownloadError, GenerationReopenControlPort,
+        GenerationDownloadCapability, GenerationObjectDownloadError, GenerationReopenControlPort,
         VerifiedGenerationObjectStreamDownloader,
     };
     use crate::generation_snapshot::{
@@ -197,7 +197,7 @@ mod windows {
         seal_closed_workspace_streaming,
     };
     use crate::local_profile::{
-        ClosedSyncAdmission, DeliveryActivationGuard, LocalProfileError, MaterializationRoot,
+        ClosedSyncAdmission, DeliveryActivationGuard, GenerationWorkspace, LocalProfileError, MaterializationRoot,
         PendingSyncDescriptor, QuiescentProfileCurrentGuard,
     };
     use crate::native_transport::{
@@ -205,11 +205,11 @@ mod windows {
     };
     use crate::shipping_control_plane::SyncEnrollmentPort;
     use crate::shipping_control_plane::{
-        ClosedOwnershipObservation, ControlPlaneCoordinator, ControlPlaneEnrollment,
+        ClosedOwnershipObservation, ControlPlaneCoordinator, ControlPlaneEnrollment, MachineHttpPort,
         SharedControlPlaneCoordinator, ShippingControlPlaneError, safe_reconnect_writer_window,
     };
     #[cfg(test)]
-    use crate::shipping_control_plane::{MachineHttpMethod, MachineHttpPort, MachineHttpResponse};
+    use crate::shipping_control_plane::{MachineHttpMethod, MachineHttpResponse};
     use crate::shipping_generation_successor_control::{
         observe_current_successor_profile_version, publish_closed_streamed_successor,
     };
@@ -1619,6 +1619,49 @@ mod windows {
         }
         Ok(active)
     }
+    /// Reconcile an existing pending checkpoint against the server-selected
+    /// CURRENT. Only the exact committed descriptor permits local finalization.
+    /// The previous CURRENT is not evidence of nonapplication.
+    fn reconcile_pending_current(
+        root: &MaterializationRoot,
+        workspace: &GenerationWorkspace,
+        device: &profile_platform_primitives::DeviceId,
+        pending: &PendingSyncDescriptor,
+        current: &GenerationDownloadCapability,
+    ) -> Result<Option<ClosedSaveProgress>, ClosedReadySyncError> {
+        use crate::local_profile::BridgeWorkspaceLock;
+
+        if !pending_descriptor_matches_current(pending, current) {
+            if unmatched_pending_is_terminal_conflict(
+                pending,
+                current,
+                workspace.base_generation_id(),
+            ) {
+                return Err(ClosedReadySyncError::VersionConflict);
+            }
+            return Ok(None);
+        }
+        let guard = BridgeWorkspaceLock::acquire_or_recover_interrupted(
+            workspace,
+            device,
+            now().map_err(|_| ())?.value(),
+        )
+        .map_err(|_| ())?;
+        let active = root
+            .open_profile_current(workspace.tenant_id(), workspace.profile_id())
+            .map_err(|_| ())?;
+        let applied = (|| {
+            if active.pending_sync() != Some(pending) {
+                return Err(());
+            }
+            finish_pending_sync_under_writer(root, &active, pending).map_err(|_| ())
+        })();
+        let unlocked = guard.release().map_err(|_| ());
+        let unchanged = applied?;
+        unlocked?;
+        Ok(Some(ClosedSaveProgress::from_unchanged(unchanged)))
+    }
+
     fn sync_closed_ready_with_rebase(
         intent: &crate::generation_initialization::InitialProfileOpen,
         binding: &WindowsDeviceApplicationBinding,
@@ -1643,38 +1686,15 @@ mod windows {
                 ControlPlaneCoordinator::for_local_current_restore(reader_app.transport());
             let current = read_only
                 .download_capability(&intent.tenant_id, &intent.profile_id)
-                .map_err(|_| ())?;
-            if pending_descriptor_matches_current(&pending, &current) {
-                let guard = BridgeWorkspaceLock::acquire_or_recover_interrupted(
-                    &workspace,
-                    binding.device_id(),
-                    now().map_err(|_| ())?.value(),
-                )
-                .map_err(|_| ())?;
-                let active = root
-                    .open_profile_current(&intent.tenant_id, &intent.profile_id)
-                    .map_err(|_| ())?;
-                let applied = (|| {
-                    if active.pending_sync() != Some(&pending) {
-                        return Err(());
-                    }
-                    finish_pending_sync_under_writer(root, &active, &pending).map_err(|_| ())
-                })();
-                let unlocked = guard.release().map_err(|_| ());
-                let unchanged = applied?;
-                unlocked?;
-                return Ok(ClosedSaveProgress::from_unchanged(unchanged));
-            }
-            // Old CURRENT may be a stale read while the original candidate
-            // is still committing: leave pending intact for exact replay.
-            // A different confirmed generation or a descriptor mismatch on
-            // the same candidate is instead terminal, not a network retry.
-            if unmatched_pending_is_terminal_conflict(
+                .map_err(classify_control_plane_refusal)?;
+            if let Some(progress) = reconcile_pending_current(
+                root,
+                &workspace,
+                binding.device_id(),
                 &pending,
                 &current,
-                workspace.base_generation_id(),
-            ) {
-                return Err(ClosedReadySyncError::VersionConflict);
+            )? {
+                return Ok(progress);
             }
             // CURRENT still equals the original base. The exact retained
             // BPGC can be retried under the existing fenced Save authority.
@@ -3295,11 +3315,12 @@ mod windows {
         }
     }
 
-    fn recover_save_after_reconnect(
+    fn recover_save_after_reconnect<T: MachineHttpPort>(
         intent: &InitialProfileOpen,
-        transport: &mut WindowsApplicationSessionHttp,
+        transport: &mut T,
         error: ShippingCompositionError,
         connection_failure: Option<HttpFailure>,
+        resume_closed_sync: impl FnOnce() -> Result<(), ShippingCompositionError>,
     ) -> Result<(), ShippingCompositionError> {
         if !save_failed_during_disconnect(error, connection_failure) {
             return Err(error);
@@ -3349,7 +3370,7 @@ mod windows {
         if !connected {
             return Err(error);
         }
-        run_closed_sync(intent).map(|_| ())
+        resume_closed_sync()
     }
 
     #[cfg(test)]
@@ -3412,6 +3433,197 @@ mod windows {
             ShippingCompositionError::SyncServerRejected,
         ] {
             assert!(!save_failed_during_disconnect(error, connection));
+        }
+    }
+
+    #[cfg(test)]
+    mod reconnect_pending_tests {
+        use super::*;
+        use control_plane_contract::generation_reopen_api::{
+            BRIDGE_PROFILE_GENERATION_DOWNLOAD_CAPABILITY_PATH_TEMPLATE,
+            BridgeGenerationDownloadCapabilityRequest, BridgeGenerationDownloadCapabilityResponse,
+        };
+        use control_plane_contract::profile_generation_api::{
+            BRIDGE_PROFILE_OPEN_READBACK_PATH_TEMPLATE, BridgeProfileOpenReadback, ProfileStatusDto,
+        };
+        use profile_platform_primitives::DeviceId;
+        use std::{cell::Cell, fs};
+
+        struct Reply {
+            method: MachineHttpMethod,
+            path: String,
+            response: Option<MachineHttpResponse>,
+        }
+
+        impl MachineHttpPort for Reply {
+            type Error = BridgePortError;
+
+            fn request(
+                &mut self,
+                method: MachineHttpMethod,
+                path: &str,
+                _correlation_id: &CorrelationId,
+                body: Option<&[u8]>,
+            ) -> Result<MachineHttpResponse, Self::Error> {
+                assert_eq!(method, self.method);
+                assert_eq!(path, self.path);
+                if method == MachineHttpMethod::PostJson {
+                    let request: BridgeGenerationDownloadCapabilityRequest =
+                        serde_json::from_slice(body.ok_or(BridgePortError::InvalidResponse)?)
+                            .map_err(|_| BridgePortError::InvalidResponse)?;
+                    assert!(request.is_local_restore());
+                } else {
+                    assert!(body.is_none());
+                }
+                self.response.take().ok_or(BridgePortError::InvalidResponse)
+            }
+        }
+
+        #[test]
+        fn reconnect_pending_exact_current_preserves_data_and_refuses_mismatch()
+        -> Result<(), Box<dyn std::error::Error>> {
+            // The real local marker, native lock, readback decoder and CURRENT
+            // capability adapter are exercised. Only the remote replies are
+            // synthetic; no provider, installed profile or cloud write is used.
+            for (authorized, exact, newer_edits) in [
+                (true, true, false),
+                (true, true, true),
+                (false, true, false),
+                (true, false, false),
+            ] {
+                let directory = tempfile::tempdir()?;
+                let root = MaterializationRoot::open_or_create(directory.path())?;
+                let intent = InitialProfileOpen::parse(
+                    "profilebridge://open/v2/tenant_reconnect/actor_reconnect/profile_reconnect/11/READY",
+                )?;
+                let device = DeviceId::parse("device_reconnect")?;
+                let base = GenerationId::parse("generation_reconnect_base")?;
+                let candidate = GenerationId::parse("generation_reconnect_next")?;
+                let draft =
+                    root.create_profile_current(&intent.tenant_id, &intent.profile_id, &base, 1)?;
+                let ready = root.update_profile_current_sync_base(&draft, &base, 11)?;
+                let file = ready.path().join("user_data/prefs.js");
+                fs::create_dir_all(ready.path().join("user_data"))?;
+                fs::write(&file, b"saved browser preferences")?;
+                let dirty = ready.path().join(".local-unsynced");
+                fs::write(&dirty, b"local-unsynced-v2")?;
+                let (plaintext_bytes, plaintext_digest) =
+                    digest_closed_workspace_streaming(&ready, &ready.inventory()?)?;
+                let pending = PendingSyncDescriptor::new(
+                    candidate.clone(),
+                    [0xaa; 32],
+                    [0xbb; 32],
+                    4096,
+                    plaintext_digest,
+                    plaintext_bytes,
+                )?;
+                root.set_profile_current_pending_sync(&ready, pending.clone())?;
+                if newer_edits {
+                    fs::write(&file, b"newer browser preferences")?;
+                }
+                let expected_bytes = fs::read(&file)?;
+                let scoped_path = |template: &str| {
+                    template
+                        .replace("{tenantId}", intent.tenant_id.as_str())
+                        .replace("{profileId}", intent.profile_id.as_str())
+                };
+                let mut probe = Reply {
+                    method: MachineHttpMethod::Get,
+                    path: scoped_path(BRIDGE_PROFILE_OPEN_READBACK_PATH_TEMPLATE),
+                    response: Some(MachineHttpResponse::new(
+                        200,
+                        serde_json::to_vec(&BridgeProfileOpenReadback {
+                            profile_id: intent.profile_id.as_str().to_owned(),
+                            profile_version: 12,
+                            status: ProfileStatusDto::Ready,
+                            generation_id: Some(candidate.as_str().to_owned()),
+                            device_authorized: authorized,
+                        })?,
+                    )),
+                };
+                let object = encrypted_generation_domain::canonical_generation_object_key(
+                    &intent.tenant_id,
+                    &intent.profile_id,
+                    &candidate,
+                );
+                let url = "https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com/profile-generations/tenants/tenant_reconnect/profiles/profile_reconnect/generations/generation_reconnect_next.bpgc?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=access%2F20260830%2Fauto%2Fs3%2Faws4_request&X-Amz-Date=20260830T120000Z&X-Amz-Expires=300&X-Amz-SignedHeaders=host&X-Amz-Signature=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+                let descriptor = BridgeGenerationDownloadCapabilityResponse::new(
+                    candidate.as_str(),
+                    &object,
+                    if exact { "aa" } else { "cc" }.repeat(32),
+                    "bb".repeat(32),
+                    4096,
+                    url,
+                    300,
+                );
+                let reply = Reply {
+                    method: MachineHttpMethod::PostJson,
+                    path: scoped_path(BRIDGE_PROFILE_GENERATION_DOWNLOAD_CAPABILITY_PATH_TEMPLATE),
+                    response: Some(MachineHttpResponse::new(
+                        200,
+                        serde_json::to_vec(&descriptor)?,
+                    )),
+                };
+                let resumes = Cell::new(0);
+                let result = recover_save_after_reconnect(
+                    &intent,
+                    &mut probe,
+                    ShippingCompositionError::SyncUnconfirmed,
+                    Some(HttpFailure::ConnectionReset),
+                    || {
+                        resumes.set(resumes.get() + 1);
+                        let workspace = root
+                            .open_profile_current(&intent.tenant_id, &intent.profile_id)
+                            .map_err(|_| ShippingCompositionError::SyncUnconfirmed)?;
+                        let _owner = ClosedSyncAdmission::try_acquire(&workspace)
+                            .map_err(|_| ShippingCompositionError::SyncUnconfirmed)?
+                            .ok_or(ShippingCompositionError::SyncUnconfirmed)?;
+                        let mut coordinator =
+                            ControlPlaneCoordinator::for_local_current_restore(reply);
+                        let current = coordinator
+                            .download_capability(&intent.tenant_id, &intent.profile_id)
+                            .map_err(|_| ShippingCompositionError::SyncUnconfirmed)?;
+                        let progress = reconcile_pending_current(
+                            &root,
+                            &workspace,
+                            &device,
+                            &pending,
+                            &current,
+                        )
+                        .map_err(closed_ready_error)?;
+                        assert_eq!(
+                            progress,
+                            Some(ClosedSaveProgress::from_unchanged(!newer_edits))
+                        );
+                        Ok(())
+                    },
+                );
+                assert_eq!(resumes.get(), usize::from(authorized));
+                assert!(probe.response.is_none());
+                let after = root.open_profile_current(&intent.tenant_id, &intent.profile_id)?;
+                assert_eq!(fs::read(&file)?, expected_bytes);
+                if authorized && exact {
+                    assert_eq!(result, Ok(()));
+                    assert_eq!(after.profile_version(), 12);
+                    assert_eq!(after.base_generation_id(), Some(&candidate));
+                    assert!(after.pending_sync().is_none());
+                    assert_eq!(dirty.exists(), newer_edits);
+                } else {
+                    assert_eq!(
+                        result,
+                        Err(if authorized {
+                            ShippingCompositionError::SyncVersionConflict
+                        } else {
+                            ShippingCompositionError::SyncUnconfirmed
+                        })
+                    );
+                    assert_eq!(after.profile_version(), 11);
+                    assert_eq!(after.base_generation_id(), Some(&base));
+                    assert_eq!(after.pending_sync(), Some(&pending));
+                    assert_eq!(fs::read(&dirty)?, b"local-unsynced-v2");
+                }
+            }
+            Ok(())
         }
     }
 
@@ -4099,6 +4311,7 @@ mod windows {
                     &mut transport,
                     error,
                     connection_failure,
+                    || run_closed_sync(&effective).map(|_| ()),
                 );
             }
         };
