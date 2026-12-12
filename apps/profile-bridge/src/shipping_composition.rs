@@ -4373,39 +4373,39 @@ mod windows {
             }),
             Err(error) => (Err(error), connection_failure),
         };
-        if let Err(error) = &completed {
-            if save_failed_during_disconnect(*error, connection_failure) {
-                // No native writer may reopen while the original cursor is
-                // being reconciled. Keep the existing operation admission.
-                reopen
-                    .quiesce()
-                    .map_err(ShippingCompositionError::LocalOpen)?;
-                if let Some(owner) = retained.as_mut() {
-                    owner.stop_for_reconnect();
-                }
-                return recover_save_after_reconnect(
-                    &effective,
-                    &mut transport,
-                    *error,
-                    connection_failure,
-                    || match retained {
-                        Some(owner) => owner.reconcile_closed_lease(&effective),
-                        None => Ok(()),
-                    },
-                    || {
-                        run_closed_sync_owned(
-                            &effective,
-                            &binding,
-                            &root,
-                            &config.control_plane_origin,
-                            operation,
-                            previously_confirmed,
-                            &mut reopen,
-                        )
-                        .map(|_| ())
-                    },
-                );
+        if let Err(error) = &completed
+            && save_failed_during_disconnect(*error, connection_failure)
+        {
+            // No native writer may reopen while the original cursor is
+            // being reconciled. Keep the existing operation admission.
+            reopen
+                .quiesce()
+                .map_err(ShippingCompositionError::LocalOpen)?;
+            if let Some(owner) = retained.as_mut() {
+                owner.stop_for_reconnect();
             }
+            return recover_save_after_reconnect(
+                &effective,
+                &mut transport,
+                *error,
+                connection_failure,
+                || match retained {
+                    Some(owner) => owner.reconcile_closed_lease(&effective),
+                    None => Ok(()),
+                },
+                || {
+                    run_closed_sync_owned(
+                        &effective,
+                        &binding,
+                        &root,
+                        &config.control_plane_origin,
+                        operation,
+                        previously_confirmed,
+                        &mut reopen,
+                    )
+                    .map(|_| ())
+                },
+            );
         }
         drop(retained);
         drop(operation);
