@@ -577,6 +577,94 @@ where
         Ok(())
     }
 
+    /// Resolve only the retained closed owner's exact authority after a
+    /// transport interruption. A readback is not a new writer grant.
+    #[cfg(any(windows, test))]
+    fn reconcile_closed_lease(
+        &mut self,
+        actor: &ActorContext,
+        lease: &ProfileLease,
+    ) -> Result<(), ShippingControlPlaneError> {
+        let cursor = self
+            .cursor
+            .as_ref()
+            .filter(|cursor| cursor_matches_lease(cursor, lease))
+            .cloned()
+            .ok_or(ShippingControlPlaneError::InvalidResponse)?;
+        if actor.tenant_scope().tenant_id() != &cursor.tenant_id {
+            return Err(ShippingControlPlaneError::InvalidResponse);
+        }
+        let snapshot = self.snapshot(actor, &cursor.profile_id)?;
+        if Self::closed_cursor_already_released(&cursor, &snapshot)? {
+            self.cursor = None;
+            return Ok(());
+        }
+        let projection = &snapshot.projection;
+        if !matches!(
+            projection.status,
+            CoordinatorStatusDto::Active | CoordinatorStatusDto::Draining
+        ) || projection.active_session_id.as_deref() != Some(cursor.session_id.as_str())
+            || projection.active_device_id.as_deref() != Some(cursor.device_id.as_str())
+            || projection.active_epoch != Some(cursor.epoch)
+            || projection.pending_launch_intent_id.is_some()
+            || projection.pending_intent_expires_at_ms.is_some()
+        {
+            return Err(ShippingControlPlaneError::LaunchLeaseConflict);
+        }
+        // Never replace an uncertain Clean Release with an Uncertain one.
+        // release_lease also resolves any exact pending Renew first.
+        let disposition = match cursor
+            .pending_release
+            .as_ref()
+            .map(|request| &request.command)
+        {
+            Some(CoordinatorCommandDto::Release { disposition, .. }) => *disposition,
+            None => CoordinatorReleaseDispositionDto::Uncertain,
+            Some(_) => return Err(ShippingControlPlaneError::InvalidResponse),
+        };
+        match self.release_lease(lease, disposition) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                // Expiry or a lost Release acknowledgement may win the race.
+                // Accept only fresh no-owner authority; never retry a refusal
+                // as a new command or adopt a foreign writer.
+                let fresh = self.snapshot(actor, &cursor.profile_id)?;
+                if Self::closed_cursor_already_released(&cursor, &fresh)? {
+                    self.cursor = None;
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    fn closed_cursor_already_released(
+        cursor: &CoordinatorCursor,
+        snapshot: &CoordinatorResponseDto,
+    ) -> Result<bool, ShippingControlPlaneError> {
+        let observation =
+            classify_closed_ownership(snapshot, &cursor.tenant_id, &cursor.profile_id)?;
+        if snapshot.version < cursor.version || snapshot.sequence < cursor.sequence {
+            return Err(ShippingControlPlaneError::InvalidResponse);
+        }
+        let released = matches!(
+            observation,
+            ClosedOwnershipObservation::Free | ClosedOwnershipObservation::RecoveryRequired
+        );
+        // A no-owner state must be newer than the already confirmed active
+        // cursor. A contradictory same-revision reply cannot retire it.
+        if released
+            && (snapshot.version == cursor.version
+                || snapshot.sequence == cursor.sequence
+                || snapshot.projection.next_epoch <= cursor.epoch)
+        {
+            return Err(ShippingControlPlaneError::InvalidResponse);
+        }
+        Ok(released)
+    }
+
     fn exact_reopen_cursor(
         &self,
         tenant_id: &TenantId,
@@ -1192,6 +1280,18 @@ impl<T: MachineHttpPort> SharedControlPlaneCoordinator<T> {
                 pending_release: None,
             }),
         })
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn reconcile_closed_lease(
+        &self,
+        actor: &ActorContext,
+        lease: &ProfileLease,
+    ) -> Result<(), ShippingControlPlaneError> {
+        self.inner
+            .lock()
+            .map_err(|_| ShippingControlPlaneError::InvalidResponse)?
+            .reconcile_closed_lease(actor, lease)
     }
 
     #[cfg(windows)]
@@ -2848,6 +2948,253 @@ mod tests {
             lease_timing(Some(900_001), Some(900_000)),
             Err(ShippingControlPlaneError::InvalidResponse)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn retained_closed_lease_reconnect_resolves_only_the_exact_old_owner()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use ShippingControlPlaneError as Error;
+        use profile_platform_primitives::{ActorContext, ActorId, TenantScope};
+
+        // The adapter and its in-memory cursor are real; only the transport
+        // is synthetic. No network, installed profile or cloud write is used.
+        type RetainedLeaseFixture = (
+            ControlPlaneCoordinator<SealingMachineHttp>,
+            ProfileLease,
+            ActorContext,
+            CoordinatorResponseDto,
+        );
+
+        fn fixture() -> Result<RetainedLeaseFixture, Box<dyn std::error::Error>> {
+            let mut coordinator =
+                SealingFixture::new(MachineHttpResponse::new(503, Vec::new()))?.coordinator;
+            coordinator.transport.responses.clear();
+            let cursor = coordinator.cursor.as_ref().ok_or("missing cursor")?;
+            let lease = ProfileLease::issue(
+                cursor.tenant_id.clone(),
+                cursor.profile_id.clone(),
+                cursor.session_id.clone(),
+                cursor.device_id.clone(),
+                cursor.epoch,
+                cursor.fencing_token.clone(),
+            )?;
+            let actor = ActorContext::new(
+                TenantScope::new(cursor.tenant_id.clone()),
+                ActorId::parse("actor_retained_reconnect")?,
+                CorrelationId::parse("corr_retained_reconnect")?,
+            );
+            let active = CoordinatorResponseDto {
+                outcome: CoordinatorOutcomeDto::Snapshot,
+                version: cursor.version,
+                sequence: cursor.sequence,
+                replayed: true,
+                fencing_token: None,
+                epoch: None,
+                projection: CoordinatorProjectionDto {
+                    tenant_id: cursor.tenant_id.as_str().to_owned(),
+                    profile_id: cursor.profile_id.as_str().to_owned(),
+                    status: CoordinatorStatusDto::Active,
+                    version: cursor.version,
+                    sequence: cursor.sequence,
+                    next_epoch: cursor.epoch + 1,
+                    active_session_id: Some(cursor.session_id.as_str().to_owned()),
+                    active_device_id: Some(cursor.device_id.as_str().to_owned()),
+                    active_epoch: Some(cursor.epoch),
+                    idle_expires_at_ms: Some(30_000),
+                    hard_expires_at_ms: Some(900_000),
+                    drain_deadline_ms: None,
+                    pending_launch_intent_id: None,
+                    pending_intent_expires_at_ms: None,
+                    native_activity: None,
+                },
+            };
+            Ok((coordinator, lease, actor, active))
+        }
+
+        fn no_owner(
+            active: &CoordinatorResponseDto,
+            status: CoordinatorStatusDto,
+            steps: u64,
+        ) -> CoordinatorResponseDto {
+            let mut result = active.clone();
+            result.version += steps;
+            result.sequence += steps;
+            result.projection.version = result.version;
+            result.projection.sequence = result.sequence;
+            result.projection.status = status;
+            result.projection.active_session_id = None;
+            result.projection.active_device_id = None;
+            result.projection.active_epoch = None;
+            result.projection.idle_expires_at_ms = None;
+            result.projection.hard_expires_at_ms = None;
+            result.projection.native_activity = None;
+            result
+        }
+        let reply = |value: &CoordinatorResponseDto| -> Result<_, serde_json::Error> {
+            Ok(MachineHttpResponse::new(200, serde_json::to_vec(value)?))
+        };
+
+        // Offline Release never gets a reply, but the live cursor keeps the
+        // original exact key/version/sequence/fence and Clean/Uncertain intent.
+        for clean in [false, true] {
+            let (mut owner, lease, actor, active) = fixture()?;
+            let offline = if clean {
+                owner.close_confirmed_save(&lease)
+            } else {
+                owner.close_lease(&lease)
+            };
+            assert_eq!(offline, Err(Error::Transport));
+            assert_eq!(owner.transport.requests.len(), 2);
+            assert_eq!(owner.transport.requests[0], owner.transport.requests[1]);
+            assert!(
+                owner
+                    .cursor
+                    .as_ref()
+                    .ok_or("missing cursor")?
+                    .pending_release
+                    .is_some()
+            );
+            let mut released = no_owner(
+                &active,
+                if clean {
+                    CoordinatorStatusDto::Idle
+                } else {
+                    CoordinatorStatusDto::Uncertain
+                },
+                1,
+            );
+            released.outcome = CoordinatorOutcomeDto::Released;
+            released.replayed = false;
+            owner
+                .transport
+                .responses
+                .extend([reply(&active)?, reply(&released)?]);
+            owner.reconcile_closed_lease(&actor, &lease)?;
+            assert!(owner.cursor.is_none());
+            assert_eq!(owner.transport.requests.len(), 4);
+            assert_eq!(owner.transport.requests[2].0, MachineHttpMethod::Get);
+            assert_eq!(owner.transport.requests[0], owner.transport.requests[3]);
+            let command: CoordinatorCommandRequestDto =
+                serde_json::from_slice(&owner.transport.requests[3].2)?;
+            assert!(
+                matches!(command.command, CoordinatorCommandDto::Release { disposition, .. }
+                if disposition == if clean { CoordinatorReleaseDispositionDto::Clean } else { CoordinatorReleaseDispositionDto::Uncertain })
+            );
+        }
+
+        // Real observed fault: the previous heartbeat failed offline; after
+        // connection recovery the original session is still active. Resolve
+        // exactly that pending Renew and then one fenced uncertain Release.
+        let (mut owner, lease, actor, active) = fixture()?;
+        assert_eq!(owner.heartbeat_lease(&lease), Err(Error::Transport));
+        let mut renewed = active.clone();
+        renewed.outcome = CoordinatorOutcomeDto::HeartbeatAccepted;
+        renewed.replayed = false;
+        renewed.version += 1;
+        renewed.sequence += 1;
+        renewed.projection.version = renewed.version;
+        renewed.projection.sequence = renewed.sequence;
+        renewed.projection.idle_expires_at_ms = Some(60_000);
+        renewed.fencing_token = Some(lease.fencing_token().as_str().to_owned());
+        renewed.epoch = Some(lease.epoch());
+        let mut released = no_owner(&active, CoordinatorStatusDto::Uncertain, 2);
+        released.outcome = CoordinatorOutcomeDto::Released;
+        released.replayed = false;
+        owner
+            .transport
+            .responses
+            .extend([reply(&active)?, reply(&renewed)?, reply(&released)?]);
+        owner.reconcile_closed_lease(&actor, &lease)?;
+        assert!(owner.cursor.is_none());
+        assert_eq!(owner.transport.requests.len(), 4);
+        assert_eq!(owner.transport.requests[0], owner.transport.requests[2]);
+        let release: CoordinatorCommandRequestDto =
+            serde_json::from_slice(&owner.transport.requests[3].2)?;
+        assert_eq!(release.sequence, renewed.sequence + 1);
+        assert_eq!(release.expected_version, renewed.version);
+        assert!(
+            matches!(release.command, CoordinatorCommandDto::Release { session_id, epoch, fencing_token, disposition: CoordinatorReleaseDispositionDto::Uncertain }
+            if session_id == lease.session_id().as_str() && epoch == lease.epoch() && fencing_token == lease.fencing_token().as_str())
+        );
+
+        // Lost ACK already applied or lease expired before reconnect. A fresh
+        // no-owner snapshot resolves the old cursor without a second write.
+        for status in [CoordinatorStatusDto::Idle, CoordinatorStatusDto::Uncertain] {
+            let (mut owner, lease, actor, active) = fixture()?;
+            assert_eq!(owner.close_lease(&lease), Err(Error::Transport));
+            owner
+                .transport
+                .responses
+                .push_back(reply(&no_owner(&active, status, 1))?);
+            owner.reconcile_closed_lease(&actor, &lease)?;
+            assert!(owner.cursor.is_none());
+            assert_eq!(owner.transport.requests.len(), 3);
+            assert_eq!(owner.transport.requests[2].0, MachineHttpMethod::Get);
+        }
+
+        // Foreign owner (even same device/new session), stale epoch, or
+        // pending launch is never released by the old local owner.
+        for case in 0..6 {
+            let (mut owner, lease, actor, mut active) = fixture()?;
+            match case {
+                0 => active.projection.active_session_id = Some("session_foreign".to_owned()),
+                1 => active.projection.active_device_id = Some("device_foreign".to_owned()),
+                2 => active.projection.active_epoch = Some(lease.epoch() + 1),
+                3 => {
+                    active = no_owner(&active, CoordinatorStatusDto::Idle, 1);
+                    active.projection.pending_launch_intent_id = Some("launch_pending".to_owned());
+                    active.projection.pending_intent_expires_at_ms = Some(80_000);
+                }
+                4 => {
+                    active.version -= 1;
+                    active.projection.version = active.version;
+                }
+                _ => active = no_owner(&active, CoordinatorStatusDto::Idle, 0),
+            }
+            owner.transport.responses.push_back(reply(&active)?);
+            assert_eq!(
+                owner.reconcile_closed_lease(&actor, &lease),
+                Err(if case >= 4 {
+                    Error::InvalidResponse
+                } else {
+                    Error::LaunchLeaseConflict
+                })
+            );
+            assert!(owner.cursor.is_some());
+            assert_eq!(owner.transport.requests.len(), 1);
+            assert_eq!(owner.transport.requests[0].0, MachineHttpMethod::Get);
+        }
+
+        // A terminal refusal is not retried. One read-only reconciliation
+        // may prove expiry, otherwise the original refusal remains terminal.
+        for expired in [false, true] {
+            let (mut owner, lease, actor, active) = fixture()?;
+            let fresh = if expired {
+                no_owner(&active, CoordinatorStatusDto::Uncertain, 1)
+            } else {
+                active.clone()
+            };
+            owner.transport.responses.extend([
+                reply(&active)?,
+                MachineHttpResponse::new(409, Vec::new()),
+                reply(&fresh)?,
+            ]);
+            let result = owner.reconcile_closed_lease(&actor, &lease);
+            assert_eq!(
+                result,
+                if expired {
+                    Ok(())
+                } else {
+                    Err(Error::HttpStatus)
+                }
+            );
+            assert_eq!(owner.cursor.is_none(), expired);
+            assert_eq!(owner.transport.requests.len(), 3);
+            assert_eq!(owner.transport.requests[0].0, MachineHttpMethod::Get);
+            assert_eq!(owner.transport.requests[1].0, MachineHttpMethod::PostJson);
+            assert_eq!(owner.transport.requests[2].0, MachineHttpMethod::Get);
+        }
         Ok(())
     }
 

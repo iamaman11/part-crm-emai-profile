@@ -1076,8 +1076,8 @@ mod windows {
                 .map_err(classify_control_plane_refusal)
         }
 
-        fn finish(mut self, confirmed: bool) -> Result<(), ClosedReadySyncError> {
-            let confirmed = confirmed && self.is_healthy();
+        fn finish(&mut self, confirmed: bool) -> Result<(), ClosedReadySyncError> {
+            let confirmed = confirmed && self.save_is_healthy();
             drop(self.heartbeat.take());
             self.release_attempted = true;
             if confirmed {
@@ -1091,6 +1091,30 @@ mod windows {
             } else {
                 Err(ClosedReadySyncError::Unconfirmed)
             }
+        }
+
+        // Native Close and reopen quiescence have already been proved.
+        // Keep the exact cursor, including any pending command, in memory.
+        // No destructor may discard it via another offline release attempt.
+        fn stop_for_reconnect(&mut self) {
+            drop(self.heartbeat.take());
+            self.release_attempted = true;
+        }
+
+        fn reconcile_closed_lease(
+            &self,
+            intent: &InitialProfileOpen,
+        ) -> Result<(), ShippingCompositionError> {
+            let actor = profile_platform_primitives::ActorContext::new(
+                profile_platform_primitives::TenantScope::new(intent.tenant_id.clone()),
+                intent.actor_id.clone(),
+                profile_platform_primitives::CorrelationId::parse("corr_closed_reconnect_owner")
+                    .map_err(|_| ShippingCompositionError::Configuration)?,
+            );
+            self.coordinator
+                .reconcile_closed_lease(&actor, &self.lease)
+                .map_err(classify_control_plane_refusal)
+                .map_err(closed_ready_error)
         }
     }
 
@@ -1733,7 +1757,7 @@ mod windows {
                     &mut transport,
                     reopen,
                 )?;
-                if let Some(owned) = owned {
+                if let Some(mut owned) = owned {
                     owned.finish(progress == ClosedSaveProgress::CurrentConfirmed)?;
                 }
                 return Ok(progress);
@@ -2036,7 +2060,7 @@ mod windows {
             &mut transport,
             reopen,
         )?;
-        if let Some(owned) = owned {
+        if let Some(mut owned) = owned {
             owned.finish(progress == ClosedSaveProgress::CurrentConfirmed)?;
         }
         Ok(progress)
@@ -2265,7 +2289,7 @@ mod windows {
                 }
             };
             let progress = outcome?;
-            if let Some(owner) = owned {
+            if let Some(mut owner) = owned {
                 owner
                     .finish(progress == ClosedSaveProgress::CurrentConfirmed)
                     .map_err(closed_ready_error)?;
@@ -3020,26 +3044,44 @@ mod windows {
             }
             Err(_) => return Err(ShippingCompositionError::SyncUnconfirmed),
         };
-        let confirmed = run_closed_sync_with_admission(
+        run_closed_sync_owned(
             intent,
             &binding,
             &root,
             &config.control_plane_origin,
+            sync_owner,
             None,
             &mut SaveReopenGate::default(),
-        )?;
+        )
+    }
+
+    // Explicit recovery and an interrupted native Close share this owner.
+    // Reconnect transfers the existing admission; it never reacquires it.
+    fn run_closed_sync_owned(
+        intent: &InitialProfileOpen,
+        binding: &WindowsDeviceApplicationBinding,
+        root: &MaterializationRoot,
+        origin: &str,
+        sync_owner: ClosedSyncAdmission,
+        previously_confirmed: Option<(GenerationId, u64)>,
+        reopen: &mut SaveReopenGate,
+    ) -> Result<ClosedSyncCompletion, ShippingCompositionError> {
+        let confirmed = run_closed_sync_with_admission(
+            intent,
+            binding,
+            root,
+            origin,
+            None,
+            &mut SaveReopenGate::default(),
+        )?
+        .or(previously_confirmed);
         // A reconciled exact Save may have completed without a fresh lease.
         // Recover ownership under the same closed-operation admission, using
         // the existing original-device claim only if the Coordinator requires
         // it. Never replay a Commit or turn a confirmed Save into a failure.
         let completion = if confirmed.is_some() {
             let started = Instant::now();
-            let ownership = recover_clean_cloud_ownership(
-                intent,
-                &binding,
-                &root,
-                &config.control_plane_origin,
-            );
+            let ownership = recover_clean_cloud_ownership(intent, binding, root, origin);
             let result = confirmed_save_completion(ownership);
             let (outcome, cause) = if result == ClosedSyncCompletion::SavedOwnershipAvailable {
                 (Outcome::Succeeded, Cause::None)
@@ -3059,13 +3101,13 @@ mod windows {
         } else {
             // A no-op closed recovery may also need to clear a previous
             // uncertain Release, but it has no new Save receipt.
-            if initial.base_generation_id().is_some()
-                && recover_clean_cloud_ownership(
-                    intent,
-                    &binding,
-                    &root,
-                    &config.control_plane_origin,
-                )? != ClosedOwnershipObservation::Free
+            if root
+                .open_profile_current(&intent.tenant_id, &intent.profile_id)
+                .map_err(|_| ShippingCompositionError::SyncUnconfirmed)?
+                .base_generation_id()
+                .is_some()
+                && recover_clean_cloud_ownership(intent, binding, root, origin)?
+                    != ClosedOwnershipObservation::Free
             {
                 return Err(ShippingCompositionError::SyncLeaseConflict);
             }
@@ -3074,12 +3116,15 @@ mod windows {
         // The expensive optional cold GET must not hold the per-profile Sync
         // admission. The next Close can now commit without waiting for it.
         drop(sync_owner);
+        reopen
+            .finish()
+            .map_err(ShippingCompositionError::LocalOpen)?;
         if let Some((generation, version)) = confirmed {
             try_admit_retirement_after_confirmed_save(
                 intent,
-                &binding,
-                &root,
-                &config.control_plane_origin,
+                binding,
+                root,
+                origin,
                 &generation,
                 version,
             );
@@ -3321,6 +3366,7 @@ mod windows {
         transport: &mut T,
         error: ShippingCompositionError,
         connection_failure: Option<HttpFailure>,
+        reconcile_owner: impl FnOnce() -> Result<(), ShippingCompositionError>,
         resume_closed_sync: impl FnOnce() -> Result<(), ShippingCompositionError>,
     ) -> Result<(), ShippingCompositionError> {
         if !save_failed_during_disconnect(error, connection_failure) {
@@ -3371,6 +3417,11 @@ mod windows {
         if !connected {
             return Err(error);
         }
+        // Connectivity is not ownership. Reconcile the original exact
+        // cursor before permitting any new claim or successor publication.
+        let (reconciled, _) =
+            observe_connection(Some(started + SAVE_RECONNECT_WINDOW), reconcile_owner);
+        reconciled?;
         resume_closed_sync()
     }
 
@@ -3486,11 +3537,12 @@ mod windows {
             // The real local marker, native lock, readback decoder and CURRENT
             // capability adapter are exercised. Only the remote replies are
             // synthetic; no provider, installed profile or cloud write is used.
-            for (authorized, exact, newer_edits) in [
-                (true, true, false),
-                (true, true, true),
-                (false, true, false),
-                (true, false, false),
+            for (authorized, exact, newer_edits, ownership_reconciled) in [
+                (true, true, false, true),
+                (true, true, true, true),
+                (false, true, false, true),
+                (true, false, false, true),
+                (true, true, false, false),
             ] {
                 let directory = tempfile::tempdir()?;
                 let root = MaterializationRoot::open_or_create(directory.path())?;
@@ -3565,6 +3617,11 @@ mod windows {
                         serde_json::to_vec(&descriptor)?,
                     )),
                 };
+                // The original local operation owner survives the entire
+                // network gap and is not reacquired by the resumed Sync.
+                let _operation = ClosedSyncAdmission::try_acquire(&ready)?
+                    .ok_or("missing original operation admission")?;
+                let reconciles = Cell::new(0);
                 let resumes = Cell::new(0);
                 let result = recover_save_after_reconnect(
                     &intent,
@@ -3572,13 +3629,31 @@ mod windows {
                     ShippingCompositionError::SyncUnconfirmed,
                     Some(HttpFailure::ConnectionReset),
                     || {
+                        reconciles.set(reconciles.get() + 1);
+                        assert!(
+                            ClosedSyncAdmission::try_acquire(&ready)
+                                .ok()
+                                .flatten()
+                                .is_none()
+                        );
+                        if ownership_reconciled {
+                            Ok(())
+                        } else {
+                            Err(ShippingCompositionError::SyncLeaseConflict)
+                        }
+                    },
+                    || {
+                        assert_eq!(reconciles.get(), 1);
+                        assert!(ownership_reconciled);
                         resumes.set(resumes.get() + 1);
                         let workspace = root
                             .open_profile_current(&intent.tenant_id, &intent.profile_id)
                             .map_err(|_| ShippingCompositionError::SyncUnconfirmed)?;
-                        let _owner = ClosedSyncAdmission::try_acquire(&workspace)
-                            .map_err(|_| ShippingCompositionError::SyncUnconfirmed)?
-                            .ok_or(ShippingCompositionError::SyncUnconfirmed)?;
+                        assert!(
+                            ClosedSyncAdmission::try_acquire(&workspace)
+                                .map_err(|_| ShippingCompositionError::SyncUnconfirmed)?
+                                .is_none()
+                        );
                         let mut coordinator =
                             ControlPlaneCoordinator::for_local_current_restore(reply);
                         let current = coordinator
@@ -3595,11 +3670,15 @@ mod windows {
                         Ok(())
                     },
                 );
-                assert_eq!(resumes.get(), usize::from(authorized));
+                assert_eq!(reconciles.get(), usize::from(authorized));
+                assert_eq!(
+                    resumes.get(),
+                    usize::from(authorized && ownership_reconciled)
+                );
                 assert!(probe.response.is_none());
                 let after = root.open_profile_current(&intent.tenant_id, &intent.profile_id)?;
                 assert_eq!(fs::read(&file)?, expected_bytes);
-                if authorized && exact {
+                if authorized && exact && ownership_reconciled {
                     assert_eq!(result, Ok(()));
                     assert_eq!(after.profile_version(), 12);
                     assert_eq!(after.base_generation_id(), Some(&candidate));
@@ -3608,7 +3687,9 @@ mod windows {
                 } else {
                     assert_eq!(
                         result,
-                        Err(if authorized {
+                        Err(if authorized && !ownership_reconciled {
+                            ShippingCompositionError::SyncLeaseConflict
+                        } else if authorized {
                             ShippingCompositionError::SyncVersionConflict
                         } else {
                             ShippingCompositionError::SyncUnconfirmed
@@ -4281,37 +4362,59 @@ mod windows {
         result.map_err(ShippingCompositionError::LocalOpen)?;
         let (completed, connection_failure) =
             saved.ok_or(ShippingCompositionError::SyncUnconfirmed)?;
+        let previously_confirmed = completed.as_ref().ok().cloned().flatten();
         let (completed, connection_failure) = match completed {
-            Ok(confirmed) => observe_connection(None, || match retained {
+            Ok(confirmed) => observe_connection(None, || match retained.as_mut() {
                 Some(owner) => owner
                     .finish(confirmed.is_some())
                     .map_err(closed_ready_error)
                     .map(|()| confirmed),
                 None => Ok(confirmed),
             }),
-            Err(error) => {
-                drop(retained);
-                (Err(error), connection_failure)
-            }
+            Err(error) => (Err(error), connection_failure),
         };
+        if let Err(error) = &completed
+            && save_failed_during_disconnect(*error, connection_failure)
+        {
+            // No native writer may reopen while the original cursor is
+            // being reconciled. Keep the existing operation admission.
+            reopen
+                .quiesce()
+                .map_err(ShippingCompositionError::LocalOpen)?;
+            if let Some(owner) = retained.as_mut() {
+                owner.stop_for_reconnect();
+            }
+            return recover_save_after_reconnect(
+                &effective,
+                &mut transport,
+                *error,
+                connection_failure,
+                || match retained {
+                    Some(owner) => owner.reconcile_closed_lease(&effective),
+                    None => Ok(()),
+                },
+                || {
+                    run_closed_sync_owned(
+                        &effective,
+                        &binding,
+                        &root,
+                        &config.control_plane_origin,
+                        operation,
+                        previously_confirmed,
+                        &mut reopen,
+                    )
+                    .map(|_| ())
+                },
+            );
+        }
+        drop(retained);
         drop(operation);
         // Only now may a waiting pipe client retry normal Open against a
         // freshly read CURRENT. There is no second owner or timed pause.
         reopen
             .finish()
             .map_err(ShippingCompositionError::LocalOpen)?;
-        let confirmed = match completed {
-            Ok(confirmed) => confirmed,
-            Err(error) => {
-                return recover_save_after_reconnect(
-                    &effective,
-                    &mut transport,
-                    error,
-                    connection_failure,
-                    || run_closed_sync(&effective).map(|_| ()),
-                );
-            }
-        };
+        let confirmed = completed?;
         if let Some((generation, version)) = confirmed {
             try_admit_retirement_after_confirmed_save(
                 &effective,
