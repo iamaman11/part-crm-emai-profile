@@ -200,6 +200,9 @@ mod windows {
         ClosedSyncAdmission, DeliveryActivationGuard, LocalProfileError, MaterializationRoot,
         PendingSyncDescriptor, QuiescentProfileCurrentGuard,
     };
+    use crate::native_transport::{
+        HttpFailure, observe_connection, record_connection_interruption,
+    };
     use crate::shipping_control_plane::SyncEnrollmentPort;
     use crate::shipping_control_plane::{
         ClosedOwnershipObservation, ControlPlaneCoordinator, ControlPlaneEnrollment,
@@ -210,7 +213,6 @@ mod windows {
     use crate::shipping_generation_successor_control::{
         observe_current_successor_profile_version, publish_closed_streamed_successor,
     };
-    use crate::native_transport::{HttpFailure, observe_connection, record_connection_interruption};
     use crate::user_diagnostics::report::{self, Cause, Cloud, Outcome, Stage};
     use crate::windows_delivery_handoff::{
         DeliveryHandoffCoordinator, DeliveryHandoffRestartDisposition,
@@ -886,24 +888,26 @@ mod windows {
                     // proves a replay against fresh DO state; no guessed
                     // authority or second sequence is ever minted.
                     let phase = reporter.activity();
-                    let (acknowledged, connection_failure) = observe_connection(None, || match coordinator.renew_native_lease(&lease, phase) {
-                        Ok(()) => true,
-                        Err(
-                            ShippingControlPlaneError::Transport
-                            | ShippingControlPlaneError::HttpServerUncertain,
-                        ) => {
-                            thread::sleep(Duration::from_millis(HEARTBEAT_TRANSPORT_RETRY_MS));
-                            matches!(
-                                (coordinator.runtime_timing(), now()),
-                                (Ok(timing), Ok(observed_at))
-                                    if safe_reconnect_writer_window(
-                                        timing.idle_expires_at_ms(),
-                                        timing.hard_expires_at_ms(),
-                                        observed_at,
-                                    )
-                            ) && coordinator.renew_native_lease(&lease, phase).is_ok()
+                    let (acknowledged, connection_failure) = observe_connection(None, || {
+                        match coordinator.renew_native_lease(&lease, phase) {
+                            Ok(()) => true,
+                            Err(
+                                ShippingControlPlaneError::Transport
+                                | ShippingControlPlaneError::HttpServerUncertain,
+                            ) => {
+                                thread::sleep(Duration::from_millis(HEARTBEAT_TRANSPORT_RETRY_MS));
+                                matches!(
+                                    (coordinator.runtime_timing(), now()),
+                                    (Ok(timing), Ok(observed_at))
+                                        if safe_reconnect_writer_window(
+                                            timing.idle_expires_at_ms(),
+                                            timing.hard_expires_at_ms(),
+                                            observed_at,
+                                        )
+                                ) && coordinator.renew_native_lease(&lease, phase).is_ok()
+                            }
+                            Err(_) => false,
                         }
-                        Err(_) => false,
                     });
                     // Only confirmed authority permits the ongoing Save to
                     // finish; the original native checkpoint always survives.
@@ -3080,6 +3084,7 @@ mod windows {
         // confirmed Save may initiate an independent cold proof.
         let mut saved_in_this_sync = false;
         loop {
+            record_connection_interruption(None);
             let workspace = root
                 .open_profile_current(&intent.tenant_id, &intent.profile_id)
                 .map_err(|_| ShippingCompositionError::SyncUnconfirmed)?;
@@ -3302,15 +3307,23 @@ mod windows {
 
         let started = Instant::now();
         report::record_current(
-            Stage::SyncReconnect, Outcome::Started, Cloud::NotConfirmed, Cause::None, 0,
+            Stage::SyncReconnect,
+            Outcome::Started,
+            Cloud::NotConfirmed,
+            Cause::None,
+            0,
         );
         let connected = wait_for_save_reconnection(
             |remaining| {
-                let (readback, interruption) = observe_connection(Some(Instant::now() + remaining), || {
-                    read_open_current(intent, transport)
-                });
+                let (readback, interruption) =
+                    observe_connection(Some(Instant::now() + remaining), || {
+                        read_open_current(intent, transport)
+                    });
                 match readback {
-                    Ok(OpenCurrentAuthority::Ready { device_authorized: false, .. }) => Err(false),
+                    Ok(OpenCurrentAuthority::Ready {
+                        device_authorized: false,
+                        ..
+                    }) => Err(false),
                     Ok(_) => Ok(()),
                     Err(_) => Err(interruption.is_some()),
                 }
@@ -3320,9 +3333,17 @@ mod windows {
         );
         report::record_current(
             Stage::SyncReconnect,
-            if connected { Outcome::Succeeded } else { Outcome::Unconfirmed },
+            if connected {
+                Outcome::Succeeded
+            } else {
+                Outcome::Unconfirmed
+            },
             Cloud::NotConfirmed,
-            if connected { Cause::None } else { Cause::CloudSaveFailed },
+            if connected {
+                Cause::None
+            } else {
+                Cause::CloudSaveFailed
+            },
             started.elapsed().as_millis() as u64,
         );
         if !connected {
@@ -4049,7 +4070,8 @@ mod windows {
             },
         );
         result.map_err(ShippingCompositionError::LocalOpen)?;
-        let (completed, connection_failure) = saved.ok_or(ShippingCompositionError::SyncUnconfirmed)?;
+        let (completed, connection_failure) =
+            saved.ok_or(ShippingCompositionError::SyncUnconfirmed)?;
         let (completed, connection_failure) = match completed {
             Ok(confirmed) => observe_connection(None, || match retained {
                 Some(owner) => owner

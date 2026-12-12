@@ -108,9 +108,15 @@ impl WindowsSignedGenerationObjectPut {
             let status = response.status().as_u16();
             let mut received = 0usize;
             while let Some(chunk) = response.chunk().await.map_err(|e| {
-                note_failure(HttpOperation::GenerationPut, None, classify(&e), Some(status), Some(received as u64), started)
-            })?
-            {
+                note_failure(
+                    HttpOperation::GenerationPut,
+                    None,
+                    classify(&e),
+                    Some(status),
+                    Some(received as u64),
+                    started,
+                )
+            })? {
                 received = received
                     .checked_add(chunk.len())
                     .ok_or(BridgePortError::InvalidResponse)?;
