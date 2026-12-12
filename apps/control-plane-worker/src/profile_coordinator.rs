@@ -825,6 +825,52 @@ impl CoordinatorObjectResponse {
     }
 }
 
+#[cfg(test)]
+mod snapshot_wire_tests {
+    use super::{CoordinatorObjectResponse, CoordinatorProjection};
+    use control_plane_contract::coordinator_api::{
+        CoordinatorOutcomeDto, CoordinatorResponseDto, CoordinatorStatusDto,
+    };
+
+    #[test]
+    fn snapshot_wire_exposes_epoch_without_fencing_authority()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        for (status, epoch, expected) in [
+            ("active", Some(45), CoordinatorStatusDto::Active),
+            ("draining", Some(45), CoordinatorStatusDto::Draining),
+            ("idle", None, CoordinatorStatusDto::Idle),
+            ("uncertain", None, CoordinatorStatusDto::Uncertain),
+        ] {
+            let response = CoordinatorObjectResponse::from_snapshot(CoordinatorProjection {
+                tenant_id: "tenant_snapshot_wire".to_owned(),
+                profile_id: "profile_snapshot_wire".to_owned(),
+                status: status.to_owned(),
+                version: 787,
+                sequence: 786,
+                next_epoch: 46,
+                active_session_id: epoch.map(|_| "session_snapshot_wire".to_owned()),
+                active_device_id: epoch.map(|_| "device_snapshot_wire".to_owned()),
+                active_epoch: epoch,
+                idle_expires_at_ms: epoch.map(|_| 30_000),
+                hard_expires_at_ms: epoch.map(|_| 900_000),
+                drain_deadline_ms: (status == "draining").then_some(20_000),
+                pending_launch_intent_id: None,
+                pending_intent_expires_at_ms: None,
+                native_activity: None,
+            });
+            let wire = serde_json::to_vec(&response)?;
+            let bridge: CoordinatorResponseDto = serde_json::from_slice(&wire)?;
+            assert_eq!(bridge.outcome, CoordinatorOutcomeDto::Snapshot);
+            assert!(bridge.replayed);
+            assert_eq!(bridge.projection.status, expected);
+            assert_eq!(bridge.epoch, epoch);
+            assert_eq!(bridge.epoch, bridge.projection.active_epoch);
+            assert!(bridge.fencing_token.is_none());
+        }
+        Ok(())
+    }
+}
+
 async fn schedule_alarm(state: &State, deadline: Option<UnixMillis>) -> Result<()> {
     match deadline {
         Some(deadline) => {
