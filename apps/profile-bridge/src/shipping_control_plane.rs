@@ -2959,15 +2959,14 @@ mod tests {
 
         // The adapter and its in-memory cursor are real; only the transport
         // is synthetic. No network, installed profile or cloud write is used.
-        fn fixture() -> Result<
-            (
-                ControlPlaneCoordinator<SealingMachineHttp>,
-                ProfileLease,
-                ActorContext,
-                CoordinatorResponseDto,
-            ),
-            Box<dyn std::error::Error>,
-        > {
+        type RetainedLeaseFixture = (
+            ControlPlaneCoordinator<SealingMachineHttp>,
+            ProfileLease,
+            ActorContext,
+            CoordinatorResponseDto,
+        );
+
+        fn fixture() -> Result<RetainedLeaseFixture, Box<dyn std::error::Error>> {
             let mut coordinator =
                 SealingFixture::new(MachineHttpResponse::new(503, Vec::new()))?.coordinator;
             coordinator.transport.responses.clear();
