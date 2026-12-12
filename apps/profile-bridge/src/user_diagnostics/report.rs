@@ -725,7 +725,6 @@ fn latest_operation_summary(records: &[Observation]) -> String {
                 Cloud::CommittedExact
             ) | (Stage::CloudSaveAttempt, Outcome::Unconfirmed, _)
                 | (Stage::LocalUnsynced, _, _)
-
         )
     });
     let (status, next_step) = match save_witness {

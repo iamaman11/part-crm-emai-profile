@@ -3314,9 +3314,9 @@ mod windows {
             0,
         );
         let connected = wait_for_save_reconnection(
-            |remaining| {
+            |_| {
                 let (readback, interruption) =
-                    observe_connection(Some(Instant::now() + remaining), || {
+                    observe_connection(Some(started + SAVE_RECONNECT_WINDOW), || {
                         read_open_current(intent, transport)
                     });
                 match readback {
