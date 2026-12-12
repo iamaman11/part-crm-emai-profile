@@ -197,16 +197,17 @@ mod windows {
         seal_closed_workspace_streaming,
     };
     use crate::local_profile::{
-        ClosedSyncAdmission, DeliveryActivationGuard, GenerationWorkspace, LocalProfileError, MaterializationRoot,
-        PendingSyncDescriptor, QuiescentProfileCurrentGuard,
+        ClosedSyncAdmission, DeliveryActivationGuard, GenerationWorkspace, LocalProfileError,
+        MaterializationRoot, PendingSyncDescriptor, QuiescentProfileCurrentGuard,
     };
     use crate::native_transport::{
         HttpFailure, observe_connection, record_connection_interruption,
     };
     use crate::shipping_control_plane::SyncEnrollmentPort;
     use crate::shipping_control_plane::{
-        ClosedOwnershipObservation, ControlPlaneCoordinator, ControlPlaneEnrollment, MachineHttpPort,
-        SharedControlPlaneCoordinator, ShippingControlPlaneError, safe_reconnect_writer_window,
+        ClosedOwnershipObservation, ControlPlaneCoordinator, ControlPlaneEnrollment,
+        MachineHttpPort, SharedControlPlaneCoordinator, ShippingControlPlaneError,
+        safe_reconnect_writer_window,
     };
     #[cfg(test)]
     use crate::shipping_control_plane::{MachineHttpMethod, MachineHttpResponse};
@@ -3584,11 +3585,7 @@ mod windows {
                             .download_capability(&intent.tenant_id, &intent.profile_id)
                             .map_err(|_| ShippingCompositionError::SyncUnconfirmed)?;
                         let progress = reconcile_pending_current(
-                            &root,
-                            &workspace,
-                            &device,
-                            &pending,
-                            &current,
+                            &root, &workspace, &device, &pending, &current,
                         )
                         .map_err(closed_ready_error)?;
                         assert_eq!(
