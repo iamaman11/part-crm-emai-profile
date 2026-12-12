@@ -467,6 +467,8 @@ where
             || fresh.projection.active_session_id.as_deref() != Some(cursor.session_id.as_str())
             || fresh.projection.active_device_id.as_deref() != Some(cursor.device_id.as_str())
             || fresh.projection.active_epoch != Some(cursor.epoch)
+            || fresh.epoch != fresh.projection.active_epoch
+            || fresh.fencing_token.is_some()
             || fresh.projection.idle_expires_at_ms != accepted.projection.idle_expires_at_ms
             || fresh.projection.hard_expires_at_ms != accepted.projection.hard_expires_at_ms
             || fresh.projection.native_activity != accepted.projection.native_activity
@@ -1687,7 +1689,9 @@ fn classify_closed_ownership(
         || projection.version != response.version
         || projection.sequence != response.sequence
         || response.fencing_token.is_some()
-        || response.epoch.is_some()
+        // The Worker copies the active epoch into its snapshot envelope.
+        // This is observation only, never a new fencing credential.
+        || response.epoch != projection.active_epoch
     {
         return Err(ShippingControlPlaneError::InvalidResponse);
     }
@@ -2527,7 +2531,7 @@ mod tests {
         let mut fresh = original.clone();
         fresh.outcome = CoordinatorOutcomeDto::Snapshot;
         fresh.fencing_token = None;
-        fresh.epoch = None;
+        fresh.epoch = fresh.projection.active_epoch;
         let snapshot = MachineHttpResponse::new(200, serde_json::to_vec(&fresh)?);
         // All these first-call outcomes share the same idempotent recovery
         // path. No initial result extends the confirmed lease.
@@ -2623,6 +2627,16 @@ mod tests {
                 Err(ShippingControlPlaneError::InvalidResponse)
             );
             assert_eq!(coordinator.transport.snapshot_reads, 2);
+            for epoch in [None, Some(8)] {
+                let mut invalid = fresh.clone();
+                invalid.epoch = epoch;
+                coordinator.transport.snapshot =
+                    Some(MachineHttpResponse::new(200, serde_json::to_vec(&invalid)?));
+                assert_eq!(
+                    coordinator.prove_replayed_heartbeat_is_still_current(&cursor, &original),
+                    Err(ShippingControlPlaneError::InvalidResponse)
+                );
+            }
         }
         Ok(())
     }
@@ -2990,7 +3004,7 @@ mod tests {
                 sequence: cursor.sequence,
                 replayed: true,
                 fencing_token: None,
-                epoch: None,
+                epoch: Some(cursor.epoch),
                 projection: CoordinatorProjectionDto {
                     tenant_id: cursor.tenant_id.as_str().to_owned(),
                     profile_id: cursor.profile_id.as_str().to_owned(),
@@ -3026,6 +3040,7 @@ mod tests {
             result.projection.active_session_id = None;
             result.projection.active_device_id = None;
             result.projection.active_epoch = None;
+            result.epoch = None;
             result.projection.idle_expires_at_ms = None;
             result.projection.hard_expires_at_ms = None;
             result.projection.native_activity = None;
@@ -3096,8 +3111,9 @@ mod tests {
         renewed.projection.version = renewed.version;
         renewed.projection.sequence = renewed.sequence;
         renewed.projection.idle_expires_at_ms = Some(60_000);
-        renewed.fencing_token = Some(lease.fencing_token().as_str().to_owned());
-        renewed.epoch = Some(lease.epoch());
+        // Worker emits lease authority only for Claim, not Renew.
+        renewed.fencing_token = None;
+        renewed.epoch = None;
         let mut released = no_owner(&active, CoordinatorStatusDto::Uncertain, 2);
         released.outcome = CoordinatorOutcomeDto::Released;
         released.replayed = false;
@@ -3118,6 +3134,31 @@ mod tests {
             if session_id == lease.session_id().as_str() && epoch == lease.epoch() && fencing_token == lease.fencing_token().as_str())
         );
 
+        // The Renew may have been applied before the reply was lost.
+        // Its idempotent replay still needs an authoritative ACTIVE readback.
+        let (mut owner, lease, actor, active) = fixture()?;
+        assert_eq!(owner.heartbeat_lease(&lease), Err(Error::Transport));
+        let mut current = active;
+        current.version = renewed.version;
+        current.sequence = renewed.sequence;
+        current.projection = renewed.projection.clone();
+        current.outcome = CoordinatorOutcomeDto::Snapshot;
+        current.replayed = true;
+        current.epoch = current.projection.active_epoch;
+        renewed.replayed = true;
+        owner.transport.responses.extend([
+            reply(&current)?,
+            reply(&renewed)?,
+            reply(&current)?,
+            reply(&released)?,
+        ]);
+        owner.reconcile_closed_lease(&actor, &lease)?;
+        assert!(owner.cursor.is_none());
+        assert_eq!(owner.transport.requests.len(), 5);
+        assert_eq!(owner.transport.requests[0], owner.transport.requests[2]);
+        assert_eq!(owner.transport.requests[3].0, MachineHttpMethod::Get);
+        assert_eq!(owner.transport.requests[4].0, MachineHttpMethod::PostJson);
+
         // Lost ACK already applied or lease expired before reconnect. A fresh
         // no-owner snapshot resolves the old cursor without a second write.
         for status in [CoordinatorStatusDto::Idle, CoordinatorStatusDto::Uncertain] {
@@ -3135,12 +3176,15 @@ mod tests {
 
         // Foreign owner (even same device/new session), stale epoch, or
         // pending launch is never released by the old local owner.
-        for case in 0..6 {
+        for case in 0..10 {
             let (mut owner, lease, actor, mut active) = fixture()?;
             match case {
                 0 => active.projection.active_session_id = Some("session_foreign".to_owned()),
                 1 => active.projection.active_device_id = Some("device_foreign".to_owned()),
-                2 => active.projection.active_epoch = Some(lease.epoch() + 1),
+                2 => {
+                    active.projection.active_epoch = Some(lease.epoch() + 1);
+                    active.epoch = active.projection.active_epoch;
+                }
                 3 => {
                     active = no_owner(&active, CoordinatorStatusDto::Idle, 1);
                     active.projection.pending_launch_intent_id = Some("launch_pending".to_owned());
@@ -3150,7 +3194,14 @@ mod tests {
                     active.version -= 1;
                     active.projection.version = active.version;
                 }
-                _ => active = no_owner(&active, CoordinatorStatusDto::Idle, 0),
+                5 => active = no_owner(&active, CoordinatorStatusDto::Idle, 0),
+                6 => active.epoch = None,
+                7 => active.epoch = Some(lease.epoch() + 1),
+                8 => active.fencing_token = Some("fence_unexpected".to_owned()),
+                _ => {
+                    active = no_owner(&active, CoordinatorStatusDto::Idle, 1);
+                    active.epoch = Some(lease.epoch());
+                }
             }
             owner.transport.responses.push_back(reply(&active)?);
             assert_eq!(
@@ -3445,7 +3496,7 @@ mod tests {
         let mut fresh = renewed.clone();
         fresh.outcome = CoordinatorOutcomeDto::Snapshot;
         fresh.fencing_token = None;
-        fresh.epoch = None;
+        fresh.epoch = fresh.projection.active_epoch;
         released.version += 1;
         released.sequence += 1;
         released.projection.version = released.version;
