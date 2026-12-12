@@ -2,7 +2,10 @@ import { Link, createRoute, type AnyRoute } from '@tanstack/react-router';
 import { useCapabilities } from '../../app/CapabilityContext';
 import { DevicePairingPanel } from './DevicePairingPanel';
 
+import { useTenant } from '../../app/TenantContext';
+
 function DevicesPage() {
+  const { tenantId } = useTenant();
   const { ready, error, enabled, retry } = useCapabilities();
   return (
     <div className="page-stack">
@@ -27,14 +30,14 @@ function DevicesPage() {
           <h3>Profile execution state</h3>
           <p>Inspect canonical profile generations, coordinator ownership and recovery state.</p>
           {ready && (enabled('browser_profiles')
-            ? <Link to="/profiles">Open profiles</Link>
+            ? <Link to="/profiles" search={{ tenant: tenantId || undefined }}>Open profiles</Link>
             : <p>Browser profiles are disabled for this workspace.</p>)}
         </article>
         <article className="panel">
           <h3>Browser mailbox lane</h3>
           <p>Inspect governed mailbox binding metadata without turning browser execution into a web command.</p>
           {ready && (enabled('mailbox_admin')
-            ? <Link to="/mailboxes">Open mailboxes</Link>
+            ? <Link to="/mailboxes" search={{ tenant: tenantId || undefined }}>Open mailboxes</Link>
             : <p>Mailboxes are disabled for this workspace.</p>)}
         </article>
       </section>

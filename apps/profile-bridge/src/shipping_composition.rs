@@ -189,7 +189,7 @@ mod windows {
         reauthorize_current_ready_generation, request_draft_open, sync_closed_local_draft,
     };
     use crate::generation_reopen::{
-        GenerationObjectDownloadError, GenerationReopenControlPort,
+        GenerationDownloadCapability, GenerationObjectDownloadError, GenerationReopenControlPort,
         VerifiedGenerationObjectStreamDownloader,
     };
     use crate::generation_snapshot::{
@@ -197,16 +197,20 @@ mod windows {
         seal_closed_workspace_streaming,
     };
     use crate::local_profile::{
-        ClosedSyncAdmission, DeliveryActivationGuard, LocalProfileError, MaterializationRoot,
-        PendingSyncDescriptor, QuiescentProfileCurrentGuard,
+        ClosedSyncAdmission, DeliveryActivationGuard, GenerationWorkspace, LocalProfileError,
+        MaterializationRoot, PendingSyncDescriptor, QuiescentProfileCurrentGuard,
+    };
+    use crate::native_transport::{
+        HttpFailure, observe_connection, record_connection_interruption,
     };
     use crate::shipping_control_plane::SyncEnrollmentPort;
     use crate::shipping_control_plane::{
         ClosedOwnershipObservation, ControlPlaneCoordinator, ControlPlaneEnrollment,
-        SharedControlPlaneCoordinator, ShippingControlPlaneError, safe_reconnect_writer_window,
+        MachineHttpPort, SharedControlPlaneCoordinator, ShippingControlPlaneError,
+        safe_reconnect_writer_window,
     };
     #[cfg(test)]
-    use crate::shipping_control_plane::{MachineHttpMethod, MachineHttpPort, MachineHttpResponse};
+    use crate::shipping_control_plane::{MachineHttpMethod, MachineHttpResponse};
     use crate::shipping_generation_successor_control::{
         observe_current_successor_profile_version, publish_closed_streamed_successor,
     };
@@ -250,6 +254,7 @@ mod windows {
     const NATIVE_FILE_RELEASE_TIMEOUT: Duration = Duration::from_secs(120);
     const MAX_CLOSED_SYNC_ATTEMPTS: u64 = 3;
     const SAVE_HEARTBEAT_PERIOD_MS: u64 = 5_000;
+    const SAVE_RECONNECT_WINDOW: Duration = Duration::from_secs(180);
 
     // Test observation only, confined to the invoking Sync/test thread. This
     // cannot become a second retry or generation-state authority.
@@ -847,6 +852,7 @@ mod windows {
         activity: NativeActivityReporter,
         thread: Option<thread::JoinHandle<()>>,
         healthy: Arc<AtomicBool>,
+        interruption: Arc<Mutex<Option<HttpFailure>>>,
     }
 
     impl RetainedSaveHeartbeat {
@@ -859,6 +865,8 @@ mod windows {
             let reporter = activity.clone();
             let healthy = Arc::new(AtomicBool::new(true));
             let observed = Arc::clone(&healthy);
+            let interruption = Arc::new(Mutex::new(None));
+            let failure = Arc::clone(&interruption);
             let thread = thread::spawn(move || {
                 while matches!(
                     receiver.recv_timeout(Duration::from_millis(SAVE_HEARTBEAT_PERIOD_MS)),
@@ -881,28 +889,33 @@ mod windows {
                     // proves a replay against fresh DO state; no guessed
                     // authority or second sequence is ever minted.
                     let phase = reporter.activity();
-                    let acknowledged = match coordinator.renew_native_lease(&lease, phase) {
-                        Ok(()) => true,
-                        Err(
-                            ShippingControlPlaneError::Transport
-                            | ShippingControlPlaneError::HttpServerUncertain,
-                        ) => {
-                            thread::sleep(Duration::from_millis(HEARTBEAT_TRANSPORT_RETRY_MS));
-                            matches!(
-                                (coordinator.runtime_timing(), now()),
-                                (Ok(timing), Ok(observed_at))
-                                    if safe_reconnect_writer_window(
-                                        timing.idle_expires_at_ms(),
-                                        timing.hard_expires_at_ms(),
-                                        observed_at,
-                                    )
-                            ) && coordinator.renew_native_lease(&lease, phase).is_ok()
+                    let (acknowledged, connection_failure) = observe_connection(None, || {
+                        match coordinator.renew_native_lease(&lease, phase) {
+                            Ok(()) => true,
+                            Err(
+                                ShippingControlPlaneError::Transport
+                                | ShippingControlPlaneError::HttpServerUncertain,
+                            ) => {
+                                thread::sleep(Duration::from_millis(HEARTBEAT_TRANSPORT_RETRY_MS));
+                                matches!(
+                                    (coordinator.runtime_timing(), now()),
+                                    (Ok(timing), Ok(observed_at))
+                                        if safe_reconnect_writer_window(
+                                            timing.idle_expires_at_ms(),
+                                            timing.hard_expires_at_ms(),
+                                            observed_at,
+                                        )
+                                ) && coordinator.renew_native_lease(&lease, phase).is_ok()
+                            }
+                            Err(_) => false,
                         }
-                        Err(_) => false,
-                    };
+                    });
                     // Only confirmed authority permits the ongoing Save to
                     // finish; the original native checkpoint always survives.
                     if !acknowledged {
+                        if let Ok(mut slot) = failure.lock() {
+                            *slot = connection_failure;
+                        }
                         observed.store(false, Ordering::Release);
                         eprintln!(
                             "P3_SAVE_HEARTBEAT=NOT_CONFIRMED;NEXT_SAFE_STEP=PRESERVE_LOCAL_BYTES"
@@ -916,6 +929,7 @@ mod windows {
                 activity,
                 thread: Some(thread),
                 healthy,
+                interruption,
             }
         }
 
@@ -1036,6 +1050,19 @@ mod windows {
                     .as_ref()
                     .is_some_and(RetainedSaveHeartbeat::is_healthy),
             )
+        }
+
+        // Only a failed Save authority check may import the terminal failure
+        // of this exact retained heartbeat, never an unrelated request.
+        fn save_is_healthy(&self) -> bool {
+            let healthy = self.is_healthy();
+            if !healthy {
+                let interruption = self.heartbeat.as_ref().and_then(|heartbeat| {
+                    heartbeat.interruption.lock().ok().and_then(|slot| *slot)
+                });
+                record_connection_interruption(interruption);
+            }
+            healthy
         }
 
         fn finish_without_browser_use(mut self) -> Result<(), ClosedReadySyncError> {
@@ -1426,7 +1453,7 @@ mod windows {
         let scope = retained
             .or(owned.as_ref())
             .ok_or(ClosedReadySyncError::Unconfirmed)?;
-        if !scope.is_healthy() {
+        if !scope.save_is_healthy() {
             return Err(ClosedReadySyncError::Unconfirmed);
         }
         let lease = &scope.lease;
@@ -1593,6 +1620,49 @@ mod windows {
         }
         Ok(active)
     }
+    /// Reconcile an existing pending checkpoint against the server-selected
+    /// CURRENT. Only the exact committed descriptor permits local finalization.
+    /// The previous CURRENT is not evidence of nonapplication.
+    fn reconcile_pending_current(
+        root: &MaterializationRoot,
+        workspace: &GenerationWorkspace,
+        device: &profile_platform_primitives::DeviceId,
+        pending: &PendingSyncDescriptor,
+        current: &GenerationDownloadCapability,
+    ) -> Result<Option<ClosedSaveProgress>, ClosedReadySyncError> {
+        use crate::local_profile::BridgeWorkspaceLock;
+
+        if !pending_descriptor_matches_current(pending, current) {
+            if unmatched_pending_is_terminal_conflict(
+                pending,
+                current,
+                workspace.base_generation_id(),
+            ) {
+                return Err(ClosedReadySyncError::VersionConflict);
+            }
+            return Ok(None);
+        }
+        let guard = BridgeWorkspaceLock::acquire_or_recover_interrupted(
+            workspace,
+            device,
+            now().map_err(|_| ())?.value(),
+        )
+        .map_err(|_| ())?;
+        let active = root
+            .open_profile_current(workspace.tenant_id(), workspace.profile_id())
+            .map_err(|_| ())?;
+        let applied = (|| {
+            if active.pending_sync() != Some(pending) {
+                return Err(());
+            }
+            finish_pending_sync_under_writer(root, &active, pending).map_err(|_| ())
+        })();
+        let unlocked = guard.release().map_err(|_| ());
+        let unchanged = applied?;
+        unlocked?;
+        Ok(Some(ClosedSaveProgress::from_unchanged(unchanged)))
+    }
+
     fn sync_closed_ready_with_rebase(
         intent: &crate::generation_initialization::InitialProfileOpen,
         binding: &WindowsDeviceApplicationBinding,
@@ -1617,38 +1687,15 @@ mod windows {
                 ControlPlaneCoordinator::for_local_current_restore(reader_app.transport());
             let current = read_only
                 .download_capability(&intent.tenant_id, &intent.profile_id)
-                .map_err(|_| ())?;
-            if pending_descriptor_matches_current(&pending, &current) {
-                let guard = BridgeWorkspaceLock::acquire_or_recover_interrupted(
-                    &workspace,
-                    binding.device_id(),
-                    now().map_err(|_| ())?.value(),
-                )
-                .map_err(|_| ())?;
-                let active = root
-                    .open_profile_current(&intent.tenant_id, &intent.profile_id)
-                    .map_err(|_| ())?;
-                let applied = (|| {
-                    if active.pending_sync() != Some(&pending) {
-                        return Err(());
-                    }
-                    finish_pending_sync_under_writer(root, &active, &pending).map_err(|_| ())
-                })();
-                let unlocked = guard.release().map_err(|_| ());
-                let unchanged = applied?;
-                unlocked?;
-                return Ok(ClosedSaveProgress::from_unchanged(unchanged));
-            }
-            // Old CURRENT may be a stale read while the original candidate
-            // is still committing: leave pending intact for exact replay.
-            // A different confirmed generation or a descriptor mismatch on
-            // the same candidate is instead terminal, not a network retry.
-            if unmatched_pending_is_terminal_conflict(
+                .map_err(classify_control_plane_refusal)?;
+            if let Some(progress) = reconcile_pending_current(
+                root,
+                &workspace,
+                binding.device_id(),
                 &pending,
                 &current,
-                workspace.base_generation_id(),
-            ) {
-                return Err(ClosedReadySyncError::VersionConflict);
+            )? {
+                return Ok(progress);
             }
             // CURRENT still equals the original base. The exact retained
             // BPGC can be retried under the existing fenced Save authority.
@@ -1915,7 +1962,7 @@ mod windows {
         let scope = retained
             .or(owned.as_ref())
             .ok_or(ClosedReadySyncError::Unconfirmed)?;
-        if !scope.is_healthy() {
+        if !scope.save_is_healthy() {
             return Err(ClosedReadySyncError::Unconfirmed);
         }
         scope.report_activity(NativeActivity::Saving);
@@ -2011,7 +2058,7 @@ mod windows {
         use crate::browser_execution::browser_writer_locks_absent;
         use crate::local_profile::BridgeWorkspaceLock;
 
-        if !scope.is_healthy() {
+        if !scope.save_is_healthy() {
             return Err(ClosedReadySyncError::Unconfirmed);
         }
         scope.report_activity(NativeActivity::Saving);
@@ -2057,7 +2104,7 @@ mod windows {
             .quiesce()
             .map_err(|_| ClosedReadySyncError::Unconfirmed)?;
         outcome?;
-        if !scope.is_healthy() {
+        if !scope.save_is_healthy() {
             return Err(ClosedReadySyncError::Unconfirmed);
         }
 
@@ -2147,7 +2194,7 @@ mod windows {
             let scope = retained
                 .or(owned.as_ref())
                 .ok_or(ShippingCompositionError::SyncUnconfirmed)?;
-            if !scope.is_healthy() {
+            if !scope.save_is_healthy() {
                 return Err(ShippingCompositionError::SyncUnconfirmed);
             }
             scope.report_activity(NativeActivity::Saving);
@@ -3058,6 +3105,7 @@ mod windows {
         // confirmed Save may initiate an independent cold proof.
         let mut saved_in_this_sync = false;
         loop {
+            record_connection_interruption(None);
             let workspace = root
                 .open_profile_current(&intent.tenant_id, &intent.profile_id)
                 .map_err(|_| ShippingCompositionError::SyncUnconfirmed)?;
@@ -3112,7 +3160,7 @@ mod windows {
                 effective.status = InitialProfileStatus::Ready;
                 effective.expected_version = workspace.profile_version();
             }
-            if retained.is_some_and(|scope| !scope.is_healthy()) {
+            if retained.is_some_and(|scope| !scope.save_is_healthy()) {
                 return Err(ShippingCompositionError::SyncUnconfirmed);
             }
             reopen.begin_attempt();
@@ -3224,6 +3272,356 @@ mod windows {
 
     fn next_sync_retry_delay(current_seconds: u64) -> u64 {
         current_seconds.saturating_mul(2).min(4)
+    }
+
+    fn save_failed_during_disconnect(
+        error: ShippingCompositionError,
+        connection_failure: Option<HttpFailure>,
+    ) -> bool {
+        use crate::generation_initialization::InitialProfileError;
+        connection_failure.is_some()
+            && matches!(
+                error,
+                ShippingCompositionError::SyncUnconfirmed
+                    | ShippingCompositionError::Initialization(
+                        InitialProfileError::Authorization
+                            | InitialProfileError::Upload
+                            | InitialProfileError::Commit
+                    )
+            )
+    }
+
+    fn wait_for_save_reconnection(
+        mut probe: impl FnMut(Duration) -> Result<(), bool>,
+        mut sleep: impl FnMut(Duration),
+        elapsed: impl Fn() -> Duration,
+    ) -> bool {
+        let mut delay = Duration::from_secs(5);
+        loop {
+            let remaining = SAVE_RECONNECT_WINDOW.saturating_sub(elapsed());
+            if remaining.is_zero() {
+                return false;
+            }
+            match probe(remaining) {
+                Ok(()) => return elapsed() < SAVE_RECONNECT_WINDOW,
+                Err(false) => return false,
+                Err(true) => {}
+            }
+            let remaining = SAVE_RECONNECT_WINDOW.saturating_sub(elapsed());
+            if remaining.is_zero() {
+                return false;
+            }
+            sleep(delay.min(remaining));
+            delay = (delay * 2).min(Duration::from_secs(30));
+        }
+    }
+
+    fn recover_save_after_reconnect<T: MachineHttpPort>(
+        intent: &InitialProfileOpen,
+        transport: &mut T,
+        error: ShippingCompositionError,
+        connection_failure: Option<HttpFailure>,
+        resume_closed_sync: impl FnOnce() -> Result<(), ShippingCompositionError>,
+    ) -> Result<(), ShippingCompositionError> {
+        if !save_failed_during_disconnect(error, connection_failure) {
+            return Err(error);
+        }
+
+        let started = Instant::now();
+        report::record_current(
+            Stage::SyncReconnect,
+            Outcome::Started,
+            Cloud::NotConfirmed,
+            Cause::None,
+            0,
+        );
+        let connected = wait_for_save_reconnection(
+            |_| {
+                let (readback, interruption) =
+                    observe_connection(Some(started + SAVE_RECONNECT_WINDOW), || {
+                        read_open_current(intent, transport)
+                    });
+                match readback {
+                    Ok(OpenCurrentAuthority::Ready {
+                        device_authorized: false,
+                        ..
+                    }) => Err(false),
+                    Ok(_) => Ok(()),
+                    Err(_) => Err(interruption.is_some()),
+                }
+            },
+            thread::sleep,
+            || started.elapsed(),
+        );
+        report::record_current(
+            Stage::SyncReconnect,
+            if connected {
+                Outcome::Succeeded
+            } else {
+                Outcome::Unconfirmed
+            },
+            Cloud::NotConfirmed,
+            if connected {
+                Cause::None
+            } else {
+                Cause::CloudSaveFailed
+            },
+            started.elapsed().as_millis() as u64,
+        );
+        if !connected {
+            return Err(error);
+        }
+        resume_closed_sync()
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn closed_save_reconnect_stops_at_server_refusal_or_deadline() {
+        use std::cell::Cell;
+
+        let elapsed = Cell::new(Duration::ZERO);
+        let attempts = Cell::new(0);
+        let sleep = |delay| elapsed.set(elapsed.get() + delay);
+        assert!(wait_for_save_reconnection(
+            |remaining| {
+                assert_eq!(remaining, SAVE_RECONNECT_WINDOW - elapsed.get());
+                attempts.set(attempts.get() + 1);
+                if attempts.get() == 3 {
+                    Ok(())
+                } else {
+                    Err(true)
+                }
+            },
+            sleep,
+            || elapsed.get(),
+        ));
+        assert_eq!(elapsed.get(), Duration::from_secs(15));
+
+        elapsed.set(Duration::ZERO);
+        assert!(!wait_for_save_reconnection(
+            |_| Err(false),
+            sleep,
+            || elapsed.get()
+        ));
+        assert_eq!(elapsed.get(), Duration::ZERO);
+        assert!(!wait_for_save_reconnection(
+            |_| Err(true),
+            sleep,
+            || elapsed.get()
+        ));
+        assert_eq!(elapsed.get(), SAVE_RECONNECT_WINDOW);
+        elapsed.set(Duration::ZERO);
+        assert!(!wait_for_save_reconnection(
+            |remaining| {
+                elapsed.set(elapsed.get() + remaining);
+                Ok(())
+            },
+            sleep,
+            || elapsed.get(),
+        ));
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn only_a_scoped_transport_interruption_allows_automatic_closed_recovery() {
+        let connection = Some(HttpFailure::Connect);
+        let eligible = ShippingCompositionError::SyncUnconfirmed;
+        assert!(save_failed_during_disconnect(eligible, connection));
+        assert!(!save_failed_during_disconnect(eligible, None));
+        for error in [
+            ShippingCompositionError::SyncLeaseConflict,
+            ShippingCompositionError::SyncVersionConflict,
+            ShippingCompositionError::SyncServerRejected,
+        ] {
+            assert!(!save_failed_during_disconnect(error, connection));
+        }
+    }
+
+    #[cfg(test)]
+    mod reconnect_pending_tests {
+        use super::*;
+        use control_plane_contract::generation_reopen_api::{
+            BRIDGE_PROFILE_GENERATION_DOWNLOAD_CAPABILITY_PATH_TEMPLATE,
+            BridgeGenerationDownloadCapabilityRequest, BridgeGenerationDownloadCapabilityResponse,
+        };
+        use control_plane_contract::profile_generation_api::{
+            BRIDGE_PROFILE_OPEN_READBACK_PATH_TEMPLATE, BridgeProfileOpenReadback, ProfileStatusDto,
+        };
+        use profile_platform_primitives::DeviceId;
+        use std::{cell::Cell, fs};
+
+        struct Reply {
+            method: MachineHttpMethod,
+            path: String,
+            response: Option<MachineHttpResponse>,
+        }
+
+        impl MachineHttpPort for Reply {
+            type Error = BridgePortError;
+
+            fn request(
+                &mut self,
+                method: MachineHttpMethod,
+                path: &str,
+                _correlation_id: &CorrelationId,
+                body: Option<&[u8]>,
+            ) -> Result<MachineHttpResponse, Self::Error> {
+                assert_eq!(method, self.method);
+                assert_eq!(path, self.path);
+                if method == MachineHttpMethod::PostJson {
+                    let request: BridgeGenerationDownloadCapabilityRequest =
+                        serde_json::from_slice(body.ok_or(BridgePortError::InvalidResponse)?)
+                            .map_err(|_| BridgePortError::InvalidResponse)?;
+                    assert!(request.is_local_restore());
+                } else {
+                    assert!(body.is_none());
+                }
+                self.response.take().ok_or(BridgePortError::InvalidResponse)
+            }
+        }
+
+        #[test]
+        fn reconnect_pending_exact_current_preserves_data_and_refuses_mismatch()
+        -> Result<(), Box<dyn std::error::Error>> {
+            // The real local marker, native lock, readback decoder and CURRENT
+            // capability adapter are exercised. Only the remote replies are
+            // synthetic; no provider, installed profile or cloud write is used.
+            for (authorized, exact, newer_edits) in [
+                (true, true, false),
+                (true, true, true),
+                (false, true, false),
+                (true, false, false),
+            ] {
+                let directory = tempfile::tempdir()?;
+                let root = MaterializationRoot::open_or_create(directory.path())?;
+                let intent = InitialProfileOpen::parse(
+                    "profilebridge://open/v2/tenant_reconnect/actor_reconnect/profile_reconnect/11/READY",
+                )?;
+                let device = DeviceId::parse("device_reconnect")?;
+                let base = GenerationId::parse("generation_reconnect_base")?;
+                let candidate = GenerationId::parse("generation_reconnect_next")?;
+                let draft =
+                    root.create_profile_current(&intent.tenant_id, &intent.profile_id, &base, 1)?;
+                let ready = root.update_profile_current_sync_base(&draft, &base, 11)?;
+                let file = ready.path().join("user_data/prefs.js");
+                fs::create_dir_all(ready.path().join("user_data"))?;
+                fs::write(&file, b"saved browser preferences")?;
+                let dirty = ready.path().join(".local-unsynced");
+                fs::write(&dirty, b"local-unsynced-v2")?;
+                let (plaintext_bytes, plaintext_digest) =
+                    digest_closed_workspace_streaming(&ready, &ready.inventory()?)?;
+                let pending = PendingSyncDescriptor::new(
+                    candidate.clone(),
+                    [0xaa; 32],
+                    [0xbb; 32],
+                    4096,
+                    plaintext_digest,
+                    plaintext_bytes,
+                )?;
+                root.set_profile_current_pending_sync(&ready, pending.clone())?;
+                if newer_edits {
+                    fs::write(&file, b"newer browser preferences")?;
+                }
+                let expected_bytes = fs::read(&file)?;
+                let scoped_path = |template: &str| {
+                    template
+                        .replace("{tenantId}", intent.tenant_id.as_str())
+                        .replace("{profileId}", intent.profile_id.as_str())
+                };
+                let mut probe = Reply {
+                    method: MachineHttpMethod::Get,
+                    path: scoped_path(BRIDGE_PROFILE_OPEN_READBACK_PATH_TEMPLATE),
+                    response: Some(MachineHttpResponse::new(
+                        200,
+                        serde_json::to_vec(&BridgeProfileOpenReadback {
+                            profile_id: intent.profile_id.as_str().to_owned(),
+                            profile_version: 12,
+                            status: ProfileStatusDto::Ready,
+                            generation_id: Some(candidate.as_str().to_owned()),
+                            device_authorized: authorized,
+                        })?,
+                    )),
+                };
+                let object = encrypted_generation_domain::canonical_generation_object_key(
+                    &intent.tenant_id,
+                    &intent.profile_id,
+                    &candidate,
+                );
+                let url = "https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com/profile-generations/tenants/tenant_reconnect/profiles/profile_reconnect/generations/generation_reconnect_next.bpgc?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=access%2F20260830%2Fauto%2Fs3%2Faws4_request&X-Amz-Date=20260830T120000Z&X-Amz-Expires=300&X-Amz-SignedHeaders=host&X-Amz-Signature=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+                let descriptor = BridgeGenerationDownloadCapabilityResponse::new(
+                    candidate.as_str(),
+                    &object,
+                    if exact { "aa" } else { "cc" }.repeat(32),
+                    "bb".repeat(32),
+                    4096,
+                    url,
+                    300,
+                );
+                let reply = Reply {
+                    method: MachineHttpMethod::PostJson,
+                    path: scoped_path(BRIDGE_PROFILE_GENERATION_DOWNLOAD_CAPABILITY_PATH_TEMPLATE),
+                    response: Some(MachineHttpResponse::new(
+                        200,
+                        serde_json::to_vec(&descriptor)?,
+                    )),
+                };
+                let resumes = Cell::new(0);
+                let result = recover_save_after_reconnect(
+                    &intent,
+                    &mut probe,
+                    ShippingCompositionError::SyncUnconfirmed,
+                    Some(HttpFailure::ConnectionReset),
+                    || {
+                        resumes.set(resumes.get() + 1);
+                        let workspace = root
+                            .open_profile_current(&intent.tenant_id, &intent.profile_id)
+                            .map_err(|_| ShippingCompositionError::SyncUnconfirmed)?;
+                        let _owner = ClosedSyncAdmission::try_acquire(&workspace)
+                            .map_err(|_| ShippingCompositionError::SyncUnconfirmed)?
+                            .ok_or(ShippingCompositionError::SyncUnconfirmed)?;
+                        let mut coordinator =
+                            ControlPlaneCoordinator::for_local_current_restore(reply);
+                        let current = coordinator
+                            .download_capability(&intent.tenant_id, &intent.profile_id)
+                            .map_err(|_| ShippingCompositionError::SyncUnconfirmed)?;
+                        let progress = reconcile_pending_current(
+                            &root, &workspace, &device, &pending, &current,
+                        )
+                        .map_err(closed_ready_error)?;
+                        assert_eq!(
+                            progress,
+                            Some(ClosedSaveProgress::from_unchanged(!newer_edits))
+                        );
+                        Ok(())
+                    },
+                );
+                assert_eq!(resumes.get(), usize::from(authorized));
+                assert!(probe.response.is_none());
+                let after = root.open_profile_current(&intent.tenant_id, &intent.profile_id)?;
+                assert_eq!(fs::read(&file)?, expected_bytes);
+                if authorized && exact {
+                    assert_eq!(result, Ok(()));
+                    assert_eq!(after.profile_version(), 12);
+                    assert_eq!(after.base_generation_id(), Some(&candidate));
+                    assert!(after.pending_sync().is_none());
+                    assert_eq!(dirty.exists(), newer_edits);
+                } else {
+                    assert_eq!(
+                        result,
+                        Err(if authorized {
+                            ShippingCompositionError::SyncVersionConflict
+                        } else {
+                            ShippingCompositionError::SyncUnconfirmed
+                        })
+                    );
+                    assert_eq!(after.profile_version(), 11);
+                    assert_eq!(after.base_generation_id(), Some(&base));
+                    assert_eq!(after.pending_sync(), Some(&pending));
+                    assert_eq!(fs::read(&dirty)?, b"local-unsynced-v2");
+                }
+            }
+            Ok(())
+        }
     }
 
     #[cfg(test)]
@@ -3867,30 +4265,53 @@ mod windows {
                 // Sync owner may publish and confirm a new cloud generation.
                 if native_close_admits_automatic_sync(&open_result) {
                     reopen = start_reopen_gate(&effective, &binding, &root, retained.as_ref());
-                    saved = Some(run_closed_sync_with_admission(
-                        &effective,
-                        &binding,
-                        &root,
-                        &config.control_plane_origin,
-                        retained.as_ref(),
-                        &mut reopen,
-                    ));
+                    saved = Some(observe_connection(None, || {
+                        run_closed_sync_with_admission(
+                            &effective,
+                            &binding,
+                            &root,
+                            &config.control_plane_origin,
+                            retained.as_ref(),
+                            &mut reopen,
+                        )
+                    }));
                 }
             },
         );
         result.map_err(ShippingCompositionError::LocalOpen)?;
-        let confirmed = saved.ok_or(ShippingCompositionError::SyncUnconfirmed)??;
-        if let Some(owner) = retained {
-            owner
-                .finish(confirmed.is_some())
-                .map_err(closed_ready_error)?;
-        }
+        let (completed, connection_failure) =
+            saved.ok_or(ShippingCompositionError::SyncUnconfirmed)?;
+        let (completed, connection_failure) = match completed {
+            Ok(confirmed) => observe_connection(None, || match retained {
+                Some(owner) => owner
+                    .finish(confirmed.is_some())
+                    .map_err(closed_ready_error)
+                    .map(|()| confirmed),
+                None => Ok(confirmed),
+            }),
+            Err(error) => {
+                drop(retained);
+                (Err(error), connection_failure)
+            }
+        };
         drop(operation);
         // Only now may a waiting pipe client retry normal Open against a
         // freshly read CURRENT. There is no second owner or timed pause.
         reopen
             .finish()
             .map_err(ShippingCompositionError::LocalOpen)?;
+        let confirmed = match completed {
+            Ok(confirmed) => confirmed,
+            Err(error) => {
+                return recover_save_after_reconnect(
+                    &effective,
+                    &mut transport,
+                    error,
+                    connection_failure,
+                    || run_closed_sync(&effective).map(|_| ()),
+                );
+            }
+        };
         if let Some((generation, version)) = confirmed {
             try_admit_retirement_after_confirmed_save(
                 &effective,

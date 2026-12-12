@@ -5,13 +5,15 @@ import {
   useParams,
 } from '@tanstack/react-router';
 import { lazy } from 'react';
+import { useTenant } from '../../app/TenantContext';
 
 const ClientsWorkspace = lazy(() => import('./ClientsWorkspace').then(({ ClientsWorkspace }) => ({ default: ClientsWorkspace })));
 
 function useClientSelectionNavigation() {
   const navigate = useNavigate();
+  const { tenantId } = useTenant();
   return (clientId: string) => {
-    void navigate({ to: '/clients/$clientId', params: { clientId } });
+    void navigate({ to: '/clients/$clientId', params: { clientId }, search: { tenant: tenantId || undefined } });
   };
 }
 

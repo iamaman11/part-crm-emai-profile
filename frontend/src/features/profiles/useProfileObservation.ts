@@ -309,6 +309,9 @@ export function useProfileObservation({ tenantId, profile, observeSelected = fal
     } else feedback = 'Waiting for a profile update.';
   }
   else if (query.error) feedback = 'Status check failed. The last known state is retained; check your connection and try again.';
+  else if (!terminal && !accessLost && (ownership === 'recovery' || status === 'DIRTY_LOCAL')) {
+    feedback = 'Cloud save is unconfirmed. Use Save status on this computer to check for pending changes or retry.';
+  }
 
   return {
     start,
@@ -323,6 +326,7 @@ export function useProfileObservation({ tenantId, profile, observeSelected = fal
         : generationId ? 'Cloud copy available' : 'Cloud copy not confirmed',
     ownershipLabel: !terminal && !accessLost && (observeSelected || latest) ? ownershipLabel(owner) : null,
     activeDeviceId: !terminal && !accessLost ? owner.activeDeviceId : null,
+    nativeActivity: !terminal && !accessLost ? owner.nativeActivity : null,
     lastCheckedAt: selectedIsNewer ? selectedOwner.dataUpdatedAt : latest ? query.dataUpdatedAt : null,
     feedback,
     // Background ownership reads never disable an explicit metadata refresh.

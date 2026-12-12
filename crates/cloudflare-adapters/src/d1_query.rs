@@ -1,3 +1,4 @@
+use crate::d1_literal_search::literal_search_pattern;
 use application_ports::query::{
     QueryAuthorizationPort, QueryCapability, QueryCursor, QueryPage, QueryPageRequest,
     QueryPortError, QueryPortErrorClass,
@@ -200,7 +201,7 @@ impl ProfileReadModelPort for D1QueryRepository {
                       )
                   )
               )
-              AND instr(lower(profile.display_name), lower(?)) > 0
+              AND profile.display_name GLOB ?
               AND (
                   ? = 'ALL'
                   OR (? = 'ACTIVE' AND profile.status <> 'DELETED')
@@ -238,7 +239,7 @@ impl ProfileReadModelPort for D1QueryRepository {
             after_created_at_ms,
             after_created_at_ms,
             after_profile_id.as_str(),
-            filter.search(),
+            literal_search_pattern(filter.search()),
             filter.status().as_str(),
             filter.status().as_str(),
             filter.status().as_str(),

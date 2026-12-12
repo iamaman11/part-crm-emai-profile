@@ -1,6 +1,9 @@
 import { Link, createRoute, type AnyRoute } from '@tanstack/react-router';
 
+import { useTenant } from '../../app/TenantContext';
+
 function AuditPage() {
+  const { tenantId } = useTenant();
   return (
     <div className="page-stack">
       <section className="hero panel">
@@ -15,12 +18,12 @@ function AuditPage() {
         <article className="panel">
           <h3>Client history</h3>
           <p>Open a client to inspect the accepted resource-local history and grant-safe lifecycle evidence.</p>
-          <Link to="/clients">Open clients</Link>
+          <Link to="/clients" search={{ tenant: tenantId || undefined }}>Open clients</Link>
         </article>
         <article className="panel">
           <h3>Profile lifecycle evidence</h3>
           <p>Inspect generation and coordinator state from the profile-owned operator surface.</p>
-          <Link to="/profiles">Open profiles</Link>
+          <Link to="/profiles" search={{ tenant: tenantId || undefined }}>Open profiles</Link>
         </article>
       </section>
     </div>

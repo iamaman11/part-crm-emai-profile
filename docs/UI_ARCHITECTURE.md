@@ -57,7 +57,7 @@ infrastructure/admin area rather than a primary business object.
 - «Save status on this computer» открывает штатный диалог ProfileBridge.
   Подтверждение повтора Sync доступно в диалоге только для свободной копии
   с несохранёнными данными.
-- поиск имени использует штатный SQLite `lower`/`instr`: ASCII без учёта регистра, для остальных символов регистр значим до внедрения отдельного проверенного Unicode-решения;
+- поиск имени профиля и клиента использует общую обработку простых регистровых пар Unicode, включая кириллицу. Символы шаблона ищутся буквально.
 - client, assignee, lifecycle, cloud, certification, mailbox and runtime filters;
 - явные состояния `READY`, `IN_USE`, `DIRTY_LOCAL`, `SYNCING`, `QUARANTINED`;
 - primary action зависит от capability/state, но reason недоступности объясняется;

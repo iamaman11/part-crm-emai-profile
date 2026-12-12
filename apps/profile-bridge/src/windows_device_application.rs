@@ -341,7 +341,7 @@ impl WindowsApplicationSessionHttp {
             MachineHttpMethod::Get => transport.client.get(url),
             MachineHttpMethod::PostJson => transport.client.post(url),
         }
-        .timeout(std::time::Duration::from_secs(20))
+        .timeout(crate::native_transport::machine_request_timeout()?)
         .header("Accept", "application/json")
         .header("X-Correlation-Id", correlation_id.as_str());
         if let Some(payload) = body {

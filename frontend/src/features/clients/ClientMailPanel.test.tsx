@@ -126,7 +126,7 @@ describe('ClientMailPanel mailbox scoping', () => {
     expect(mockedAssociation).not.toHaveBeenCalledWith('tenant_current', 'binding_browser');
 
     expect(screen.getByText(/require re-authentication/u)).toBeTruthy();
-    expect(screen.getByRole('link', { name: 'Mailboxes' }).getAttribute('href')).toBe('/mailboxes');
+    expect(screen.getByRole('link', { name: 'Mailboxes' }).getAttribute('href')).toBe('/mailboxes?tenant=tenant_current');
 
     await user.click(screen.getByRole('button', { name: 'Compose' }));
     const from = screen.getByLabelText('From');

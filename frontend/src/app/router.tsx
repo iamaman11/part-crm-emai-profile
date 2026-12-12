@@ -15,7 +15,8 @@ import { ThemeToggle } from './ThemeToggle';
 
 function Shell() {
   const { enabled } = useCapabilities();
-  const { state } = useTenant();
+  const { state, tenantId } = useTenant();
+  const tenantSearch = { tenant: tenantId || undefined };
   return (
     <div className="app-shell">
       <header className="app-header">
@@ -29,17 +30,17 @@ function Shell() {
       </header>
       <NetworkStatusBanner />
       <nav className="primary-nav" aria-label="Primary navigation">
-        <Link to="/" activeOptions={{ exact: true }}>Dashboard</Link>
+        <Link to="/" search={tenantSearch} activeOptions={{ exact: true }}>Dashboard</Link>
         {state === 'ready' ? (
           <>
-            {enabled('clients') ? <Link to="/clients">Clients</Link> : null}
-            {enabled('browser_profiles') ? <Link to="/profiles">Profiles</Link> : null}
-            {enabled('identity') ? <Link to="/users">Users & access</Link> : null}
-            {enabled('mailbox_admin') ? <Link to="/mailboxes">Mailboxes</Link> : null}
-            <Link to="/sessions">Sessions</Link>
-            {enabled('profile_runtime') ? <Link to="/devices">Devices</Link> : null}
-            <Link to="/audit">Audit</Link>
-            <Link to="/settings">Settings</Link>
+            {enabled('clients') ? <Link to="/clients" search={tenantSearch}>Clients</Link> : null}
+            {enabled('browser_profiles') ? <Link to="/profiles" search={tenantSearch}>Profiles</Link> : null}
+            {enabled('identity') ? <Link to="/users" search={tenantSearch}>Users & access</Link> : null}
+            {enabled('mailbox_admin') ? <Link to="/mailboxes" search={tenantSearch}>Mailboxes</Link> : null}
+            <Link to="/sessions" search={tenantSearch}>Sessions</Link>
+            {enabled('profile_runtime') ? <Link to="/devices" search={tenantSearch}>Devices</Link> : null}
+            <Link to="/audit" search={tenantSearch}>Audit</Link>
+            <Link to="/settings" search={tenantSearch}>Settings</Link>
           </>
         ) : null}
       </nav>
@@ -55,7 +56,8 @@ function Shell() {
 
 function Dashboard() {
   const { enabled } = useCapabilities();
-  const { state } = useTenant();
+  const { state, tenantId } = useTenant();
+  const tenantSearch = { tenant: tenantId || undefined };
   if (state !== 'ready') return <OrganizationSetup />;
   return (
     <div className="page-stack">
@@ -66,10 +68,10 @@ function Dashboard() {
       </section>
       <SessionPanel />
       <section className="workspace-grid">
-        {enabled('clients') ? <article className="panel navigation-card"><h3>Clients</h3><p>People, organizations and their browser profiles.</p><Link to="/clients">View clients →</Link></article> : null}
-        {enabled('browser_profiles') ? <article className="panel navigation-card"><h3>Browser profiles</h3><p>Open, organize and check your profiles.</p><Link to="/profiles">View profiles →</Link></article> : null}
-        {enabled('mailbox_admin') ? <article className="panel navigation-card"><h3>Mailboxes</h3><p>Connected mailboxes and account status.</p><Link to="/mailboxes">View mailboxes →</Link></article> : null}
-        {enabled('identity') ? <article className="panel navigation-card"><h3>Administration</h3><p>Access, devices, security and diagnostics.</p><Link to="/users">View administration →</Link></article> : null}
+        {enabled('clients') ? <article className="panel navigation-card"><h3>Clients</h3><p>People, organizations and their browser profiles.</p><Link to="/clients" search={tenantSearch}>View clients →</Link></article> : null}
+        {enabled('browser_profiles') ? <article className="panel navigation-card"><h3>Browser profiles</h3><p>Open, organize and check your profiles.</p><Link to="/profiles" search={tenantSearch}>View profiles →</Link></article> : null}
+        {enabled('mailbox_admin') ? <article className="panel navigation-card"><h3>Mailboxes</h3><p>Connected mailboxes and account status.</p><Link to="/mailboxes" search={tenantSearch}>View mailboxes →</Link></article> : null}
+        {enabled('identity') ? <article className="panel navigation-card"><h3>Administration</h3><p>Access, devices, security and diagnostics.</p><Link to="/users" search={tenantSearch}>View administration →</Link></article> : null}
       </section>
     </div>
   );

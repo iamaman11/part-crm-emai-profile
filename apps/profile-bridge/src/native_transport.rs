@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 use bridge_domain::BridgePortError;
 use std::{
+    cell::Cell,
     error::Error,
     io,
     sync::OnceLock,
@@ -83,7 +84,7 @@ fn classify_source_chain(root: &(dyn Error + 'static)) -> Option<HttpFailure> {
     None
 }
 
-fn classify(error: &reqwest::Error) -> HttpFailure {
+pub(crate) fn classify(error: &reqwest::Error) -> HttpFailure {
     if error.is_timeout() {
         return HttpFailure::Timeout;
     }
@@ -107,6 +108,76 @@ pub(crate) struct NativeTransport {
     delivery: OnceLock<Result<reqwest::Client, HttpFailure>>,
 }
 static TRANSPORT: OnceLock<Result<NativeTransport, HttpFailure>> = OnceLock::new();
+
+/// Evidence is confined to the synchronous caller of an individual Save or
+/// readback. A heartbeat or another request cannot leave a process-global
+/// timestamp that authorizes a later recovery.
+#[derive(Clone, Copy)]
+struct ConnectionObservation {
+    failure: Option<HttpFailure>,
+    deadline: Option<Instant>,
+}
+
+thread_local! {
+    static CONNECTION_OBSERVATION: Cell<Option<ConnectionObservation>> = const { Cell::new(None) };
+}
+
+pub(crate) fn observe_connection<T>(
+    deadline: Option<Instant>,
+    operation: impl FnOnce() -> T,
+) -> (T, Option<HttpFailure>) {
+    struct Restore(Option<ConnectionObservation>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CONNECTION_OBSERVATION.set(self.0);
+        }
+    }
+    let previous = CONNECTION_OBSERVATION.replace(Some(ConnectionObservation {
+        failure: None,
+        deadline,
+    }));
+    let _restore = Restore(previous);
+    let result = operation();
+    let failure = CONNECTION_OBSERVATION.get().and_then(|state| state.failure);
+    (result, failure)
+}
+
+pub(crate) fn record_connection_interruption(failure: Option<HttpFailure>) {
+    CONNECTION_OBSERVATION.with(|slot| {
+        if let Some(mut state) = slot.get() {
+            state.failure = failure;
+            slot.set(Some(state));
+        }
+    });
+}
+
+pub(crate) fn machine_request_timeout() -> Result<Duration, HttpFailure> {
+    let normal = Duration::from_secs(20);
+    let remaining = CONNECTION_OBSERVATION
+        .get()
+        .and_then(|state| state.deadline)
+        .map_or(normal, |deadline| {
+            deadline.saturating_duration_since(Instant::now())
+        });
+    if remaining.is_zero() {
+        return Err(HttpFailure::Timeout);
+    }
+    Ok(normal.min(remaining))
+}
+
+fn is_connection_interruption(category: HttpFailure) -> bool {
+    matches!(
+        category,
+        HttpFailure::Dns
+            | HttpFailure::Connect
+            | HttpFailure::Timeout
+            | HttpFailure::ConnectionReset
+            | HttpFailure::ConnectionAborted
+            | HttpFailure::BrokenPipe
+            | HttpFailure::UnexpectedEof
+    )
+}
+
 fn base_client() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .retry(reqwest::retry::never())
@@ -169,6 +240,16 @@ pub(crate) fn note_failure(
     started: Instant,
 ) -> HttpFailure {
     use crate::user_diagnostics::report::{self, Cause};
+    if matches!(
+        operation,
+        HttpOperation::Machine | HttpOperation::GenerationPut
+    ) {
+        record_connection_interruption(
+            (status.is_none_or(|code| (200..300).contains(&code))
+                && is_connection_interruption(category))
+            .then_some(category),
+        );
+    }
     let cause = match category {
         HttpFailure::Dns => Cause::NetworkDns,
         HttpFailure::Connect => Cause::NetworkConnect,
@@ -203,6 +284,12 @@ pub(crate) fn completed(
     bytes: u64,
     started: Instant,
 ) {
+    if matches!(
+        operation,
+        HttpOperation::Machine | HttpOperation::GenerationPut
+    ) {
+        record_connection_interruption(None);
+    }
     let elapsed_ms = started.elapsed().as_millis() as u64;
     tracing::info!(target:"profile_bridge_transport", ?operation, correlation_id=correlation.unwrap_or(""), status, bytes, elapsed_ms);
     if !(200..300).contains(&status) {
@@ -232,11 +319,16 @@ pub(crate) fn buffered(
             .map_err(|e| failure(operation, correlation, &e, started))?;
         let status = response.status().as_u16();
         let mut bytes = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|e| failure(operation, correlation, &e, started))?
-        {
+        while let Some(chunk) = response.chunk().await.map_err(|e| {
+            note_failure(
+                operation,
+                correlation,
+                classify(&e),
+                Some(status),
+                Some(bytes.len() as u64),
+                started,
+            )
+        })? {
             if bytes.len().saturating_add(chunk.len()) > max {
                 return Err(note_failure(
                     operation,
@@ -286,6 +378,53 @@ mod tests {
         );
         assert_eq!(classify_source_chain(&io::Error::other("opaque")), None);
         assert_eq!(classify_io(&io::Error::from(io::ErrorKind::Other)), None);
+    }
+
+    #[test]
+    fn connection_evidence_is_scoped_and_server_refusal_is_not_a_disconnect()
+    -> Result<(), Box<dyn Error>> {
+        let (independent, observed) = observe_connection(None, || {
+            note_failure(
+                HttpOperation::Machine,
+                None,
+                HttpFailure::Connect,
+                None,
+                None,
+                Instant::now(),
+            );
+            std::thread::spawn(|| observe_connection(None, || ())).join()
+        });
+        assert_eq!(
+            independent
+                .map_err(|_| "connection observation thread failed")?
+                .1,
+            None
+        );
+        assert_eq!(observed, Some(HttpFailure::Connect));
+        let (_, observed) = observe_connection(None, || {
+            note_failure(
+                HttpOperation::Machine,
+                None,
+                HttpFailure::Connect,
+                None,
+                None,
+                Instant::now(),
+            );
+            note_failure(
+                HttpOperation::Machine,
+                None,
+                HttpFailure::UnexpectedEof,
+                Some(403),
+                None,
+                Instant::now(),
+            );
+        });
+        assert_eq!(observed, None);
+        let (_, fresh) = observe_connection(None, || ());
+        assert_eq!(fresh, None);
+        let (expired, _) = observe_connection(Some(Instant::now()), machine_request_timeout);
+        assert_eq!(expired, Err(HttpFailure::Timeout));
+        Ok(())
     }
 
     #[test]

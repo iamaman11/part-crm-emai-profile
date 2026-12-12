@@ -48,6 +48,7 @@ pub enum Stage {
     LocalUnsynced,
     CloudSaveAttempt,
     CloudSaveConfirmed,
+    SyncReconnect,
     SyncCurrentReadback,
     SyncSnapshot,
     SyncAdmission,
@@ -667,6 +668,10 @@ fn next_safe_step(record: &Observation) -> &'static str {
             "NORMAL_NEXT_OPEN"
         }
         (Stage::CloudSaveAttempt, _, Cloud::NotConfirmed) => "CLOUD_NOT_CONFIRMED_PRESERVE_LOCAL",
+        (Stage::SyncReconnect, Outcome::Started, _) => "WAIT_FOR_CONNECTION",
+        (Stage::SyncReconnect, Outcome::Unconfirmed, _) => {
+            "PRESERVE_LOCAL_CHECK_NETWORK_THEN_OWNED_SYNC"
+        }
         (
             Stage::InstallPrepare | Stage::InstallVerified | Stage::InstallActivate,
             Outcome::Failed,
@@ -740,6 +745,14 @@ fn latest_operation_summary(records: &[Observation]) -> String {
                     "NORMAL_NEXT_OPEN"
                 },
             )
+        }
+        Some(_)
+            if same_operation()
+                .rev()
+                .find(|event| event.stage == Stage::SyncReconnect)
+                .is_some_and(|event| event.outcome == Outcome::Started) =>
+        {
+            ("WAITING_FOR_SAVE_CONNECTION", "WAIT_FOR_CONNECTION")
         }
         Some(_) => (
             "CLOUD_NOT_CONFIRMED_LOCAL_DATA_RETAINED_OR_UNPROVEN",
@@ -915,6 +928,7 @@ mod tests {
     fn generation_proof_phases_remain_closed_typed_diagnostic_observations()
     -> Result<(), Box<dyn std::error::Error>> {
         for (stage, wire_name) in [
+            (Stage::SyncReconnect, "SYNC_RECONNECT"),
             (Stage::SyncCurrentReadback, "SYNC_CURRENT_READBACK"),
             (Stage::SyncSnapshot, "SYNC_SNAPSHOT"),
             (Stage::SyncAdmission, "SYNC_ADMISSION"),
@@ -1151,6 +1165,46 @@ mod tests {
         assert!(summary.contains("LATEST_OPERATION_STATUS=EXACT_CLOUD_SAVE_OBSERVED"));
         assert!(summary.contains("LATEST_FAILURE_STAGE=SyncColdProof;CAUSE=DownloadFailed"));
         assert!(summary.contains("NEXT_STEP=NORMAL_NEXT_OPEN"));
+    }
+
+    #[test]
+    fn reconnect_diagnostic_does_not_claim_save_or_keep_waiting_after_readback() {
+        let operation = "op_00000001_0000000000000001";
+        let mut records = vec![
+            observed(
+                operation,
+                Stage::LocalUnsynced,
+                Outcome::Observed,
+                Cloud::NotConfirmed,
+                Cause::None,
+            ),
+            observed(
+                operation,
+                Stage::SyncReconnect,
+                Outcome::Started,
+                Cloud::NotConfirmed,
+                Cause::None,
+            ),
+        ];
+        assert!(latest_operation_summary(&records).contains("WAITING_FOR_SAVE_CONNECTION"));
+        records.push(observed(
+            operation,
+            Stage::SyncReconnect,
+            Outcome::Succeeded,
+            Cloud::NotConfirmed,
+            Cause::None,
+        ));
+        let summary = latest_operation_summary(&records);
+        assert!(!summary.contains("WAITING_FOR_SAVE_CONNECTION"));
+        assert!(!summary.contains("EXACT_CLOUD_SAVE_OBSERVED"));
+        records.push(observed(
+            operation,
+            Stage::CloudSaveConfirmed,
+            Outcome::Succeeded,
+            Cloud::CommittedExact,
+            Cause::None,
+        ));
+        assert!(latest_operation_summary(&records).contains("EXACT_CLOUD_SAVE_OBSERVED"));
     }
 
     #[test]

@@ -902,7 +902,7 @@ impl UserDiagnostic {
                     "You cancelled local browser copy removal. All profile files were preserved.",
             },
             Self::Launch(Launch::SyncUnconfirmed) => {
-                "The browser closed locally and its files are intact, but cloud synchronization is not confirmed. Local pending-sync evidence was retained for a later exact retry."
+                "The browser closed and changes remain on this computer. Cloud save is unconfirmed. When your connection returns, open Save status on this computer to check or retry."
             }
             Self::Launch(Launch::SyncServerRejected)
             | Self::Launch(Launch::Initialization(
