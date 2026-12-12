@@ -232,11 +232,20 @@ def check_sources(sources: dict[str, str]) -> list[str]:
         ("finish_pending_sync_under_writer(root, &current", True),
     )
     ready_effects = (
-        ("finish_pending_sync_under_writer(root, &active", False),
         ("digest_closed_workspace_streaming(&workspace, &inventory)", True),
         ("seal_closed_workspace_streaming(", True),
         ("root.set_profile_current_pending_sync(&workspace", True),
     )
+    pending_recovery = function_body(shipping, "fn reconcile_pending_current(")
+    pending_read = ready.find(".download_capability(&intent.tenant_id, &intent.profile_id)")
+    pending_delegate = ready.find("reconcile_pending_current(")
+    pending_replay = ready.find("ClosedProfileEncryptedStream::open_retained(")
+    pending_exact_gate = pending_recovery.find("if !pending_descriptor_matches_current(pending, current)")
+    pending_refusal = pending_recovery.find("return Err(ClosedReadySyncError::VersionConflict)")
+    pending_no_match = pending_recovery.find("return Ok(None)")
+    pending_lock = pending_recovery.find(LOCK_ACQUIRE)
+    pending_marker = pending_recovery.find("if active.pending_sync() != Some(pending)")
+    pending_finalize = pending_recovery.find("finish_pending_sync_under_writer(root, &active, pending)")
     publish_ready = function_body(shipping, "fn publish_prepared_ready_snapshot(")
     if (
         not guarded_effects(draft, draft_effects)
@@ -248,6 +257,12 @@ def check_sources(sources: dict[str, str]) -> list[str]:
         failures.append("closed DRAFT Sync must use the shared same-device Bridge recovery owner")
     if (
         not guarded_effects(ready, ready_effects)
+        or ready.count("reconcile_pending_current(") != 1
+        or not (0 <= pending_read < pending_delegate < pending_replay)
+        or not guarded_effect(pending_recovery, "finish_pending_sync_under_writer(root, &active, pending)")
+        or not (0 <= pending_exact_gate < pending_refusal < pending_no_match
+                < pending_lock < pending_marker < pending_finalize)
+        or "unmatched_pending_is_terminal_conflict(" not in pending_recovery
         or not guarded_effect(publish_ready, "finish_pending_sync_under_writer(root, &active",
                               require_native_gate=True)
         or not (0 <= publish_ready.find(".quiesce()")
@@ -255,7 +270,8 @@ def check_sources(sources: dict[str, str]) -> list[str]:
         or ready.count("publish_prepared_ready_snapshot(") != 2
     ):
         failures.append("closed READY Sync must use the shared same-device Bridge recovery owner")
-    if "root.clear_profile_current_pending_sync(&active)" in ready:
+    if any("root.clear_profile_current_pending_sync(" in body
+           for body in (ready, pending_recovery)):
         failures.append("READY Sync must never discard an in-flight pending descriptor based only on old CURRENT")
     if (
         "observe_current_successor_profile_version(" not in ready
@@ -470,6 +486,8 @@ def self_test(sources: dict[str, str]) -> list[str]:
          "closed DRAFT Sync must use the shared same-device Bridge recovery owner"),
         ("shipping", "fn sync_closed_ready_with_rebase(",
          "closed READY Sync must use the shared same-device Bridge recovery owner"),
+        ("shipping", "fn reconcile_pending_current(",
+         "closed READY Sync must use the shared same-device Bridge recovery owner"),
         ("shipping", "fn publish_prepared_ready_snapshot(",
          "closed READY Sync must use the shared same-device Bridge recovery owner"),
         ("shipping", "fn rebase_local_current_after_exact_successor(",
@@ -478,6 +496,34 @@ def self_test(sources: dict[str, str]) -> list[str]:
          "confirmed-current DRAFT/READY reconciliation must use the shared Bridge recovery owner"),
     ):
         failures.extend(mutation_guard_coverage(sources, owner, marker, expected))
+
+    # The split pending recovery must remain connected to READY Sync, reject
+    # non-exact descriptors before acquiring the writer and recheck the marker.
+    for marker, before, after in (
+        ("fn sync_closed_ready_with_rebase(", "reconcile_pending_current(",
+         "disconnected_pending_recovery("),
+        ("fn reconcile_pending_current(", "if !pending_descriptor_matches_current(pending, current)",
+         "if false"),
+        ("fn reconcile_pending_current(", "unmatched_pending_is_terminal_conflict(",
+         "ignore_pending_conflict("),
+        ("fn reconcile_pending_current(", "return Err(ClosedReadySyncError::VersionConflict)",
+         "return Ok(None)"),
+        ("fn reconcile_pending_current(", "return Ok(None)", "continue_recovery()"),
+        ("fn reconcile_pending_current(", "if active.pending_sync() != Some(pending)", "if false"),
+    ):
+        body = function_body(sources["shipping"], marker)
+        if before not in body:
+            failures.append(f"pending recovery negative fixture missing: {marker}/{before}")
+            continue
+        changed = dict(sources)
+        changed["shipping"] = sources["shipping"].replace(
+            body, body.replace(before, after, 1), 1
+        )
+        if not any(
+            "closed READY Sync must use the shared same-device Bridge recovery owner" in failure
+            for failure in check_sources(changed)
+        ):
+            failures.append(f"pending recovery negative fixture unexpectedly accepted: {marker}/{before}")
 
     # Removing one native-file gate must not be masked by another guarded phase.
     for owner, marker, omitted, expected in (
