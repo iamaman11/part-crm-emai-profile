@@ -1,6 +1,7 @@
 import { focusManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { AbortedError, NetworkError, TimeoutError } from '../../shared/api/transport';
 import { getCoordinator, getProfile, type CoordinatorResponse } from './api';
 import { openProfileSaveStatus } from './launchBridge';
 import { ProfileOpenAction } from './ProfileOpenAction';
@@ -400,6 +401,33 @@ describe('Bounded profile status observation', () => {
       expect(openProfileSaveStatus).not.toHaveBeenCalled();
     },
   );
+
+  it.each([true, false])('retries a disconnected metadata read once, recovery=%s', async (recovers) => {
+    vi.useFakeTimers();
+    const read = vi.mocked(getProfile).mockRejectedValueOnce(new NetworkError());
+    if (recovers) read.mockResolvedValueOnce({ ...profile, displayName: 'Status test', canOperate: true });
+    else read.mockRejectedValueOnce(new NetworkError());
+    vi.mocked(getCoordinator).mockResolvedValue(coordinator('idle'));
+    render(<QueryClientProvider client={new QueryClient()}><ObservationHarness /></QueryClientProvider>);
+    fireEvent.click(screen.getByRole('button', { name: 'Check status' }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(400); });
+    expect(read).toHaveBeenCalledTimes(1);
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(getCoordinator).toHaveBeenCalledTimes(recovers ? 1 : 0);
+    expect(Boolean(screen.queryByText(/Status check failed/))).toBe(!recovers);
+    expect(openProfileSaveStatus).not.toHaveBeenCalled();
+  });
+
+  it.each([new AbortedError(), new TimeoutError()])('does not repeat %s', async (error) => {
+    vi.useFakeTimers();
+    vi.mocked(getProfile).mockRejectedValue(error);
+    render(<QueryClientProvider client={new QueryClient()}><ObservationHarness /></QueryClientProvider>);
+    fireEvent.click(screen.getByRole('button', { name: 'Check status' }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+    expect(getProfile).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(/Status check failed/)).toBeTruthy();
+  });
 
   it('retires a completed Save when a later metadata check fails despite cached free ownership', async () => {
     vi.useFakeTimers();

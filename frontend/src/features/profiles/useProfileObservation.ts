@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { ApiProblem } from '../../shared/api/openapi-runtime';
+import { NetworkError } from '../../shared/api/transport';
 import { getCoordinator, getProfile, type CoordinatorResponse, type ProfileListPageDto, type ProfileProjection } from './api';
 
 type ObservedProfile = Pick<
@@ -158,7 +159,10 @@ export function useProfileObservation({ tenantId, profile, observeSelected = fal
     queryKey: ['operator-query', tenantId, 'profile-observation', profile.profileId],
     queryFn: () => observeProfile(tenantId, profile.profileId),
     enabled: activeWindow !== null,
-    retry: false,
+    // Only the metadata GET can reject here. Never replay a native action,
+    // retry an HTTP denial or extend a timed-out request.
+    retry: (failures, error) => failures === 0 && error instanceof NetworkError,
+    retryDelay: 500,
     refetchOnWindowFocus: false,
     // Only the explicitly opened profile is observed, for the existing bounded window.
     // Native browsing must not require keeping the CRM tab visible.
@@ -216,7 +220,7 @@ export function useProfileObservation({ tenantId, profile, observeSelected = fal
   const ownership = owner.ownership;
   // Completion belongs to one generation. A later owner or manual read must
   // never resume comparisons against the baseline of a finished Save.
-  const showCompletion = currentWindow !== null && !query.error && ownership === 'free' && !terminal
+  const showCompletion = currentWindow !== null && query.failureCount === 0 && !query.error && ownership === 'free' && !terminal
     && (settled || currentWindow.completedGenerationId === generationId);
   useEffect(() => {
     if (!currentWindow) return;
