@@ -11,6 +11,7 @@ BROWSER_EXECUTION = ROOT / "apps/profile-bridge/src/browser_execution.rs"
 LOCAL_OPEN = ROOT / "apps/profile-bridge/src/local_browser_open.rs"
 GENERATION_INIT = ROOT / "apps/profile-bridge/src/generation_initialization.rs"
 SHIPPING = ROOT / "apps/profile-bridge/src/shipping_composition.rs"
+CLI = ROOT / "apps/profile-bridge/src/main.rs"
 REAL_RUNTIME = ROOT / "runtime/camouhost/real.py"
 NATIVE_PROCESS = ROOT / "runtime/camouhost/native_process.py"
 
@@ -30,28 +31,41 @@ class RustFirefoxWriterLockOwnershipTests(unittest.TestCase):
 
     def test_local_open_checks_native_file_access_before_and_after_camouhost(self) -> None:
         opened = source(LOCAL_OPEN)
-        self.assertGreaterEqual(opened.count("browser_writer_locks_absent(&workspace)"), 3)
-        self.assertIn('"--materialize-identity"', opened)
-        self.assertIn('"--local-open"', opened)
-        self.assertIn("BrowserNotClosedCleanly", opened)
+        self.assertNotIn('"--materialize-identity"', opened)
+        admission = opened.split("fn open_under_profile_admission(", 1)[1].split("#[cfg(test)]", 1)[0]
+        before, after = admission.split('"--local-open"', 1)
+        self.assertLess(
+            before.index("browser_writer_locks_absent(&workspace)"),
+            before.index("mark_local_unsynced(workspace.path())"),
+        )
+        self.assertIn("browser_writer_locks_absent(&workspace)", after)
+        self.assertIn("if !native_released {", after)
+        self.assertIn("return Err(LocalOpenError::BrowserNotClosedCleanly)", after)
+        self.assertIn("crate::close_witness::verify_final_close(", opened)
 
     def test_existing_sync_rechecks_native_file_access_before_snapshot(self) -> None:
         initialized = source(GENERATION_INIT)
         shipping = source(SHIPPING)
         self.assertIn("browser_writer_locks_absent", initialized)
-        self.assertIn("sync_after_native_close", shipping)
-        self.assertIn("start_sync_after_close", shipping)
-        self.assertIn("--sync-closed", shipping)
+        cli = source(CLI)
+        self.assertIn('"--sync-closed"', cli)
+        self.assertIn("run_closed_profile_sync(&intent)", cli)
+        self.assertNotIn("start_sync_after_close(", shipping)
+        initial = shipping.split("fn run_initial_attempt(", 1)[1].split("pub fn run_delivery_command(", 1)[0]
+        self.assertLess(
+            initial.index("if native_close_admits_automatic_sync(&open_result)"),
+            initial.index("run_closed_sync_with_admission("),
+        )
+        self.assertIn("result.map_err(ShippingCompositionError::LocalOpen)?", initial)
+        self.assertIn("only_proven_native_close_enters_automatic_cloud_sync", shipping)
         self.assertIn("BRIDGE_SYNC_WAITING_FOR_NATIVE_FILE_RELEASE", shipping)
-        self.assertIn("browser_writer_locks_absent(&workspace)", shipping)
-        self.assertIn("wait_for_native_writer_release", shipping)
+        closed = shipping.split("fn run_closed_sync_with_admission(", 1)[1]
+        release = closed.index("wait_for_native_writer_release(")
+        snapshot = closed.index("sync_after_native_close(")
+        self.assertIn("browser_writer_locks_absent(&workspace)", closed[release:snapshot])
         self.assertIn("delay_seconds.saturating_mul(2).min(15)", shipping)
         self.assertIn("native_writer_wait_tests", shipping)
-        self.assertIn("BRIDGE_SYNC_INLINE_FALLBACK_PENDING", shipping)
         self.assertIn("run_closed_sync(intent)", shipping)
-        abnormal = shipping.index("BrowserNotClosedCleanly")
-        self.assertIn("start_sync_after_close(intent)", shipping[abnormal : abnormal + 900])
-        self.assertIn("BrowserNotClosedCleanly", shipping)
 
     def test_camouhost_contains_no_native_file_lock_or_process_window_observer(self) -> None:
         for path in (REAL_RUNTIME, NATIVE_PROCESS):

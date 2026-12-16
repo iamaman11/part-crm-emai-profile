@@ -2,7 +2,8 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { createClient, listClients } from './api';
+import styles from '../../app/styles.css?inline';
+import { createClient, getClient, getClientHistory, listClients } from './api';
 import { ClientsWorkspace } from './ClientsWorkspace';
 
 const tenantState = vi.hoisted(() => ({ tenantId: 'tenant_ui' }));
@@ -11,7 +12,6 @@ vi.mock('../../app/CapabilityContext', () => ({ useCapabilities: () => ({ enable
 vi.mock('./api', () => ({ createClient: vi.fn(), listClients: vi.fn(), getClient: vi.fn(), getClientHistory: vi.fn() }));
 vi.mock('./ClientProfilesPanel', () => ({ ClientProfilesPanel: () => null }));
 vi.mock('./ClientGrantPanel', () => ({ ClientGrantPanel: () => null }));
-vi.mock('./ClientHistoryPanel', () => ({ ClientHistoryPanel: () => null }));
 vi.mock('./ClientMutationPanels', () => ({ ClientMutationPanels: () => null }));
 vi.mock('./ClientMailPanel', () => ({ ClientMailPanel: () => null }));
 
@@ -30,6 +30,25 @@ describe('ClientsWorkspace new client flow', () => {
     tenantState.tenantId = 'tenant_ui';
     globalThis.history.replaceState(null, '', '/clients');
     mockedList.mockResolvedValue({ clients: [] });
+  });
+
+  it('allows the full client name and unbroken history identifiers to wrap inside the card', async () => {
+    const clientId = 'client_' + 'a'.repeat(32);
+    const displayName = 'QA870-R667-1216-' + 'Я'.repeat(92);
+    const profileId = 'profile_' + 'b'.repeat(32);
+    vi.mocked(getClient).mockResolvedValue({ clientId, displayName, status: 'ACTIVE', kind: 'PERSON', version: 1 });
+    vi.mocked(getClientHistory).mockResolvedValue({
+      contacts: [], activity: [],
+      assignments: [{ assignmentId: 'assignment_ui', profileId, status: 'ACTIVE', reason: 'Assigned', assignedAtMs: 1, closedAtMs: null }],
+    });
+    render(<QueryClientProvider client={new QueryClient()}>
+      <style>{styles}</style>
+      <ClientsWorkspace selectedClientId={clientId} onClientSelected={vi.fn()} />
+    </QueryClientProvider>);
+    const heading = await screen.findByRole('heading', { name: displayName });
+    const historyPanel = (await screen.findByText(profileId)).closest('section');
+    expect(getComputedStyle(heading).overflowWrap).toBe('anywhere');
+    expect(historyPanel && getComputedStyle(historyPanel).overflowWrap).toBe('anywhere');
   });
 
   it('loads the next server page and restarts the cursor when searching', async () => {

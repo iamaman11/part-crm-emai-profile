@@ -2,7 +2,7 @@ import type { ClientHistoryProjection } from '../../shared/api/generated/operati
 
 export function ClientHistoryPanel({ history }: { history: ClientHistoryProjection | undefined }) {
   return (
-    <section className="panel full-span">
+    <section className="panel full-span client-history">
       <h2>Client history</h2>
       {!history ? (
         <p>Select a visible client to load contact, assignment and activity history.</p>

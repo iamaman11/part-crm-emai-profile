@@ -352,6 +352,100 @@ describe('Bounded profile status observation', () => {
     expect(getProfile).toHaveBeenCalledTimes(readsAtCommit);
   });
 
+  it.each(['active', 'uncertain', 'offline', 'manual'] as const)(
+    'does not reuse a completed Save when a later status check reports %s',
+    async (next) => {
+      vi.useFakeTimers();
+      const before = { ...profile, displayName: 'Status test', canOperate: true };
+      const saved = { ...before, version: 4, activeGenerationId: 'generation_saved' };
+      vi.mocked(getProfile).mockResolvedValue(before);
+      vi.mocked(getCoordinator).mockResolvedValue(coordinator('idle'));
+      const dispatchOpen = vi.fn();
+      function SelectedCard() {
+        const observation = useProfileObservation({ tenantId: 'tenant_test', profile: before, observeSelected: true });
+        return <ProfileOpenAction tenantId="tenant_test" actorId="actor_test"
+          profile={before} observation={observation} dispatchOpen={dispatchOpen} onError={vi.fn()} />;
+      }
+
+      render(<QueryClientProvider client={new QueryClient()}><SelectedCard /></QueryClientProvider>);
+      fireEvent.click(screen.getByRole('button', { name: 'Open browser for Status test' }));
+      await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+      vi.mocked(getProfile).mockResolvedValue(saved);
+      await act(async () => { await vi.advanceTimersByTimeAsync(5_100); });
+      expect(screen.getByText(/Active cloud copy updated/)).toBeTruthy();
+
+      // Another tab can open the same generation after the first Save has settled.
+      if (next === 'offline') vi.mocked(getCoordinator).mockRejectedValue(new Error('offline'));
+      else vi.mocked(getCoordinator).mockResolvedValue(coordinator(next === 'manual' ? 'active' : next, 2));
+      const reads = vi.mocked(getProfile).mock.calls.length;
+      if (next !== 'manual') {
+        await act(async () => { await vi.advanceTimersByTimeAsync(15_100); });
+        expect(getProfile).toHaveBeenCalledTimes(reads);
+        expect(screen.queryByText(/cloud copy updated/i)).toBeNull();
+      }
+      fireEvent.click(screen.getByRole('button', { name: 'Check status for Status test' }));
+      await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+      expect(screen.queryByText(/cloud copy updated/i)).toBeNull();
+      expect(screen.getByText(next === 'active' || next === 'manual' ? /Profile reserved or in use;/
+        : next === 'uncertain' ? 'Cloud ownership requires recovery' : 'Cloud ownership not confirmed')).toBeTruthy();
+      if (next === 'uncertain') expect(screen.getByText(/Cloud save is unconfirmed/)).toBeTruthy();
+      if (next === 'manual') {
+        // A short second session can end before the next ownership poll.
+        vi.mocked(getCoordinator).mockResolvedValue(coordinator('idle', 3));
+      }
+      await act(async () => { await vi.advanceTimersByTimeAsync(20_000); });
+      expect(getProfile).toHaveBeenCalledTimes(reads + (next === 'manual' ? 2 : 1));
+      expect(screen.queryByText(/cloud copy updated/i)).toBeNull();
+      expect(dispatchOpen).toHaveBeenCalledTimes(1);
+      expect(openProfileSaveStatus).not.toHaveBeenCalled();
+    },
+  );
+
+  it('retires a completed Save when a later metadata check fails despite cached free ownership', async () => {
+    vi.useFakeTimers();
+    const before = { ...profile, displayName: 'Status test', canOperate: true };
+    const saved = { ...before, version: 4, activeGenerationId: 'generation_saved' };
+    vi.mocked(getProfile).mockResolvedValue(before);
+    vi.mocked(getCoordinator).mockResolvedValue(coordinator('idle'));
+    const dispatchOpen = vi.fn();
+    function SelectedCard() {
+      const observation = useProfileObservation({ tenantId: 'tenant_test', profile: before, observeSelected: true });
+      return <ProfileOpenAction tenantId="tenant_test" actorId="actor_test"
+        profile={before} observation={observation} dispatchOpen={dispatchOpen} onError={vi.fn()} />;
+    }
+
+    render(<QueryClientProvider client={new QueryClient()}><SelectedCard /></QueryClientProvider>);
+    fireEvent.click(screen.getByRole('button', { name: 'Open browser for Status test' }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+    vi.mocked(getProfile).mockResolvedValue(saved);
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_100); });
+    expect(screen.getByText(/Active cloud copy updated/)).toBeTruthy();
+
+    // A newer ownership-only read can still say free when metadata fails.
+    vi.mocked(getCoordinator).mockResolvedValue(coordinator('idle', 2));
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_100); });
+    expect(screen.getByText('Cloud ownership available at last check')).toBeTruthy();
+    expect(screen.getByText(/Active cloud copy updated/)).toBeTruthy();
+    const reads = vi.mocked(getProfile).mock.calls.length;
+
+    vi.mocked(getProfile).mockRejectedValueOnce(new Error('metadata offline'));
+    fireEvent.click(screen.getByRole('button', { name: 'Check status for Status test' }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+    expect(screen.getByText(/Status check failed/)).toBeTruthy();
+    expect(screen.queryByText(/cloud copy updated/i)).toBeNull();
+    expect(getProfile).toHaveBeenCalledTimes(reads + 1);
+
+    // A successful explicit read of the same generation must not resurrect Save.
+    fireEvent.click(screen.getByRole('button', { name: 'Check status for Status test' }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+    expect(screen.queryByText(/Status check failed/)).toBeNull();
+    expect(screen.queryByText(/cloud copy updated/i)).toBeNull();
+    await act(async () => { await vi.advanceTimersByTimeAsync(20_000); });
+    expect(getProfile).toHaveBeenCalledTimes(reads + 2);
+    expect(dispatchOpen).toHaveBeenCalledTimes(1);
+    expect(openProfileSaveStatus).not.toHaveBeenCalled();
+  });
+
   it('keeps observing an intermediate CURRENT until ownership is released', async () => {
     vi.useFakeTimers();
     const before = { ...profile, displayName: 'Status test', linkedClientId: null, canOperate: true };
