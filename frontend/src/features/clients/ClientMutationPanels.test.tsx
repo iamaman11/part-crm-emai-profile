@@ -201,6 +201,23 @@ describe('Client contact operator workflow', () => {
     expect(mockedUpsert.mock.calls[1]).toEqual(mockedUpsert.mock.calls[0]);
   });
 
+  it('explains invalid client names and accepts a corrected UTF-8 name', async () => {
+    renderPanel();
+    fireEvent.click(screen.getByText('Manage client — edit or archive'));
+    const name = screen.getByLabelText('Display name');
+    for (const value of ['   ', 'я'.repeat(101)]) {
+      fireEvent.change(name, { target: { value } });
+      fireEvent.click(screen.getByRole('button', { name: 'Update client' }));
+      expect(screen.getByRole('alert').textContent).toContain(value.trim() ? '200 UTF-8 bytes' : 'Enter a client name');
+      expect(document.activeElement).toBe(name);
+      expect(mockedUpdate).not.toHaveBeenCalled();
+    }
+    fireEvent.change(name, { target: { value: 'я'.repeat(100) } });
+    expect(screen.queryByRole('alert')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Update client' }));
+    await waitFor(() => expect(mockedUpdate).toHaveBeenCalledTimes(1));
+  });
+
   it('keeps the original version and key for a client update even after the visible version changes', async () => {
     mockedUpdate.mockRejectedValueOnce(new Error('ACK unknown'));
     const { rerender, queryClient, onMutated } = renderPanel();

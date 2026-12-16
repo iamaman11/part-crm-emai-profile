@@ -23,6 +23,7 @@ import { useLogicalCommandMutation } from '../../shared/ui/useLogicalCommandMuta
 import type { CoordinatorResponse, GenerationProjection, ProfileProjection } from './api';
 import { ConfirmAction } from '../../shared/ui/ConfirmAction';
 import { StatusMessage } from '../../shared/ui/StatusMessage';
+import { useDisplayNameField } from '../../shared/ui/useDisplayNameField';
 import { StatusBadge } from '../../shared/ui/StatusBadge';
 import { invokeProfileBridgeDiagnostics } from '../../shared/bridgeDiagnostics';
 import { getClient, listClients, type ClientListProjection } from '../../shared/api/generated/operations';
@@ -88,6 +89,7 @@ export function ProfilesWorkspace({
   onProfileSelected: (profileId: string) => void;
 }) {
   const { tenantId, contexts } = useTenant();
+  const createName = useDisplayNameField('profile');
   const cache = useQueryClient();
   const [profileId, setProfileId] = useState(selectedProfileId ?? '');
   const [profile, setProfile] = useState<ProfileProjection | null>(null);
@@ -737,11 +739,20 @@ export function ProfilesWorkspace({
         <form className="stack-form" onSubmit={(event) => {
           event.preventDefault();
           const data = new FormData(event.currentTarget);
+          if (!enabled || create.isPending) return;
+          const displayName = createName.read(data);
+          if (!displayName) return;
           create.mutate({ profileId: field(data, 'profileId') || `profile_${globalThis.crypto.randomUUID().replaceAll('-', '')}`,
-            displayName: field(data, 'displayName') });
+            displayName });
         }}>
           <label htmlFor="profile-create-name">Profile name</label>
-          <input id="profile-create-name" name="displayName" minLength={1} maxLength={80} required disabled={!enabled} placeholder="For example, Sales mailbox" />
+          <input id="profile-create-name" {...createName.input} disabled={!enabled || create.isPending}
+            onChange={() => {
+              createName.clear();
+              if (create.isSuccess) create.reset();
+            }}
+            placeholder="For example, Sales mailbox" />
+          {createName.feedback}
           <details><summary>Advanced: custom identifier</summary>
             <label htmlFor="profile-create-id">Profile ID</label>
             <input id="profile-create-id" name="profileId" placeholder="Generated automatically" disabled={!enabled} />
