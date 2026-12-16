@@ -419,6 +419,48 @@ describe('Bounded profile status observation', () => {
     expect(openProfileSaveStatus).not.toHaveBeenCalled();
   });
 
+  it('does not project cached native ownership while a failed metadata read is being retried', async () => {
+    vi.useFakeTimers();
+    const row = { ...profile, displayName: 'Status test', canOperate: true };
+    const active = coordinator('active');
+    vi.mocked(getProfile).mockResolvedValue(row);
+    vi.mocked(getCoordinator).mockResolvedValue({
+      ...active, projection: { ...active.projection, native_activity: 'browser_open' },
+    });
+    function RetryHarness() {
+      const observation = useProfileObservation({ tenantId: 'tenant_test', profile });
+      return <div>
+        <button type="button" onClick={observation.start}>Open request</button>
+        <button type="button" onClick={() => { void observation.check(); }}>Check status</button>
+        <p>{observation.ownershipLabel}</p>
+        <p>{observation.activeDeviceId}</p>
+        <p>{observation.feedback}</p>
+      </div>;
+    }
+    render(<QueryClientProvider client={new QueryClient()}><RetryHarness /></QueryClientProvider>);
+    fireEvent.click(screen.getByRole('button', { name: 'Open request' }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+    expect(screen.getByText('Browser open (last device report)')).toBeTruthy();
+    expect(screen.getByText('device_test')).toBeTruthy();
+
+    vi.mocked(getProfile).mockRejectedValueOnce(new NetworkError());
+    vi.mocked(getCoordinator).mockResolvedValue(coordinator('idle', 2));
+    fireEvent.click(screen.getByRole('button', { name: 'Check status' }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+    expect(screen.getByText('Cloud ownership not confirmed')).toBeTruthy();
+    expect(screen.getByText(/Retrying status check/)).toBeTruthy();
+    expect(screen.queryByText('device_test')).toBeNull();
+    expect(screen.queryByText('Browser open (last device report)')).toBeNull();
+    expect(getCoordinator).toHaveBeenCalledTimes(1);
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+    expect(screen.getByText('Cloud ownership available at last check')).toBeTruthy();
+    expect(screen.queryByText(/Retrying status check/)).toBeNull();
+    expect(getProfile).toHaveBeenCalledTimes(3);
+    expect(getCoordinator).toHaveBeenCalledTimes(2);
+    expect(openProfileSaveStatus).not.toHaveBeenCalled();
+  });
+
   it.each([new AbortedError(), new TimeoutError()])('does not repeat %s', async (error) => {
     vi.useFakeTimers();
     vi.mocked(getProfile).mockRejectedValue(error);
