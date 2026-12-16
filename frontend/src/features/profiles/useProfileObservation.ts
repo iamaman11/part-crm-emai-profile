@@ -14,6 +14,7 @@ interface ObservationWindow {
   readonly targetRevision: number;
   readonly startedAt: number;
   readonly baselineGenerationId: string | null;
+  readonly completedGenerationId?: string;
 }
 
 interface ObservationOptions {
@@ -149,8 +150,9 @@ export function useProfileObservation({ tenantId, profile, observeSelected = fal
   const onReadRef = useRef(onRead);
   onReadRef.current = onRead;
   // A -> B -> A cannot resurrect A's old observation window.
-  const activeWindow = window?.targetRevision === target.current.revision
+  const currentWindow = window?.targetRevision === target.current.revision
     && window.tenantId === tenantId && window.profileId === profile.profileId ? window : null;
+  const activeWindow = currentWindow?.completedGenerationId === undefined ? currentWindow : null;
 
   const query = useQuery({
     queryKey: ['operator-query', tenantId, 'profile-observation', profile.profileId],
@@ -212,21 +214,36 @@ export function useProfileObservation({ tenantId, profile, observeSelected = fal
   const owner = accessLost ? unknownOwner : selectedIsNewer
     ? selectedOwner.data ?? unknownOwner : pairedOwner;
   const ownership = owner.ownership;
-  // Refresh CURRENT once when a separately observed remote owner releases.
-  // Never poll metadata for the entire catalog or run an Open command here.
+  // Completion belongs to one generation. A later owner or manual read must
+  // never resume comparisons against the baseline of a finished Save.
+  const showCompletion = currentWindow !== null && ownership === 'free' && !terminal
+    && (settled || currentWindow.completedGenerationId === generationId);
+  useEffect(() => {
+    if (!currentWindow) return;
+    if (settled && generationId !== null) {
+      setWindow((current) => current === currentWindow
+        ? { ...current, completedGenerationId: generationId } : current);
+    } else if (currentWindow.completedGenerationId !== undefined && !showCompletion) {
+      setWindow((current) => current === currentWindow ? null : current);
+    }
+  }, [currentWindow, settled, generationId, showCompletion]);
+
+  // A manual read can be the only sighting of a short session between polls.
+  // Refresh CURRENT on a subsequent ownership-only release, never after a
+  // paired read that already includes the profile.
   const priorSelectedOwner = useRef<{ tenantId: string; profileId: string; ownership: Ownership } | null>(null);
   useEffect(() => {
-    if (!selectedOwner.data || !observeSelected || accessLost || terminal) {
+    if (!observeSelected || activeWindow || accessLost || terminal || (!selectedIsNewer && !latest)) {
       priorSelectedOwner.current = null;
       return;
     }
     const previous = priorSelectedOwner.current;
-    priorSelectedOwner.current = { tenantId, profileId: profile.profileId, ownership: selectedOwner.data.ownership };
-    if (previous?.tenantId === tenantId && previous.profileId === profile.profileId
-      && previous.ownership !== 'free' && selectedOwner.data.ownership === 'free') {
+    priorSelectedOwner.current = { tenantId, profileId: profile.profileId, ownership };
+    if (selectedIsNewer && previous?.tenantId === tenantId && previous.profileId === profile.profileId
+      && previous.ownership !== 'free' && ownership === 'free') {
       void query.refetch({ cancelRefetch: false });
     }
-  }, [selectedOwner.data, observeSelected, accessLost, terminal, tenantId, profile.profileId, query.refetch]);
+  }, [observeSelected, activeWindow, accessLost, terminal, selectedIsNewer, latest, tenantId, profile.profileId, ownership, query.refetch]);
   const paused = activeWindow !== null && expiredWindow === activeWindow && !settled && ownership !== 'held';
   const polling = activeWindow !== null && !accessLost && !settled && !paused && !terminal;
 
@@ -291,14 +308,15 @@ export function useProfileObservation({ tenantId, profile, observeSelected = fal
 
   const recoveryRequired = !terminal && !accessLost && (ownership === 'recovery' || status === 'DIRTY_LOCAL');
   let feedback: string | null = null;
-  if (activeWindow) {
+  if (showCompletion) {
+    feedback = currentWindow.baselineGenerationId === null
+      ? 'Cloud copy available. The saving browser session is not confirmed.'
+      : 'Active cloud copy updated. This does not confirm which browser session saved it.';
+  } else if (activeWindow) {
     if (accessLost) feedback = 'Profile access is no longer available. Automatic checks stopped.';
     else if (terminal) feedback = `The profile is ${statusLabel(status).toLowerCase()}. Automatic checks stopped.`;
     else if (query.error) feedback = 'Status check failed. The last known state is retained; check your connection and try again.';
     else if (paused) feedback = 'Automatic checks paused. Use Check status to continue.';
-    else if (settled) feedback = activeWindow.baselineGenerationId === null
-      ? 'Cloud copy available. The saving browser session is not confirmed.'
-      : 'Active cloud copy updated. This does not confirm which browser session saved it.';
     else if (hasNewPointer) feedback = 'Cloud copy updated. Final ownership release is not confirmed.';
     else if (ownership === 'recovery') feedback = 'Cloud ownership requires recovery. Check Save status on this computer.';
     else if (ownership === 'held') feedback = 'Profile reserved or in use. Waiting for a profile update.';
@@ -334,9 +352,9 @@ export function useProfileObservation({ tenantId, profile, observeSelected = fal
     checking: query.isFetching,
     problem: query.error ? 'Status unavailable' : null,
     polling,
-    cloudCopyUpdated: hasNewPointer,
+    cloudCopyUpdated: hasNewPointer || showCompletion,
     recoveryRequired,
-    saveObservationComplete: settled,
+    saveObservationComplete: settled || showCompletion,
     observing: activeWindow !== null && !terminal,
     requiresDiagnostics: query.error !== null || (activeWindow !== null && (paused || accessLost)),
   };
