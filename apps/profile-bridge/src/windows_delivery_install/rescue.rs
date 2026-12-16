@@ -502,11 +502,19 @@ mod tests {
             ensure_rescue(&installed, &root)?,
             "NEW_RESCUE_BYTES_VERIFIED"
         );
+        // Exercise the bounded multi-reader path on an existing rescue.
+        for index in 0..96 {
+            fs::write(root.path().join(format!("file-{index}")), b"pending")?;
+        }
         fs::write(&wal, b"new pending data")?;
         let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&wal)?;
         assert!(ensure_rescue(&installed, &root).is_err());
         drop(lock);
         assert_eq!(fs::read(&wal)?, b"new pending data");
+        assert_eq!(
+            ensure_rescue(&installed, &root)?,
+            "EXISTING_RESCUE_BYTES_VERIFIED"
+        );
         assert_eq!(
             fs::read(
                 parent

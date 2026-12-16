@@ -515,8 +515,16 @@ impl InventoryScan {
     /// This is not a content identity or CURRENT verification. The existing
     /// independent rescue is still fully hashed against its own receipt.
     pub(super) fn verify_readable(&self) -> Result<(), InventoryFailure> {
+        crate::windows_delivery_staging::verify_file_batches(
+            &self.files,
+            Self::verify_source_files,
+            || InventoryFailure::at("READ_WORKER", &self.files[0]),
+        )
+    }
+
+    fn verify_source_files(files: &[PathBuf]) -> Result<(), InventoryFailure> {
         let mut buffer = [0u8; 64 * 1024];
-        for path in &self.files {
+        for path in files {
             let mut file = read_at(File::open(path), "OPEN_FILE", path)?;
             let before = read_at(file.metadata(), "FILE_METADATA", path)?;
             if !before.is_file() || is_reparse(&before) {
