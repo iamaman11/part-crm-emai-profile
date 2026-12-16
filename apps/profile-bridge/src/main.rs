@@ -272,6 +272,10 @@ fn diagnostic_cause(result: &Result<(), BridgeCliError>) -> Cause {
         Err(BridgeCliError::InstallationFailed(_)) => Cause::InstallBlocked,
         #[cfg(windows)]
         Err(BridgeCliError::LaunchFailed(ShippingCompositionError::LocalOpen(
+            profile_bridge::local_browser_open::LocalOpenError::InvalidLocalWorkspace,
+        ))) => Cause::BrowserLocalCacheUnavailable,
+        #[cfg(windows)]
+        Err(BridgeCliError::LaunchFailed(ShippingCompositionError::LocalOpen(
             profile_bridge::local_browser_open::LocalOpenError::ProfileBusy,
         ))) => Cause::BrowserProfileBusy,
         #[cfg(windows)]
@@ -623,6 +627,12 @@ mod tests {
     fn exact_native_profile_busy_reaches_existing_typed_diagnostic() {
         use profile_bridge::local_browser_open::LocalOpenError;
 
+        assert_eq!(
+            diagnostic_cause(&Err(BridgeCliError::LaunchFailed(
+                ShippingCompositionError::LocalOpen(LocalOpenError::InvalidLocalWorkspace),
+            ))),
+            Cause::BrowserLocalCacheUnavailable,
+        );
         assert_eq!(
             diagnostic_cause(&Err(BridgeCliError::LaunchFailed(
                 ShippingCompositionError::LocalOpen(LocalOpenError::ProfileBusy),

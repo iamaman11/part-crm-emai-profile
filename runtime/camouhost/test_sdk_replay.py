@@ -1,5 +1,6 @@
 """No-browser safety tests for the SDK's derived, per-host launch replay."""
 
+import asyncio
 import json
 import os
 import sys
@@ -7,7 +8,7 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import real
 
@@ -74,6 +75,27 @@ class SdkReplayTests(unittest.TestCase):
         self.assertEqual(options["env"]["CAMOU_CONFIG_1"], self.config_blob)
         self.assertEqual(options["env"]["OTHER_PROCESS_VAR"], "inherited")
         self.assertEqual(options["user_data_dir"], str(self.root / real.USER_DATA_NAME))
+
+    def test_reopen_leaves_tab_selection_to_firefox_without_rewriting_replay(self):
+        stored = self.saved_cache()
+        session = AsyncMock()
+        with patch("native_process.launch_native_camoufox", return_value=session) as launch, patch.object(
+            real, "observe_native_bootstrap_tabs"
+        ):
+            result = asyncio.run(real.run_local_profile(self.root, self.config, False))
+        self.assertEqual(result, 0)
+        options = launch.call_args.kwargs["options"]
+        self.assertEqual(options["args"], [real.MANAGED_BOOTSTRAP_TAB_URL])
+        self.assertEqual(options["ignore_default_args"], ["about:blank"])
+        self.assertEqual((self.root / real.SDK_REPLAY_NAME).read_bytes(), stored.encode())
+        session.wait_for_browser_close.assert_awaited_once()
+
+    def test_reopen_still_rejects_modified_startup_arguments(self):
+        record = json.loads(self.saved_cache())
+        record["options"]["args"] = ["-new-tab", "about:blank"]
+        (self.root / real.SDK_REPLAY_NAME).write_bytes(real.canonical_json(record))
+        with self.assertRaises(real.RuntimeContractError):
+            real.native_sdk_replay_options({}, self.root, self.config)
 
     def test_mismatched_config_and_untrusted_env_fail_closed(self):
         self.saved_cache()

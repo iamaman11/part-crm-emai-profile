@@ -35,7 +35,36 @@ fn synthetic_operator_cli_commits_dirty_generation() -> Result<(), Box<dyn std::
         String::from_utf8(output.stdout)?,
         "synthetic-operator-complete state=DIRTY_LOCAL_COMMITTED_GENERATION\n"
     );
+    #[cfg(not(windows))]
     assert!(output.stderr.is_empty());
+    #[cfg(windows)]
+    {
+        // The Windows operator emits timings even on success. Accept only
+        // these named phases and a numeric duration, never arbitrary stderr.
+        let expected = [
+            "bridge_open_phase name=runtime_integrity",
+            "bridge_open_subphase name=device_key",
+            "bridge_open_subphase name=device_authentication",
+            "bridge_open_subphase name=enrollment_claim",
+            "bridge_open_subphase name=coordinator_claim",
+            "bridge_open_phase name=authenticated_claim",
+            "bridge_open_phase name=authoritative_materialization",
+            "bridge_open_subphase name=browser_preflight",
+            "bridge_open_subphase name=workspace_metadata",
+            "bridge_open_phase name=native_admission",
+            "bridge_open_phase name=managed_browser_launch",
+            "bridge_save_subphase name=native_clone_and_integrity",
+            "bridge_save_subphase name=snapshot_and_verify",
+            "bridge_save_subphase name=write_admission_request",
+            "bridge_save_subphase name=seal_and_digest",
+        ];
+        let stderr = std::str::from_utf8(&output.stderr)?;
+        assert_eq!(stderr.lines().count(), expected.len());
+        for (line, phase) in stderr.lines().zip(expected) {
+            let (name, elapsed) = line.split_once(" elapsed_ms=").ok_or("missing duration")?;
+            assert!(name == phase && elapsed.parse::<u128>().is_ok());
+        }
+    }
     Ok(())
 }
 

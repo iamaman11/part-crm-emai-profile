@@ -878,6 +878,40 @@ fn verify_materialized_stage_with_mode(
     Ok(())
 }
 
+/// Read independent files concurrently on large installations. No writer,
+/// archive cursor or publication state is shared. Always join all readers
+/// before the caller can release its guard, rename or discard a stage.
+pub(crate) fn verify_file_batches<T: Sync, E: Send>(
+    files: &[T],
+    verify: impl Fn(&[T]) -> Result<(), E> + Sync,
+    worker_error: impl Fn() -> E,
+) -> Result<(), E> {
+    if files.len() < 64 {
+        return verify(files);
+    }
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+    if workers == 1 {
+        return verify(files);
+    }
+    std::thread::scope(|scope| {
+        let mut readers = Vec::with_capacity(workers);
+        let mut result = Ok(());
+        for batch in files.chunks(files.len().div_ceil(workers)) {
+            match std::thread::Builder::new().spawn_scoped(scope, || verify(batch)) {
+                Ok(reader) => readers.push(reader),
+                Err(_) => {
+                    result = Err(worker_error());
+                    break;
+                }
+            }
+        }
+        for reader in readers {
+            result = result.and(reader.join().unwrap_or_else(|_| Err(worker_error())));
+        }
+        result
+    })
+}
+
 fn collect_tree(
     root: &Path,
     current: &Path,
@@ -886,6 +920,7 @@ fn collect_tree(
     actual_directories: &mut HashSet<String>,
     runtime_hashes_deferred: bool,
 ) -> Result<(), DeliveryStagingError> {
+    let mut digests = Vec::new();
     for entry in fs::read_dir(current).map_err(|_| DeliveryStagingError::Io)? {
         let entry = entry.map_err(|_| DeliveryStagingError::Io)?;
         let path = entry.path();
@@ -936,17 +971,33 @@ fn collect_tree(
             let verify_digest = !runtime_hashes_deferred
                 || !relative.starts_with("runtime/")
                 || relative == "runtime/runtime-manifest.json";
-            if metadata.len() != *expected_size
-                || (verify_digest && sha256_file(&path)? != *expected_digest)
-            {
+            if metadata.len() != *expected_size {
                 return Err(DeliveryStagingError::CorruptStage);
+            }
+            if verify_digest {
+                digests.push((path, expected_digest));
             }
             actual_files.insert(relative);
         } else {
             return Err(DeliveryStagingError::UnsafeFilesystem);
         }
     }
-    Ok(())
+    verify_file_batches(
+        &digests,
+        |batch| {
+            for (path, expected) in batch {
+                let metadata = fs::symlink_metadata(path).map_err(|_| DeliveryStagingError::Io)?;
+                if !metadata.is_file() || metadata_is_link_or_reparse(&metadata) {
+                    return Err(DeliveryStagingError::UnsafeFilesystem);
+                }
+                if sha256_file(path)? != **expected {
+                    return Err(DeliveryStagingError::CorruptStage);
+                }
+            }
+            Ok(())
+        },
+        || DeliveryStagingError::Io,
+    )
 }
 
 fn ensure_descendant_directories(root: &Path, parent: &Path) -> Result<(), DeliveryStagingError> {
@@ -1502,6 +1553,42 @@ mod tests {
             b"python"
         );
         fs::write(first.runtime_root().join("python/python.exe"), b"tampered")?;
+        assert_eq!(
+            reopen_staged_delivery(&root, &candidate.identity()),
+            Err(DeliveryStagingError::CorruptStage)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn multi_file_stage_is_complete_before_publication() -> TestResult {
+        let directory = TestDirectory::create("many-files")?;
+        let bridge = directory.0.join("bridge.zip");
+        let runtime = directory.0.join("runtime.zip");
+        artifact(&bridge, b"bridge")?;
+        artifact(&runtime, b"runtime")?;
+        let candidate = candidate(b"bridge", b"runtime", 19)?;
+        let root = DeliveryStagingRoot::open_or_create(directory.0.join("releases"))?;
+        let mut reader = FakeArchiveReader::default();
+        reader.insert_file(
+            DeliveryComponentKind::ProfileBridge,
+            "profile-bridge.exe",
+            b"bridge",
+        );
+        for i in 0..128 {
+            reader.insert_file(
+                DeliveryComponentKind::RuntimeBundle,
+                &format!("python/lib/module{i}.py"),
+                &[i; 4096],
+            );
+        }
+        let stage =
+            stage_verified_delivery(&root, &candidate, &bridge, &runtime, None, &mut reader)?;
+        assert_eq!(reopen_staged_delivery(&root, &candidate.identity())?, stage);
+        fs::write(
+            stage.runtime_root().join("python/lib/module127.py"),
+            [0; 4096],
+        )?;
         assert_eq!(
             reopen_staged_delivery(&root, &candidate.identity()),
             Err(DeliveryStagingError::CorruptStage)

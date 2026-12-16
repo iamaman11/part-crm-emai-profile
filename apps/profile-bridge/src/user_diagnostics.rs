@@ -852,7 +852,7 @@ impl UserDiagnostic {
                 use crate::local_browser_open::LocalOpenError as Local;
                 match error {
                     Local::InvalidLocalWorkspace => {
-                        "The local browser folder is unavailable. Keep the files; no cloud recovery or reset was attempted."
+                        "Profile Bridge cannot access the local browser folder. Close any program using the profile files, check folder permissions and try Open again. Keep the local files."
                     }
                     Local::RestoreRequired => {
                         "This READY profile has no local copy. Restore its single confirmed cloud CURRENT before opening. No empty workspace was created and no local data was changed."

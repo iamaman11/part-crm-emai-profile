@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { ApiProblem } from '../../shared/api/openapi-runtime';
+import { NetworkError } from '../../shared/api/transport';
 import { getCoordinator, getProfile, type CoordinatorResponse, type ProfileListPageDto, type ProfileProjection } from './api';
 
 type ObservedProfile = Pick<
@@ -158,7 +159,10 @@ export function useProfileObservation({ tenantId, profile, observeSelected = fal
     queryKey: ['operator-query', tenantId, 'profile-observation', profile.profileId],
     queryFn: () => observeProfile(tenantId, profile.profileId),
     enabled: activeWindow !== null,
-    retry: false,
+    // Only the metadata GET can reject here. Never replay a native action,
+    // retry an HTTP denial or extend a timed-out request.
+    retry: (failures, error) => failures === 0 && error instanceof NetworkError,
+    retryDelay: 500,
     refetchOnWindowFocus: false,
     // Only the explicitly opened profile is observed, for the existing bounded window.
     // Native browsing must not require keeping the CRM tab visible.
@@ -170,20 +174,23 @@ export function useProfileObservation({ tenantId, profile, observeSelected = fal
       const current = safeReadback(read.state.data?.profile, profile);
       if (current && (
         ['SUSPENDED', 'QUARANTINED', 'DELETING', 'DELETED'].includes(current.status)
-        || (!error && read.state.data?.ownership === 'free' && current.activeGenerationId !== null
+        || (!error && read.state.fetchFailureCount === 0 && read.state.data?.ownership === 'free' && current.activeGenerationId !== null
           && current.activeGenerationId !== activeWindow.baselineGenerationId)
       )) return false;
       const elapsed = Date.now() - activeWindow.startedAt;
       // A confirmed live owner can outlast the initial Open observation.
       // Keep watching that one profile; unknown/no-progress remains bounded.
       if (elapsed >= PAUSE_AFTER_MS) {
-        return !error && current && read.state.data?.ownership === 'held' ? LATER_INTERVAL_MS : false;
+        return !error && read.state.fetchFailureCount === 0 && current && read.state.data?.ownership === 'held' ? LATER_INTERVAL_MS : false;
       }
       return elapsed < SLOW_AFTER_MS ? FIRST_INTERVAL_MS : LATER_INTERVAL_MS;
     },
   });
   const latest = safeReadback(query.data?.profile, profile);
-  const pairedOwner = latest && !query.error ? query.data ?? unknownOwner : unknownOwner;
+  // During a retry React Query retains data and has not published the final
+  // error yet. A failed paired read cannot confirm current ownership.
+  const pairedOwner = latest && query.failureCount === 0 && !query.error ? query.data ?? unknownOwner : unknownOwner;
+  const retryingRead = query.isFetching && query.failureCount > 0 && !query.error;
   const status = latest?.status ?? profile.status;
   // Null is an authoritative absence of CURRENT, not an absent field.
   const generationId = latest ? latest.activeGenerationId : profile.activeGenerationId;
@@ -216,7 +223,7 @@ export function useProfileObservation({ tenantId, profile, observeSelected = fal
   const ownership = owner.ownership;
   // Completion belongs to one generation. A later owner or manual read must
   // never resume comparisons against the baseline of a finished Save.
-  const showCompletion = currentWindow !== null && !query.error && ownership === 'free' && !terminal
+  const showCompletion = currentWindow !== null && query.failureCount === 0 && !query.error && ownership === 'free' && !terminal
     && (settled || currentWindow.completedGenerationId === generationId);
   useEffect(() => {
     if (!currentWindow) return;
@@ -316,6 +323,7 @@ export function useProfileObservation({ tenantId, profile, observeSelected = fal
     if (accessLost) feedback = 'Profile access is no longer available. Automatic checks stopped.';
     else if (terminal) feedback = `The profile is ${statusLabel(status).toLowerCase()}. Automatic checks stopped.`;
     else if (query.error) feedback = 'Status check failed. The last known state is retained; check your connection and try again.';
+    else if (retryingRead) feedback = 'Retrying status check. Current ownership is not confirmed.';
     else if (paused) feedback = 'Automatic checks paused. Use Check status to continue.';
     else if (hasNewPointer) feedback = 'Cloud copy updated. Final ownership release is not confirmed.';
     else if (ownership === 'recovery') feedback = 'Cloud ownership requires recovery. Check Save status on this computer.';
@@ -328,6 +336,7 @@ export function useProfileObservation({ tenantId, profile, observeSelected = fal
     } else feedback = 'Waiting for a profile update.';
   }
   else if (query.error) feedback = 'Status check failed. The last known state is retained; check your connection and try again.';
+  else if (retryingRead) feedback = 'Retrying status check. Current ownership is not confirmed.';
   else if (recoveryRequired) {
     feedback = 'Cloud save is unconfirmed. Use Save status on this computer to check for pending changes or retry.';
   }
