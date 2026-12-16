@@ -923,21 +923,39 @@ jobs:
           TARGET_PROFILE: ${{ steps.intent.outputs.target_profile }}
           EXPECTED_CURRENT_PROFILE: ${{ steps.intent.outputs.expected_current_profile }}
         run: |
-          set -euo pipefail
+          set -Eeuo pipefail
+          ready_check=RUN_METADATA_FETCH
+          trap 'printf "::error title=AR11 READY binding::check=%s line=%s\n" "$ready_check" "$LINENO" >&2' ERR
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$READY_RUN_ID" > "$RUNNER_TEMP/ready-run.json"
+          ready_check=RUN_METADATA_READ
+          jq -c '{id,run_attempt,event,status,head_branch,head_sha,path}' "$RUNNER_TEMP/ready-run.json"
+          ready_check=RUN_IDENTITY
           jq -e --arg sha "$MAIN_SHA" --arg event "$GITHUB_EVENT_NAME" --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" '.id == $run and .run_attempt == $attempt and .event == $event and .status == "in_progress" and .head_branch == "main" and .head_sha == $sha and (.path == ".github/workflows/release-set-promotion.yml@main" or .path == ".github/workflows/release-set-promotion.yml")' "$RUNNER_TEMP/ready-run.json" >/dev/null
+          ready_check=READY_FILE
           ready_root="$RUNNER_TEMP/ready"
           test -f "$ready_root/ready-to-mutate.json"
-          for name in ready-to-mutate.json release-set.json accepted-source-evidence.json release-verify.json compatibility-evidence.json promotion-plan.json promotion-preflight.json pre-snapshot.json d1-names-after.json; do test -f "$ready_root/$name"; done
+          for name in ready-to-mutate.json release-set.json accepted-source-evidence.json release-verify.json compatibility-evidence.json promotion-plan.json promotion-preflight.json pre-snapshot.json d1-names-after.json; do
+            ready_check="SIDECAR_FILE:$name"
+            test -f "$ready_root/$name"
+          done
+          ready_check=PREFLIGHT_CONTRACT
           jq -e '.schema_version == 2 and .command == "promotion.preflight" and .ready == true and (.recovery_strategy == "VERIFIED_ROLLBACK" or .recovery_strategy == "CURRENT_FORWARD_ONLY" or .recovery_strategy == "FRESH_BASELINE")' "$ready_root/promotion-preflight.json" >/dev/null
+          ready_check=RECOVERY_STRATEGY
           native_recovery="$(jq -er '.recovery_strategy' "$ready_root/promotion-preflight.json")"
           jq -e --arg recovery "$native_recovery" '.recovery_strategy == $recovery' "$ready_root/ready-to-mutate.json" >/dev/null
+          ready_check=PREFLIGHT_DIGEST
           test "$(sha256sum "$ready_root/promotion-preflight.json" | cut -d' ' -f1)" = "$(jq -er '.promotion_preflight_sha256' "$ready_root/ready-to-mutate.json")"
+          ready_check=PLAN_DIGEST
           test "$(sha256sum "$ready_root/promotion-plan.json" | cut -d' ' -f1)" = "$(jq -er '.promotion_plan_sha256' "$ready_root/ready-to-mutate.json")"
+          ready_check=RELEASE_VERIFY_DIGEST
           test "$(sha256sum "$ready_root/release-verify.json" | cut -d' ' -f1)" = "$(jq -er '.release_verify_sha256' "$ready_root/ready-to-mutate.json")"
+          ready_check=READY_DIGEST
           test "$(sha256sum "$ready_root/ready-to-mutate.json" | cut -d' ' -f1)" = "$READY_EVIDENCE_SHA256"
+          ready_check=READY_CONTRACT
           jq -e --arg source "$MAIN_SHA" --arg target "$RELEASE_SET_ID" --arg current "$EXPECTED_CURRENT" --arg target_profile "$TARGET_PROFILE" --arg expected_profile "$EXPECTED_CURRENT_PROFILE" --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" '.schema_version == 1 and .kind == "AR11_READY_TO_MUTATE" and .ready == true and .ready_run_id == $run and .ready_run_attempt == $attempt and .source_sha == $source and .release_set_id == $target and .expected_current_release_set_id == $current and .target_capability_profile_id == $target_profile and .expected_current_capability_profile_id == $expected_profile and (.admission_mode == "DIRECT" or .admission_mode == "PREREQUISITE_RELEASE_BRIDGE") and .worker_exists == true and .secret_bindings_verified == true and .provider_observation.method == "INDEPENDENT_LIVE_READBACK" and .provider_observation.worker_identity_stable == true and .provider_observation.d1_ledger_stable == true and .credential_values_accessed == false and .provider_mutation == false and .production_mutation == false' "$ready_root/ready-to-mutate.json" >/dev/null
+          ready_check=PROMOTION_ID
           promotion_id="$(jq -er '.promotion_id' "$ready_root/ready-to-mutate.json")"
+          ready_check=OUTPUT_BINDING
           {
             echo "promotion_id=$promotion_id"
             echo "target_profile=$TARGET_PROFILE"
@@ -952,6 +970,8 @@ jobs:
             echo "READY_EVIDENCE_SHA256=$READY_EVIDENCE_SHA256"
             echo "INTENT_DIGEST=${{ steps.intent.outputs.intent_digest }}"
           } >> "$GITHUB_ENV"
+          trap - ERR
+          echo "AR11 READY binding: all exact evidence checks passed."
 
       - name: Restore opsctl Rust compilation cache for read-only resolution
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2 (immutable)
