@@ -215,6 +215,38 @@ describe('Bounded profile status observation', () => {
     expect(dispatchOpen).not.toHaveBeenCalled();
   });
 
+  it('replaces launch advice with a recovery action when the browser loses ownership', async () => {
+    vi.useFakeTimers();
+    const row = { ...profile, displayName: 'Status test', canOperate: true };
+    vi.mocked(getProfile).mockResolvedValue(row);
+    const active = coordinator('active');
+    vi.mocked(getCoordinator).mockResolvedValue({
+      ...active, projection: { ...active.projection, native_activity: 'browser_open' },
+    });
+    const dispatchOpen = vi.fn();
+    function Row() {
+      const observation = useProfileObservation({ tenantId: 'tenant_test', profile: row });
+      return <ProfileOpenAction compact tenantId="tenant_test" actorId="actor_test"
+        profile={row} observation={observation} dispatchOpen={dispatchOpen} onError={vi.fn()} />;
+    }
+    render(<QueryClientProvider client={new QueryClient()}><Row /></QueryClientProvider>);
+    fireEvent.click(screen.getByRole('button', { name: 'Open browser for Status test' }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(screen.getByText('Browser open (last device report)')).toBeTruthy();
+    expect(screen.queryByText('Save status on this computer')).toBeNull();
+
+    vi.mocked(getCoordinator).mockResolvedValue(coordinator('uncertain', 2));
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_100); });
+    expect(screen.getByText('Cloud ownership requires recovery. Check Save status on this computer.')).toBeTruthy();
+    expect(screen.queryByText(/Open requested/)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Open browser for Status test' }));
+    expect(screen.getByRole('button', { name: 'Save status for Status test on this computer' })).toBeTruthy();
+    await act(async () => { await vi.advanceTimersByTimeAsync(180_001); });
+    expect(screen.queryByText(/Previous launch outcome/)).toBeNull();
+    expect(dispatchOpen).toHaveBeenCalledTimes(1);
+    expect(openProfileSaveStatus).not.toHaveBeenCalled();
+  });
+
   it('resumes a paused Open observation when Save status is requested', async () => {
     vi.useFakeTimers();
     const before = { ...profile, displayName: 'Status test', canOperate: true };
@@ -235,6 +267,7 @@ describe('Bounded profile status observation', () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(1); });
     expect(openProfileSaveStatus).toHaveBeenCalledTimes(1);
     expect(screen.getByText('Cloud ownership requires recovery. Check Save status on this computer.')).toBeTruthy();
+    expect(screen.queryByText(/Open requested/)).toBeNull();
 
     vi.mocked(getProfile).mockResolvedValue({ ...before, version: 4, activeGenerationId: 'generation_recovered' });
     vi.mocked(getCoordinator).mockResolvedValue(coordinator('idle', 2));

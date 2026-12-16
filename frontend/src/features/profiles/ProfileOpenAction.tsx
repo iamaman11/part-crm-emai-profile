@@ -56,7 +56,9 @@ export function ProfileOpenAction({
   // retry is offered; the installed Bridge still owns exclusive launch admission.
   const retry = unresolved && observation.requiresDiagnostics && !observation.polling;
   const pending = unresolved && !retry;
-  const launchStillUnconfirmed = !['browser_open', 'browser_open_during_save', 'saving']
+  // A lost owner clears native activity. Recovery guidance then supersedes
+  // launch advice without changing native admission or replaying Open.
+  const showLaunchHint = !observation.recoveryRequired && !['browser_open', 'browser_open_during_save', 'saving']
     .includes(observation.nativeActivity ?? '');
 
   useEffect(() => {
@@ -119,7 +121,7 @@ export function ProfileOpenAction({
       >
         Check status
       </button>}
-      {showSaveStatus && actorId && profile.canOperate && canCheckSave && !observation.accessLost && (
+      {(showSaveStatus || observation.recoveryRequired) && actorId && profile.canOperate && canCheckSave && !observation.accessLost && (
         <button type="button" className="secondary"
           aria-label={compact && manualCheck ? 'Save status on this computer' : `Save status for ${profile.displayName} on this computer`}
           onClick={() => {
@@ -149,12 +151,12 @@ export function ProfileOpenAction({
           Copy diagnostics
         </button>
       </details>}
-      {pending && launchStillUnconfirmed && (
+      {pending && showLaunchHint && (
         <small className="profile-open-reason" role="status">
           {profile.status === 'DRAFT' ? PROFILE_OPEN_REQUESTED : 'Open requested. Look for the browser window.'}
         </small>
       )}
-      {retry && <small className="profile-open-reason" role="status">Previous launch outcome is unknown. Check the browser before retrying.</small>}
+      {retry && showLaunchHint && <small className="profile-open-reason" role="status">Previous launch outcome is unknown. Check the browser before retrying.</small>}
       <ProfileObservationStatus observation={observation} compact={compact} />
       {unavailable && <small className="profile-open-reason" id={reasonId}>{unavailable}</small>}
     </div>
