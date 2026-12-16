@@ -483,22 +483,16 @@ mod tests {
     #[test]
     fn persisted_versions_and_times_reject_invalid_sqlite_values() {
         assert_eq!(
-            aggregate_version(0)
-                .expect_err("zero version must fail")
-                .class(),
-            ProfileAssignmentPortErrorClass::IntegrityFailure
+            aggregate_version(0).err().map(|error| error.class()),
+            Some(ProfileAssignmentPortErrorClass::IntegrityFailure)
         );
         assert_eq!(
-            aggregate_version(-1)
-                .expect_err("negative version must fail")
-                .class(),
-            ProfileAssignmentPortErrorClass::IntegrityFailure
+            aggregate_version(-1).err().map(|error| error.class()),
+            Some(ProfileAssignmentPortErrorClass::IntegrityFailure)
         );
         assert_eq!(
-            unix_millis(-1)
-                .expect_err("negative timestamp must fail")
-                .class(),
-            ProfileAssignmentPortErrorClass::IntegrityFailure
+            unix_millis(-1).err().map(|error| error.class()),
+            Some(ProfileAssignmentPortErrorClass::IntegrityFailure)
         );
     }
 }

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import runpy
 import sqlite3
@@ -369,8 +370,9 @@ def assert_client_directory_pages() -> None:
             ((tenant, f"client_load_{i:05d}", "Оператор" if i == 9999 else "Duplicate",
               "ARCHIVED" if i == 0 else "ACTIVE", owner, owner) for i in range(10_000)),
         )
-        def page(after="", pattern="*", active=0, actor=owner, owner_role=1, limit=51):
-            return db.execute(sql, (tenant, active, pattern, pattern,
+        db.setlimit(sqlite3.SQLITE_LIMIT_LIKE_PATTERN_LENGTH, 50)
+        def page(after="", pattern="*", active=0, actor=owner, owner_role=1, limit=51, letters=""):
+            return db.execute(sql, (tenant, active, pattern, pattern, letters, letters,
                                     actor, owner_role, owner_role, after, after, limit)).fetchall()
 
         first = page()
@@ -379,6 +381,12 @@ def assert_client_directory_pages() -> None:
         assert set(row["client_id"] for row in first[:50]).isdisjoint(
             row["client_id"] for row in second[:50])
         assert len(page(pattern="*[оО]ператор*")) == 1
+        by_id = json.dumps(list("client_load_09999"))
+        assert [r["client_id"] for r in page(pattern="*client_load*", letters=by_id)] == ["client_load_09999"]
+        assert not page(pattern="*client_load*", letters=by_id, actor=helpers["MEMBER"], owner_role=0)
+        assert not page(pattern="*client_load*", letters=json.dumps(list("client_load_09999x")))
+        assert not page(pattern="*client_load*", letters=json.dumps(list("Операторclient_load_09999")))
+        assert len(page(pattern="*[оО]пера*", letters=json.dumps(["оО"] + list("ператор")))) == 1
         assert not page(pattern="*client_load_00000*", active=1)
         assert not page(pattern="*client_load_*", actor=helpers["MEMBER"], owner_role=0)
         assert not page(actor=helpers["FOREIGN_OWNER"])
@@ -416,12 +424,14 @@ def assert_profile_directory_name_filter() -> None:
         sql = next(s for s in re.findall(r'r#"(.*?)"#', source, re.S)
                    if "AND profile.display_name GLOB ?" in s)
 
-        def page(pattern: str, actor: str = owner) -> list[str]:
+        db.setlimit(sqlite3.SQLITE_LIMIT_LIKE_PATTERN_LENGTH, 50)
+        def page(pattern: str, actor: str = owner, letters: str = "") -> list[str]:
             return values(db, sql, (actor, actor, tenant, 0, 0, 2**63 - 1, 2**63 - 1, "",
-                                    pattern, "ALL", "ALL", "ALL", "ALL", actor, 51))
+                                    pattern, letters, letters, "ALL", "ALL", "ALL", "ALL", actor, 51))
 
         assert page("*") == [profile]
-        assert page("*[пП][рР][оО][фФ][иИ][лЛ][ьЬ][[][*][?]*") == [profile]
+        folded = ["пП", "рР", "оО", "фФ", "иИ", "лЛ", "ьЬ"]
+        assert page("*[пП][рР][оО][фФ][иИ][лЛ]*", letters=json.dumps(folded + ["[", "*", "?"])) == [profile]
         assert page("*[пП][рР][оО][фФ][иИ][лЛ][ьЬ][?]*") == []
         assert page("*[пП][рР]*", member) == []
         db.execute(
@@ -431,6 +441,15 @@ def assert_profile_directory_name_filter() -> None:
             (tenant, member, profile, owner),
         )
         assert page("*[пП][рР]*", member) == [profile]
+        name = "QA870-UI-665-1216_50% Минск"
+        db.execute("UPDATE browser_profiles SET display_name = ? WHERE profile_id = ?",
+                   ("QA870-UI-665-1216_50% пример " + name, profile))
+        prefix = "*[qQQ][aAA]870-[uUU][iII]-665-1216_50% [мММ]*"
+        letters = json.dumps([ch.lower() + ch.upper() for ch in name])
+        assert page(prefix, member, letters) == [profile]
+        assert not page(prefix, member, json.dumps(list(name + "а")))
+        assert not page(prefix, member, json.dumps(list(name[:-1] + "?")))
+        assert not page(prefix, member, json.dumps(list(name.replace("_", "%"))))
     finally:
         db.close()
 

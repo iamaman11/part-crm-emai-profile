@@ -39,58 +39,53 @@ impl<'a> CloudMailboxProviderRouter<'a> {
 }
 
 impl MailboxProviderPort for CloudMailboxProviderRouter<'_> {
-    fn check_mailbox(
+    async fn check_mailbox(
         &mut self,
         binding: &MailboxBinding,
         job: &MailboxJob,
-    ) -> impl Future<Output = Result<MailboxObservation, MailboxProviderPortError>> {
-        async move {
-            if binding.provider() != MailboxProvider::MicrosoftGraph
-                && !binding.provider().is_phase2e_cloud_supported()
-            {
-                return Err(MailboxProviderPortError::IntegrityFailure);
+    ) -> Result<MailboxObservation, MailboxProviderPortError> {
+        if binding.provider() != MailboxProvider::MicrosoftGraph
+            && !binding.provider().is_phase2e_cloud_supported()
+        {
+            return Err(MailboxProviderPortError::IntegrityFailure);
+        }
+        let credential = resolve_mailbox_credential(self.env, binding).await?;
+        if credential.provider() != binding.provider() {
+            return Err(MailboxProviderPortError::IntegrityFailure);
+        }
+        match (binding.provider(), credential) {
+            (MailboxProvider::GmailApi, MailboxCredential::GmailApi(credential)) => {
+                check_gmail_mailbox(binding, job, &credential).await
             }
-            let credential = resolve_mailbox_credential(self.env, binding).await?;
-            if credential.provider() != binding.provider() {
-                return Err(MailboxProviderPortError::IntegrityFailure);
+            (MailboxProvider::Imap, MailboxCredential::Imap(credential)) => {
+                check_imap_mailbox(binding, &credential).await
             }
-            match (binding.provider(), credential) {
-                (MailboxProvider::GmailApi, MailboxCredential::GmailApi(credential)) => {
-                    check_gmail_mailbox(binding, job, &credential).await
-                }
-                (MailboxProvider::Imap, MailboxCredential::Imap(credential)) => {
-                    check_imap_mailbox(binding, &credential).await
-                }
-                (
-                    MailboxProvider::MicrosoftGraph,
-                    MailboxCredential::MicrosoftGraph(credential),
-                ) => {
-                    let authorization = self
-                        .graph_authorization
-                        .as_ref()
-                        .ok_or(MailboxProviderPortError::IntegrityFailure)?;
-                    let actor = self
-                        .actor
-                        .ok_or(MailboxProviderPortError::IntegrityFailure)?;
-                    check_microsoft_graph_mailbox(
-                        self.env,
-                        binding,
-                        job,
-                        &credential,
-                        authorization,
-                        actor,
-                    )
-                    .await
-                }
-                (MailboxProvider::BrowserFallback, _)
-                | (MailboxProvider::GmailApi, MailboxCredential::Imap(_))
-                | (MailboxProvider::GmailApi, MailboxCredential::MicrosoftGraph(_))
-                | (MailboxProvider::Imap, MailboxCredential::GmailApi(_))
-                | (MailboxProvider::Imap, MailboxCredential::MicrosoftGraph(_))
-                | (MailboxProvider::MicrosoftGraph, MailboxCredential::GmailApi(_))
-                | (MailboxProvider::MicrosoftGraph, MailboxCredential::Imap(_)) => {
-                    Err(MailboxProviderPortError::IntegrityFailure)
-                }
+            (MailboxProvider::MicrosoftGraph, MailboxCredential::MicrosoftGraph(credential)) => {
+                let authorization = self
+                    .graph_authorization
+                    .as_ref()
+                    .ok_or(MailboxProviderPortError::IntegrityFailure)?;
+                let actor = self
+                    .actor
+                    .ok_or(MailboxProviderPortError::IntegrityFailure)?;
+                check_microsoft_graph_mailbox(
+                    self.env,
+                    binding,
+                    job,
+                    &credential,
+                    authorization,
+                    actor,
+                )
+                .await
+            }
+            (MailboxProvider::BrowserFallback, _)
+            | (MailboxProvider::GmailApi, MailboxCredential::Imap(_))
+            | (MailboxProvider::GmailApi, MailboxCredential::MicrosoftGraph(_))
+            | (MailboxProvider::Imap, MailboxCredential::GmailApi(_))
+            | (MailboxProvider::Imap, MailboxCredential::MicrosoftGraph(_))
+            | (MailboxProvider::MicrosoftGraph, MailboxCredential::GmailApi(_))
+            | (MailboxProvider::MicrosoftGraph, MailboxCredential::Imap(_)) => {
+                Err(MailboxProviderPortError::IntegrityFailure)
             }
         }
     }

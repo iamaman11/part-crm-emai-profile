@@ -33,14 +33,21 @@ for needle in [
 
 consent = read("crates/cloudflare-adapters/src/gmail_send_capability.rs")
 require(consent, "https://www.googleapis.com/auth/gmail.send", "C5 send scope")
-require(consent, "x-profile-oauth-include-granted-scopes", "incremental consent")
+require(consent, '("oauthIncludeGrantedScopes".to_owned(), Value::Bool(true))', "incremental consent")
 require(consent, "gmail/send/oauth/start", "send consent start")
 require(consent, "gmail/send/oauth/complete", "send consent completion")
 
 credential = read("crates/cloudflare-adapters/src/gmail_send_credential.rs")
 require(credential, "gmail/send/resolve", "purpose-scoped credential resolver")
-require(credential, "x-profile-mailbox-capability", "credential capability marker")
-require(credential, '"SEND"', "send capability")
+require(credential, '("capability".to_owned(), Value::String("SEND".to_owned()))', "send capability")
+
+for request in [consent, credential]:
+    require(request, "signed_resolver_request(", "signed resolver request")
+    require(request, '"gmail_send"', "resolver purpose")
+
+contract = read("apps/mailbox-secret-resolver-worker/src/contract.rs")
+require(contract, 'exact_bool(payload, "oauthIncludeGrantedScopes", true)', "resolver consent check")
+require(contract, 'exact_string(payload, "capability", "SEND")', "resolver capability check")
 
 provider = read("crates/cloudflare-adapters/src/gmail_outbound_mail.rs")
 marker = "impl OutboundMailProviderPort"

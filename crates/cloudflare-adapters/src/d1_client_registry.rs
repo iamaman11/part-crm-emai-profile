@@ -36,7 +36,7 @@ impl ClientRegistryProjectionPort for D1ClientRegistryProjectionRepository {
     ) -> Result<Vec<ClientRegistryListItem>, ClientRegistryProjectionError> {
         let owner = owner_flag(role);
         let after_id = page.after.as_ref().map_or("", ClientId::as_str);
-        let search = literal_search_pattern(&page.search);
+        let search = literal_search_pattern(&page.search).map_err(|_| integrity_error())?;
         let fetch_limit = CLIENT_DIRECTORY_PAGE_SIZE + 1;
         let result = query!(
             &self.database,
@@ -47,6 +47,19 @@ impl ClientRegistryProjectionPort for D1ClientRegistryProjectionRepository {
             WHERE client.tenant_id = ?
               AND (? = 0 OR client.status = 'ACTIVE')
               AND (client.display_name GLOB ? OR client.client_id GLOB ?)
+              AND (? = '' OR EXISTS (
+                  WITH RECURSIVE starts(candidate, pos) AS (
+                      SELECT client.display_name, 1 UNION ALL SELECT client.client_id, 1
+                      UNION ALL
+                      SELECT candidate, pos + 1 FROM starts WHERE pos < length(candidate)
+                  )
+                  SELECT 1 FROM starts
+                  WHERE NOT EXISTS (
+                      SELECT 1 FROM json_each(?) AS letter
+                      WHERE pos + letter.key > length(candidate)
+                         OR instr(letter.value, substr(candidate, pos + letter.key, 1)) = 0
+                  )
+              ))
               AND EXISTS (
                   SELECT 1
                   FROM memberships AS membership
@@ -81,8 +94,10 @@ impl ClientRegistryProjectionPort for D1ClientRegistryProjectionRepository {
             "#,
             scope.tenant_id().as_str(),
             i32::from(page.active_only),
-            search.as_str(),
-            search.as_str(),
+            search.pattern.as_str(),
+            search.pattern.as_str(),
+            search.letters.as_str(),
+            search.letters.as_str(),
             actor_id.as_str(),
             owner,
             owner,
@@ -110,24 +125,24 @@ impl ClientRegistryProjectionPort for D1ClientRegistryProjectionRepository {
         client_id: &ClientId,
     ) -> Result<Option<ClientRegistryHistoryProjection>, ClientRegistryProjectionError> {
         let owner = owner_flag(role);
-        let contacts = self
+        let Some(contacts) = self
             .visible_contact_rows(scope, actor_id, owner, client_id)
-            .await?;
-        if contacts.is_none() {
+            .await?
+        else {
             return Ok(None);
-        }
-        let assignments = self
+        };
+        let Some(assignments) = self
             .visible_assignment_rows(scope, actor_id, owner, client_id)
-            .await?;
-        if assignments.is_none() {
+            .await?
+        else {
             return Ok(None);
-        }
-        let activity = self
+        };
+        let Some(activity) = self
             .visible_activity_rows(scope, actor_id, owner, client_id)
-            .await?;
-        if activity.is_none() {
+            .await?
+        else {
             return Ok(None);
-        }
+        };
         if !self
             .is_still_visible(scope, actor_id, owner, client_id)
             .await?
@@ -135,9 +150,9 @@ impl ClientRegistryProjectionPort for D1ClientRegistryProjectionRepository {
             return Ok(None);
         }
         Ok(Some(ClientRegistryHistoryProjection::new(
-            contacts.expect("visibility checked"),
-            assignments.expect("visibility checked"),
-            activity.expect("visibility checked"),
+            contacts,
+            assignments,
+            activity,
         )))
     }
 }
@@ -647,15 +662,15 @@ mod tests {
     };
 
     #[test]
-    fn left_join_marker_rows_map_to_empty_projection_items() {
+    fn left_join_marker_rows_map_to_empty_projection_items()
+    -> Result<(), super::ClientRegistryProjectionError> {
         assert!(
             map_contact_row(ContactRow {
                 visible_client_id: "client_01JREGISTRY".to_owned(),
                 contact_point_id: None,
                 kind: None,
                 status: None,
-            })
-            .expect("valid empty contact marker")
+            })?
             .is_none()
         );
         assert!(
@@ -666,8 +681,7 @@ mod tests {
                 assigned_at_ms: None,
                 closed_at_ms: None,
                 reason: None,
-            })
-            .expect("valid empty assignment marker")
+            })?
             .is_none()
         );
         assert!(
@@ -679,9 +693,9 @@ mod tests {
                 resource_id: None,
                 result_code: None,
                 occurred_at_ms: None,
-            })
-            .expect("valid empty activity marker")
+            })?
             .is_none()
         );
+        Ok(())
     }
 }

@@ -10,6 +10,7 @@ import type { ClientHistoryProjection, ClientProjection } from './api';
 import { ApiProblem } from '../../shared/api/openapi-runtime';
 import { ConfirmAction } from '../../shared/ui/ConfirmAction';
 import { StatusMessage } from '../../shared/ui/StatusMessage';
+import { useDisplayNameField } from '../../shared/ui/useDisplayNameField';
 import { useLogicalCommandMutation } from '../../shared/ui/useLogicalCommandMutation';
 
 function field(form: FormData, name: string): string {
@@ -91,6 +92,7 @@ export function ClientMutationPanels({
   const activeContacts = history?.contacts.filter((item) => item.status === 'ACTIVE') ?? [];
   const selectedContact = activeContacts.find((item) => item.contactPointId === selectedContactId);
   const ownerMutationDisabled = client.status !== 'ACTIVE';
+  const updateName = useDisplayNameField('client');
 
   const resetContactDraft = () => {
     setSelectedContactId(null);
@@ -172,7 +174,7 @@ export function ClientMutationPanels({
           onSubmit={(event) => {
             event.preventDefault();
             if (ownerMutationDisabled || update.isPending || update.isError) return;
-            const displayName = field(new FormData(event.currentTarget), 'displayName');
+            const displayName = updateName.read(new FormData(event.currentTarget));
             if (!displayName) return;
             update.mutate({ clientId: client.clientId, displayName, expectedClientVersion: client.version });
           }}
@@ -180,12 +182,11 @@ export function ClientMutationPanels({
           <label htmlFor="client-update-name">Display name</label>
           <input
             id="client-update-name"
-            name="displayName"
+            {...updateName.input}
             defaultValue={client.displayName}
-            maxLength={200}
-            required
             disabled={ownerMutationDisabled || update.isPending}
           />
+          {updateName.feedback}
           <button type="submit" disabled={ownerMutationDisabled || update.isPending || update.isError}>Update client</button>
         </form>
         <ConfirmAction

@@ -901,7 +901,7 @@ fn hex_encode(bytes: &[u8]) -> String {
 }
 
 fn hex_decode(value: &str) -> Result<Vec<u8>> {
-    if value.len() % 2 != 0 {
+    if !value.len().is_multiple_of(2) {
         return Err(Error::RustError("hex value length is invalid".to_owned()));
     }
     let bytes = value.as_bytes();

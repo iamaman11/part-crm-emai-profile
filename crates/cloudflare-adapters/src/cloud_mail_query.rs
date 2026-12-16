@@ -58,116 +58,106 @@ impl<'a> CloudMailboxQueryAdapter<'a> {
 }
 
 impl ClientMailProviderQueryPort for CloudMailboxQueryAdapter<'_> {
-    fn search_messages(
+    async fn search_messages(
         &self,
         scope: &TenantScope,
         binding_id: &MailboxBindingId,
         request: &SearchClientMailboxMessagesRequest,
-    ) -> impl Future<Output = Result<QueryPage<MailMessageSummary>, QueryPortError>> {
-        async move {
-            let Some(binding) = self.load_executable_binding(scope, binding_id).await? else {
-                return Ok(QueryPage::empty());
-            };
-            if binding.provider() != MailboxProvider::MicrosoftGraph
-                && !binding.provider().is_phase2e_cloud_supported()
-            {
-                return Err(dependency_unavailable());
+    ) -> Result<QueryPage<MailMessageSummary>, QueryPortError> {
+        let Some(binding) = self.load_executable_binding(scope, binding_id).await? else {
+            return Ok(QueryPage::empty());
+        };
+        if binding.provider() != MailboxProvider::MicrosoftGraph
+            && !binding.provider().is_phase2e_cloud_supported()
+        {
+            return Err(dependency_unavailable());
+        }
+        let credential = resolve_mailbox_credential(self.env, &binding)
+            .await
+            .map_err(map_secret_error)?;
+        if credential.provider() != binding.provider() {
+            return Err(integrity_failure());
+        }
+        match (binding.provider(), credential) {
+            (MailboxProvider::GmailApi, MailboxCredential::GmailApi(credential)) => {
+                search_gmail_messages(&binding, request, &credential).await
             }
-            let credential = resolve_mailbox_credential(self.env, &binding)
+            (MailboxProvider::Imap, MailboxCredential::Imap(credential)) => {
+                search_imap_messages(&binding, request, &credential).await
+            }
+            (MailboxProvider::MicrosoftGraph, MailboxCredential::MicrosoftGraph(credential)) => {
+                search_microsoft_graph_messages(
+                    self.env,
+                    &binding,
+                    request,
+                    &credential,
+                    &self.graph_authorization,
+                    self.actor,
+                    self.client_id,
+                )
                 .await
-                .map_err(map_secret_error)?;
-            if credential.provider() != binding.provider() {
-                return Err(integrity_failure());
             }
-            match (binding.provider(), credential) {
-                (MailboxProvider::GmailApi, MailboxCredential::GmailApi(credential)) => {
-                    search_gmail_messages(&binding, request, &credential).await
-                }
-                (MailboxProvider::Imap, MailboxCredential::Imap(credential)) => {
-                    search_imap_messages(&binding, request, &credential).await
-                }
-                (
-                    MailboxProvider::MicrosoftGraph,
-                    MailboxCredential::MicrosoftGraph(credential),
-                ) => {
-                    search_microsoft_graph_messages(
-                        self.env,
-                        &binding,
-                        request,
-                        &credential,
-                        &self.graph_authorization,
-                        self.actor,
-                        self.client_id,
-                    )
-                    .await
-                }
-                (MailboxProvider::BrowserFallback, _)
-                | (MailboxProvider::GmailApi, MailboxCredential::Imap(_))
-                | (MailboxProvider::GmailApi, MailboxCredential::MicrosoftGraph(_))
-                | (MailboxProvider::Imap, MailboxCredential::GmailApi(_))
-                | (MailboxProvider::Imap, MailboxCredential::MicrosoftGraph(_))
-                | (MailboxProvider::MicrosoftGraph, MailboxCredential::GmailApi(_))
-                | (MailboxProvider::MicrosoftGraph, MailboxCredential::Imap(_)) => {
-                    Err(integrity_failure())
-                }
+            (MailboxProvider::BrowserFallback, _)
+            | (MailboxProvider::GmailApi, MailboxCredential::Imap(_))
+            | (MailboxProvider::GmailApi, MailboxCredential::MicrosoftGraph(_))
+            | (MailboxProvider::Imap, MailboxCredential::GmailApi(_))
+            | (MailboxProvider::Imap, MailboxCredential::MicrosoftGraph(_))
+            | (MailboxProvider::MicrosoftGraph, MailboxCredential::GmailApi(_))
+            | (MailboxProvider::MicrosoftGraph, MailboxCredential::Imap(_)) => {
+                Err(integrity_failure())
             }
         }
     }
 
-    fn get_message(
+    async fn get_message(
         &self,
         scope: &TenantScope,
         reference: &MailboxMessageReference,
-    ) -> impl Future<Output = Result<Option<MailMessageBody>, QueryPortError>> {
-        async move {
-            let Some(binding) = self
-                .load_executable_binding(scope, reference.binding_id())
-                .await?
-            else {
-                return Ok(None);
-            };
-            if binding.provider() != MailboxProvider::MicrosoftGraph
-                && !binding.provider().is_phase2e_cloud_supported()
-            {
-                return Err(dependency_unavailable());
+    ) -> Result<Option<MailMessageBody>, QueryPortError> {
+        let Some(binding) = self
+            .load_executable_binding(scope, reference.binding_id())
+            .await?
+        else {
+            return Ok(None);
+        };
+        if binding.provider() != MailboxProvider::MicrosoftGraph
+            && !binding.provider().is_phase2e_cloud_supported()
+        {
+            return Err(dependency_unavailable());
+        }
+        let credential = resolve_mailbox_credential(self.env, &binding)
+            .await
+            .map_err(map_secret_error)?;
+        if credential.provider() != binding.provider() {
+            return Err(integrity_failure());
+        }
+        match (binding.provider(), credential) {
+            (MailboxProvider::GmailApi, MailboxCredential::GmailApi(credential)) => {
+                get_gmail_message(&binding, reference.provider_reference(), &credential).await
             }
-            let credential = resolve_mailbox_credential(self.env, &binding)
+            (MailboxProvider::Imap, MailboxCredential::Imap(credential)) => {
+                get_imap_message(&binding, reference.provider_reference(), &credential).await
+            }
+            (MailboxProvider::MicrosoftGraph, MailboxCredential::MicrosoftGraph(credential)) => {
+                get_microsoft_graph_message(
+                    self.env,
+                    &binding,
+                    reference.provider_reference(),
+                    &credential,
+                    &self.graph_authorization,
+                    self.actor,
+                    self.client_id,
+                )
                 .await
-                .map_err(map_secret_error)?;
-            if credential.provider() != binding.provider() {
-                return Err(integrity_failure());
             }
-            match (binding.provider(), credential) {
-                (MailboxProvider::GmailApi, MailboxCredential::GmailApi(credential)) => {
-                    get_gmail_message(&binding, reference.provider_reference(), &credential).await
-                }
-                (MailboxProvider::Imap, MailboxCredential::Imap(credential)) => {
-                    get_imap_message(&binding, reference.provider_reference(), &credential).await
-                }
-                (
-                    MailboxProvider::MicrosoftGraph,
-                    MailboxCredential::MicrosoftGraph(credential),
-                ) => {
-                    get_microsoft_graph_message(
-                        self.env,
-                        &binding,
-                        reference.provider_reference(),
-                        &credential,
-                        &self.graph_authorization,
-                        self.actor,
-                        self.client_id,
-                    )
-                    .await
-                }
-                (MailboxProvider::BrowserFallback, _)
-                | (MailboxProvider::GmailApi, MailboxCredential::Imap(_))
-                | (MailboxProvider::GmailApi, MailboxCredential::MicrosoftGraph(_))
-                | (MailboxProvider::Imap, MailboxCredential::GmailApi(_))
-                | (MailboxProvider::Imap, MailboxCredential::MicrosoftGraph(_))
-                | (MailboxProvider::MicrosoftGraph, MailboxCredential::GmailApi(_))
-                | (MailboxProvider::MicrosoftGraph, MailboxCredential::Imap(_)) => {
-                    Err(integrity_failure())
-                }
+            (MailboxProvider::BrowserFallback, _)
+            | (MailboxProvider::GmailApi, MailboxCredential::Imap(_))
+            | (MailboxProvider::GmailApi, MailboxCredential::MicrosoftGraph(_))
+            | (MailboxProvider::Imap, MailboxCredential::GmailApi(_))
+            | (MailboxProvider::Imap, MailboxCredential::MicrosoftGraph(_))
+            | (MailboxProvider::MicrosoftGraph, MailboxCredential::GmailApi(_))
+            | (MailboxProvider::MicrosoftGraph, MailboxCredential::Imap(_)) => {
+                Err(integrity_failure())
             }
         }
     }

@@ -5,6 +5,7 @@ import { TenantProvider } from '../../app/TenantContext';
 import { getClient, listClients } from '../../shared/api/generated/operations';
 import { assignProfile, changeGenerationActivation, deleteProfile, detachProfile, dispatchBrowserProfileDelete, dispatchBrowserProfileOpen, dispatchReadyLocalCopyEviction, getCoordinator, getGeneration, getProfile, renameProfile } from './api';
 import { ProfilesWorkspace } from './ProfilesWorkspace';
+import { createProfile } from './api';
 
 vi.mock('../../shared/api/generated/operations', async (importOriginal) => ({
   ...await importOriginal<typeof import('../../shared/api/generated/operations')>(),
@@ -58,6 +59,31 @@ describe('Profile card client relationship (#870)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     window.history.replaceState(null, '', '/profiles');
+  });
+
+  it('rejects whitespace before issuing Create and trims the corrected profile name', async () => {
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <TenantProvider loadTenantContexts={async () => ({ tenants: [{
+          tenantId: 'tenant_test', displayName: 'Test tenant', actorId: 'actor_test', role: 'TENANT_OWNER',
+        }] })}>
+          <ProfilesWorkspace onProfileSelected={vi.fn()} />
+        </TenantProvider>
+      </QueryClientProvider>,
+    );
+    const name = await screen.findByLabelText('Profile name');
+    await waitFor(() => expect((name as HTMLInputElement).disabled).toBe(false));
+    fireEvent.change(name, { target: { value: '   ' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+    expect(screen.getByRole('alert').textContent).toContain('Enter a profile name');
+    expect(createProfile).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(name);
+    fireEvent.change(name, { target: { value: '  Минск  ' } });
+    expect(screen.queryByRole('alert')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+    await waitFor(() => expect(createProfile).toHaveBeenCalledWith(
+      'tenant_test', expect.stringMatching(/^profile_/), 'Минск', expect.any(String),
+    ));
   });
 
   it('requires explicit confirmation before handing READY local eviction to the installed Bridge', async () => {

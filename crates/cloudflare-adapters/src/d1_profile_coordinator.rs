@@ -219,6 +219,6 @@ mod tests {
     fn sqlite_conversion_rejects_overflow_and_negative_values() {
         assert!(sqlite_integer_value(u64::MAX).is_err());
         assert!(sqlite_unsigned(-1).is_err());
-        assert_eq!(sqlite_unsigned(7).expect("positive value"), 7);
+        assert!(matches!(sqlite_unsigned(7), Ok(7)));
     }
 }

@@ -66,6 +66,15 @@ struct PublicKeyBindingRow {
     version: i64,
 }
 
+pub struct DevicePublicKeyBindingMutation<'a> {
+    pub pairing_digest: &'a str,
+    pub device_id: &'a DeviceId,
+    pub public_key: &'a DevicePublicKey,
+    pub expected_previous_version: Option<AggregateVersion>,
+    pub next_version: AggregateVersion,
+    pub now: UnixMillis,
+}
+
 pub struct D1DevicePublicKeyBinding {
     database: D1Database,
 }
@@ -82,13 +91,16 @@ impl D1DevicePublicKeyBinding {
     pub async fn bind_verified_pairing(
         &self,
         actor: &ActorContext,
-        pairing_digest: &str,
-        device_id: &DeviceId,
-        public_key: &DevicePublicKey,
-        expected_previous_version: Option<AggregateVersion>,
-        next_version: AggregateVersion,
-        now: UnixMillis,
+        mutation: DevicePublicKeyBindingMutation<'_>,
     ) -> Result<Vec<D1Result>> {
+        let DevicePublicKeyBindingMutation {
+            pairing_digest,
+            device_id,
+            public_key,
+            expected_previous_version,
+            next_version,
+            now,
+        } = mutation;
         if !is_canonical_sha256_hex(pairing_digest) {
             return Err(Error::RustError("pairing digest is invalid".to_owned()));
         }

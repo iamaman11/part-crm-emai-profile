@@ -82,10 +82,10 @@ fn build_reply_context(
     reply_all: bool,
 ) -> Result<GmailMessageContext, PreparationFailure> {
     let source_subject = metadata.header("Subject")?;
-    if let Some(requested) = intent.subject() {
-        if source_subject.as_deref() != Some(requested.as_str()) {
-            return Err(PreparationFailure::Rejected);
-        }
+    if let Some(requested) = intent.subject()
+        && source_subject.as_deref() != Some(requested.as_str())
+    {
+        return Err(PreparationFailure::Rejected);
     }
     let subject = source_subject
         .map(MailSubject::parse)

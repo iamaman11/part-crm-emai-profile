@@ -289,6 +289,7 @@ export function useProfileObservation({ tenantId, profile, observeSelected = fal
     return check();
   };
 
+  const recoveryRequired = !terminal && !accessLost && (ownership === 'recovery' || status === 'DIRTY_LOCAL');
   let feedback: string | null = null;
   if (activeWindow) {
     if (accessLost) feedback = 'Profile access is no longer available. Automatic checks stopped.';
@@ -309,7 +310,7 @@ export function useProfileObservation({ tenantId, profile, observeSelected = fal
     } else feedback = 'Waiting for a profile update.';
   }
   else if (query.error) feedback = 'Status check failed. The last known state is retained; check your connection and try again.';
-  else if (!terminal && !accessLost && (ownership === 'recovery' || status === 'DIRTY_LOCAL')) {
+  else if (recoveryRequired) {
     feedback = 'Cloud save is unconfirmed. Use Save status on this computer to check for pending changes or retry.';
   }
 
@@ -334,6 +335,7 @@ export function useProfileObservation({ tenantId, profile, observeSelected = fal
     problem: query.error ? 'Status unavailable' : null,
     polling,
     cloudCopyUpdated: hasNewPointer,
+    recoveryRequired,
     saveObservationComplete: settled,
     observing: activeWindow !== null && !terminal,
     requiresDiagnostics: query.error !== null || (activeWindow !== null && (paused || accessLost)),

@@ -60,6 +60,7 @@ pub(crate) struct ContactKeyLifecycleMetadata {
     retained_lookup_versions: Vec<u32>,
 }
 
+#[cfg(any(test, target_arch = "wasm32"))]
 impl ContactKeyLifecycleMetadata {
     pub(crate) fn new(
         active_encryption_version: u32,
@@ -427,6 +428,7 @@ fn verify_active_replacement_versions(
     }
 }
 
+#[cfg(any(test, target_arch = "wasm32"))]
 fn valid_retained_versions(versions: &[u32], active_version: u32) -> bool {
     !versions.is_empty()
         && versions.contains(&active_version)
@@ -599,7 +601,7 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_surfaces_missing_retained_key_versions_fail_closed() {
+    fn snapshot_surfaces_missing_retained_key_versions_fail_closed() -> Result<(), &'static str> {
         let statuses = merge_dependency_counts(
             2,
             &[1, 2],
@@ -614,14 +616,15 @@ mod tests {
                 },
             ],
         )
-        .expect("synthetic dependency rows should be valid");
+        .map_err(|_| "synthetic dependency rows should be valid")?;
         let unknown = statuses
             .iter()
             .find(|status| status.version == 3)
-            .expect("unknown stored version must be surfaced");
+            .ok_or("unknown stored version must be surfaced")?;
         assert!(!unknown.retained);
         assert_eq!(unknown.physical_rows, 2);
         assert!(!unknown.can_retire());
+        Ok(())
     }
 
     #[test]
@@ -678,7 +681,7 @@ mod tests {
     fn replacement_versions_must_match_explicit_active_pair()
     -> Result<(), Box<dyn std::error::Error>> {
         let metadata = ContactKeyLifecycleMetadata::new(2, 3, vec![1, 2], vec![2, 3])
-            .expect("metadata fixture should be valid");
+            .map_err(|_| "metadata fixture should be valid")?;
         let active_encryption = EncryptionKeyVersion::new(2)?;
         let old_encryption = EncryptionKeyVersion::new(1)?;
         let active_lookup = LookupKeyVersion::new(3)?;
@@ -772,7 +775,7 @@ mod tests {
             .derive_lookup_candidates(&tenant, &hmac_input)?
             .into_iter()
             .find(|candidate| candidate.key_version().value() == 1)
-            .expect("retained old lookup version must remain readable during reconciliation");
+            .ok_or("retained old lookup version must remain readable during reconciliation")?;
         assert_eq!(retained_old_lookup.bytes(), old_lookup.bytes());
 
         let replacement_encrypted = block_on(rotated.encrypt_contact_display(
@@ -799,17 +802,18 @@ mod tests {
     }
 
     #[test]
-    fn lifecycle_sql_contract_counts_archived_rows_and_cas_fails_closed() {
+    fn lifecycle_sql_contract_counts_archived_rows_and_cas_fails_closed() -> Result<(), &'static str>
+    {
         let source = include_str!("contact_key_lifecycle.rs");
         let (_, after_encryption) = source
             .split_once("let encryption_rows = query!(")
-            .expect("encryption status query must exist");
+            .ok_or("encryption status query must exist")?;
         let (encryption_query, after_encryption) = after_encryption
             .split_once("let lookup_rows = query!(")
-            .expect("lookup status query must follow encryption status query");
+            .ok_or("lookup status query must follow encryption status query")?;
         let (lookup_query, _) = after_encryption
             .split_once("Ok(ContactKeyLifecycleSnapshot")
-            .expect("status snapshot construction must follow lookup status query");
+            .ok_or("status snapshot construction must follow lookup status query")?;
         assert!(encryption_query.contains("FROM client_contact_points"));
         assert!(lookup_query.contains("FROM client_contact_points"));
         assert!(!encryption_query.contains("WHERE"));
@@ -819,20 +823,20 @@ mod tests {
 
         let (_, reconciliation_select) = source
             .split_once("let rows = query!(")
-            .expect("bounded reconciliation query must exist");
+            .ok_or("bounded reconciliation query must exist")?;
         let (reconciliation_select, _) = reconciliation_select
             .split_once(".map_err(|_| ContactKeyLifecycleError::StorageUnavailable)?")
-            .expect("reconciliation query error mapping must exist");
+            .ok_or("reconciliation query error mapping must exist")?;
         assert!(reconciliation_select.contains("LIMIT ?"));
         assert!(reconciliation_select.contains("encryption_key_version <> ?"));
         assert!(reconciliation_select.contains("lookup_key_version <> ?"));
 
         let (_, cas_update) = source
             .split_once("UPDATE client_contact_points")
-            .expect("CAS reconciliation update must exist");
+            .ok_or("CAS reconciliation update must exist")?;
         let (cas_update, _) = cas_update
             .split_once(".map_err(|_| ContactKeyLifecycleError::StorageUnavailable)?")
-            .expect("CAS update error mapping must exist");
+            .ok_or("CAS update error mapping must exist")?;
         for required in [
             "encryption_key_version = ?",
             "lookup_key_version = ?",
@@ -848,5 +852,6 @@ mod tests {
         assert!(!cas_update.contains("status ="));
         assert!(source.contains("if changes != 1"));
         assert!(source.contains("ContactKeyLifecycleError::ConcurrentMutation"));
+        Ok(())
     }
 }

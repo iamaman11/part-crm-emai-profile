@@ -101,7 +101,7 @@ fn c4_outbound_mail_boundaries_are_permanent_and_retry_safe() {
 }
 
 #[test]
-fn c5_gmail_send_boundaries_are_provider_local_and_retry_safe() {
+fn c5_gmail_send_boundaries_are_provider_local_and_retry_safe() -> Result<(), &'static str> {
     let c2 = include_str!("gmail_oauth_provisioning.rs");
     has(c2, "https://www.googleapis.com/auth/gmail.readonly");
     lacks(c2, "https://www.googleapis.com/auth/gmail.send");
@@ -134,16 +134,22 @@ fn c5_gmail_send_boundaries_are_provider_local_and_retry_safe() {
     let send_impl = provider
         .split_once("impl OutboundMailProviderPort")
         .map(|(_, body)| body)
-        .expect("missing provider implementation");
+        .ok_or("missing provider implementation")?;
     let positions = [
-        send_impl.find("find_binding"),
-        send_impl.find("resolve_gmail_send_credential"),
-        send_impl.find("resolve_message_context"),
-        send_impl.find("render_mime"),
-        send_impl.find("send_gmail_message"),
+        send_impl
+            .find("find_binding")
+            .ok_or("missing find_binding")?,
+        send_impl
+            .find("resolve_gmail_send_credential")
+            .ok_or("missing resolve_gmail_send_credential")?,
+        send_impl
+            .find("resolve_message_context")
+            .ok_or("missing resolve_message_context")?,
+        send_impl.find("render_mime").ok_or("missing render_mime")?,
+        send_impl
+            .find("send_gmail_message")
+            .ok_or("missing send_gmail_message")?,
     ];
-    assert!(positions.iter().all(Option::is_some));
-    let positions = positions.map(Option::unwrap);
     assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
     has(provider, "408 | 425 | 500..=599 => SendStatus::Ambiguous");
     has(provider, "429 => SendStatus::RetryableNotSent");
@@ -177,4 +183,5 @@ fn c5_gmail_send_boundaries_are_provider_local_and_retry_safe() {
             lacks(text, needle);
         }
     }
+    Ok(())
 }

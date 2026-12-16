@@ -13,6 +13,7 @@ import {
 } from '../profiles';
 import { ConfirmAction } from '../../shared/ui/ConfirmAction';
 import { StatusMessage } from '../../shared/ui/StatusMessage';
+import { useDisplayNameField } from '../../shared/ui/useDisplayNameField';
 import { useLogicalCommandMutation } from '../../shared/ui/useLogicalCommandMutation';
 import { getClient, listClientProfiles, type ClientProjection } from './api';
 import { StatusBadge } from '../../shared/ui/StatusBadge';
@@ -95,6 +96,7 @@ export function ClientProfilesPanel({
   const search = attachSearch.trim();
   const searchTooLong = new TextEncoder().encode(search).byteLength > 160;
   const createForm = useRef<HTMLFormElement>(null);
+  const createName = useDisplayNameField('profile');
   const missingActor = !actorId || !tenantId;
   const inactiveClient = clientStatus !== 'ACTIVE';
   const relationshipUnavailable = missingActor || inactiveClient;
@@ -232,8 +234,9 @@ export function ClientProfilesPanel({
           className="stack-form"
           onSubmit={(event: FormEvent<HTMLFormElement>) => {
             event.preventDefault();
-            const name = field(new FormData(event.currentTarget), 'displayName');
-            if (!name || relationshipUnavailable || createForClient.isPending || createForClient.isError) return;
+            if (relationshipUnavailable || createForClient.isPending || createForClient.isError) return;
+            const name = createName.read(new FormData(event.currentTarget));
+            if (!name) return;
             createForClient.mutate({
               tenantId,
               clientId,
@@ -243,7 +246,13 @@ export function ClientProfilesPanel({
           }}
         >
           <label htmlFor={`client-profile-create-name-${clientId}`}>Profile name</label>
-          <input id={`client-profile-create-name-${clientId}`} name="displayName" required minLength={1} maxLength={80} placeholder="For example, Sales mailbox" disabled={relationshipUnavailable || createForClient.isPending || createForClient.isError} />
+          <input id={`client-profile-create-name-${clientId}`} {...createName.input}
+            onChange={() => {
+              createName.clear();
+              if (createForClient.isSuccess) createForClient.reset();
+            }}
+            placeholder="For example, Sales mailbox" disabled={relationshipUnavailable || createForClient.isPending || createForClient.isError} />
+          {createName.feedback}
           <button type="submit" disabled={relationshipUnavailable || createForClient.isPending || createForClient.isError}>{createForClient.isPending ? 'Creating…' : 'Create profile'}</button>
         </form>
         {createForClient.data && !createForClient.error && (

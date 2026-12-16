@@ -184,7 +184,6 @@ impl D1ClientPersistenceRepository {
         let actor_id = actor.actor_id().as_str();
         let client_id = write.client().client_id().as_str();
         let now = sqlite_integer(evidence.now())?;
-        let expires_at = sqlite_integer(evidence.idempotency_expires_at())?;
         let expected_version = sqlite_version(write.expected_version())?;
         let aggregate_version = sqlite_version(write.client().version())?;
 
@@ -209,7 +208,6 @@ impl D1ClientPersistenceRepository {
                 client_id,
                 evidence,
                 now,
-                expires_at,
             )?,
             audit_statement(
                 &self.database,
@@ -255,7 +253,6 @@ impl D1ClientPersistenceRepository {
         let client_id = write.client_id().as_str();
         let contact_point_id = protected.contact_point_id().as_str();
         let now = sqlite_integer(evidence.now())?;
-        let expires_at = sqlite_integer(evidence.idempotency_expires_at())?;
         let expected_version = sqlite_version(write.expected_client_version())?;
         let aggregate_version = sqlite_next_version(write.expected_client_version())?;
         let encryption_key_version = i64::from(encrypted.key_version().value());
@@ -303,7 +300,6 @@ impl D1ClientPersistenceRepository {
                 contact_point_id,
                 evidence,
                 now,
-                expires_at,
             )?,
             audit_statement(
                 &self.database,
@@ -346,7 +342,6 @@ impl D1ClientPersistenceRepository {
         let client_id = write.client_id().as_str();
         let contact_point_id = write.contact_point_id().as_str();
         let now = sqlite_integer(evidence.now())?;
-        let expires_at = sqlite_integer(evidence.idempotency_expires_at())?;
         let expected_version = sqlite_version(write.expected_client_version())?;
         let aggregate_version = sqlite_next_version(write.expected_client_version())?;
 
@@ -381,7 +376,6 @@ impl D1ClientPersistenceRepository {
                 contact_point_id,
                 evidence,
                 now,
-                expires_at,
             )?,
             audit_statement(
                 &self.database,
@@ -565,8 +559,8 @@ fn idempotency_statement(
     result_reference: &str,
     evidence: &CommandExecutionEvidence,
     now: i64,
-    expires_at: i64,
 ) -> WorkerResult<worker::d1::D1PreparedStatement> {
+    let expires_at = sqlite_integer(evidence.idempotency_expires_at())?;
     query!(
         database,
         IDEMPOTENCY_CREATE,

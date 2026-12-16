@@ -4,6 +4,7 @@ import { useCapabilities } from '../../app/CapabilityContext';
 import { useTenant } from '../../app/TenantContext';
 import { createClient, getClient, getClientHistory, listClients, type ClientListProjection } from './api';
 import { StatusMessage } from '../../shared/ui/StatusMessage';
+import { useDisplayNameField } from '../../shared/ui/useDisplayNameField';
 import { ClientGrantPanel } from './ClientGrantPanel';
 import { ClientHistoryPanel } from './ClientHistoryPanel';
 import { ClientMailPanel } from './ClientMailPanel';
@@ -30,12 +31,11 @@ export function ClientsWorkspace({
   const queryClient = useQueryClient();
   const createDetails = useRef<HTMLDetailsElement>(null);
   const createForm = useRef<HTMLFormElement>(null);
-  const createName = useRef<HTMLInputElement>(null);
+  const createName = useDisplayNameField('client');
   const createOrigin = useRef<HTMLButtonElement | null>(null);
   const createSubmitting = useRef<{ tenantId: string; clientId: string } | null>(null);
   const selectedTenant = useRef(tenantId);
   selectedTenant.current = tenantId;
-  const [nameError, setNameError] = useState<string | null>(null);
   const requireTenant = tenantId.length > 0;
 
   const openCreate = (origin: HTMLButtonElement | null) => {
@@ -43,7 +43,7 @@ export function ClientsWorkspace({
     if (!createDetails.current) return;
     createDetails.current.open = true;
     createDetails.current.scrollIntoView?.({ block: 'nearest' });
-    createName.current?.focus();
+    createName.input.ref.current?.focus();
   };
 
   const [search, setSearch] = useState('');
@@ -77,7 +77,7 @@ export function ClientsWorkspace({
         if (selectedTenant.current !== input.tenantId) return;
         if (createDetails.current) createDetails.current.open = false;
         createForm.current?.reset();
-        setNameError(null);
+        createName.clear();
         if (receipt?.resourceId) onClientSelected(receipt.resourceId);
       },
       onError: (_error, input) => {
@@ -98,7 +98,7 @@ export function ClientsWorkspace({
     createForm.current?.reset();
     if (createDetails.current) createDetails.current.open = false;
     createOrigin.current = null;
-    setNameError(null);
+    createName.clear();
     const openFromUrl = () => {
       if (globalThis.location.hash === '#create-client') openCreate(null);
     };
@@ -110,7 +110,7 @@ export function ClientsWorkspace({
   const cancelCreate = () => {
     if (create.isPending || create.isError) return;
     createForm.current?.reset();
-    setNameError(null);
+    createName.clear();
     if (createDetails.current) createDetails.current.open = false;
     createOrigin.current?.focus();
   };
@@ -209,20 +209,10 @@ export function ClientsWorkspace({
           event.preventDefault();
           if (createSubmitting.current?.tenantId === tenantId || create.isPending || create.isError || !requireTenant) return;
           const data = new FormData(event.currentTarget);
-          const displayName = field(data, 'displayName');
-          if (!displayName) {
-            setNameError('Enter a client name. Spaces alone are not a name.');
-            createName.current?.focus();
-            return;
-          }
-          if (new TextEncoder().encode(displayName).byteLength > 200) {
-            setNameError('Client name is too long. Shorten it to 200 UTF-8 bytes or fewer.');
-            createName.current?.focus();
-            return;
-          }
+          const displayName = createName.read(data);
+          if (!displayName) return;
           const kind = field(data, 'kind');
           if (kind !== 'PERSON' && kind !== 'ORGANIZATION') return;
-          setNameError(null);
           const clientId = `client_${globalThis.crypto.randomUUID().replaceAll('-', '')}`;
           createSubmitting.current = { tenantId, clientId };
           create.mutate({
@@ -233,8 +223,8 @@ export function ClientsWorkspace({
           });
         }}>
           <label htmlFor="client-name">Client name</label>
-          <input id="client-name" ref={createName} name="displayName" maxLength={200} required aria-invalid={Boolean(nameError)} aria-describedby={nameError ? 'client-name-error' : undefined} onChange={() => setNameError(null)} disabled={!requireTenant || create.isPending || create.isError} placeholder="Name or organization" />
-          {nameError && <p id="client-name-error" role="alert">{nameError}</p>}
+          <input id="client-name" {...createName.input} disabled={!requireTenant || create.isPending || create.isError} placeholder="Name or organization" />
+          {createName.feedback}
           <label htmlFor="client-kind">Type</label>
           <select id="client-kind" name="kind" defaultValue="PERSON" disabled={!requireTenant || create.isPending || create.isError}>
             <option value="PERSON">Person</option><option value="ORGANIZATION">Organization</option>

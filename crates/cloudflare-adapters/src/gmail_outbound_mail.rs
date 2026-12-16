@@ -135,10 +135,7 @@ async fn send_gmail_message(
         SendStatus::Ambiguous => return Ok(OutboundMailProviderOutcome::Ambiguous),
     }
     let response_too_large =
-        match response_content_length_exceeds(&response, MAX_SEND_RESPONSE_BYTES) {
-            Ok(value) => value,
-            Err(()) => true,
-        };
+        response_content_length_exceeds(&response, MAX_SEND_RESPONSE_BYTES).unwrap_or(true);
     if response_too_large {
         return Ok(OutboundMailProviderOutcome::Ambiguous);
     }

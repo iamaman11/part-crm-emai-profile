@@ -292,15 +292,14 @@ impl StoredCoordinatorDocument {
             device_id,
             ..
         } = &envelope.command
-        {
-            if !self.last_claim_matches(
+            && !self.last_claim_matches(
                 &ActorId::parse(actor_id.clone())?,
                 &DeviceId::parse(device_id.clone())?,
-            ) {
-                return Err(CoordinatorAdapterError::Domain(
-                    CoordinatorError::StaleWriter,
-                ));
-            }
+            )
+        {
+            return Err(CoordinatorAdapterError::Domain(
+                CoordinatorError::StaleWriter,
+            ));
         }
         let previous_sequence = state.last_sequence();
         let decision = state.apply(envelope.to_domain()?)?;
@@ -1208,11 +1207,7 @@ mod tests {
         );
         assert_eq!(document.projection()?.sequence, 4);
         assert_eq!(
-            document
-                .projection()?
-                .pending_launch_intent_id
-                .as_ref()
-                .map(|v| v.as_str()),
+            document.projection()?.pending_launch_intent_id.as_deref(),
             Some("intent_new_01JADAPTER")
         );
         // Only original actor/device can claim the one pending launch. The

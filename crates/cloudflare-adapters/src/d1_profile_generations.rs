@@ -686,12 +686,12 @@ mod tests {
 
     #[test]
     fn storage_boundaries_fail_closed() {
-        assert_eq!(
-            parse_status("VERIFIED").expect("verified status"),
-            GenerationStatus::Verified
-        );
+        assert!(matches!(
+            parse_status("VERIFIED"),
+            Ok(GenerationStatus::Verified)
+        ));
         assert!(parse_status("UNKNOWN").is_err());
-        assert_eq!(positive_version(1).expect("positive version"), 1);
+        assert!(matches!(positive_version(1), Ok(1)));
         assert!(positive_version(0).is_err());
         assert!(positive_version(-1).is_err());
         assert!(validate_object_key("profiles/v1/generation.enc").is_ok());
