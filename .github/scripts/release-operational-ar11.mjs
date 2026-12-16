@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 
 const ROOT = process.cwd();
 const BUILD = '.github/workflows/release-set-build.yml';
@@ -1479,6 +1480,74 @@ function selfTest(files) {
     for (const [label, candidate] of rejected) {
       if (runBinder(candidate).status === 0) throw new Error('unsafe ' + label + ' standing READY fixture passed');
     }
+
+    // Exercise the real second-stage shell gate and its fail-closed diagnostics.
+    const readyStep = stepBlock(promoteJob, 'Verify exact downloaded READY_TO_MUTATE evidence');
+    const shell = readyStep.split('        run: |\n')[1]?.split('\n')
+      .map(line => line.slice(10)).join('\n')
+      .replace('${{ steps.intent.outputs.intent_digest }}', 'a'.repeat(64));
+    if (!shell) throw new Error('READY verification shell missing');
+    const readyRoot = path.join(fixtureRoot, 'ready');
+    mkdirSync(readyRoot);
+    const digest = value => createHash('sha256').update(value).digest('hex');
+    const preflight = JSON.stringify({ schema_version: 2, command: 'promotion.preflight',
+      ready: true, recovery_strategy: 'CURRENT_FORWARD_ONLY' });
+    const plan = JSON.stringify({ command: 'promotion.plan' });
+    const releaseVerify = JSON.stringify({ command: 'release.verify' });
+    const filesByName = {
+      'release-set.json': '{}', 'accepted-source-evidence.json': '{}',
+      'compatibility-evidence.json': '{}', 'pre-snapshot.json': '{}',
+      'd1-names-after.json': '[]', 'promotion-preflight.json': preflight,
+      'promotion-plan.json': plan, 'release-verify.json': releaseVerify,
+    };
+    const envelope = { ...ready, admission_mode: 'DIRECT', worker_exists: true,
+      secret_bindings_verified: true, provider_observation: {
+        method: 'INDEPENDENT_LIVE_READBACK', worker_identity_stable: true, d1_ledger_stable: true },
+      recovery_strategy: 'CURRENT_FORWARD_ONLY', promotion_id: 'a'.repeat(64),
+      promotion_preflight_sha256: digest(preflight), promotion_plan_sha256: digest(plan),
+      release_verify_sha256: digest(releaseVerify) };
+    const runMetadata = { id: readyRunId, run_attempt: readyAttempt, event: 'workflow_run',
+      status: 'in_progress', head_branch: 'main', head_sha: mainSha,
+      path: '.github/workflows/release-set-promotion.yml' };
+    const runReady = ({ metadata = runMetadata, candidate = envelope, sidecars = filesByName,
+      expectedDigest = digest(JSON.stringify(candidate)) } = {}) => {
+      for (const name of Object.keys(filesByName)) rmSync(path.join(readyRoot, name), { force: true });
+      for (const [name, content] of Object.entries(sidecars)) writeFileSync(path.join(readyRoot, name), content);
+      writeFileSync(path.join(readyRoot, 'ready-to-mutate.json'), JSON.stringify(candidate));
+      const output = path.join(fixtureRoot, 'github-output');
+      writeFileSync(output, '');
+      const result = spawnSync('bash', ['-c', 'gh() { printf "%s\\n" "$RUN_METADATA_JSON"; }\n' + shell], {
+        encoding: 'utf8', env: { ...process.env, RUN_METADATA_JSON: JSON.stringify(metadata),
+          RUNNER_TEMP: fixtureRoot, GITHUB_REPOSITORY: 'owner/repo', READY_RUN_ID: String(readyRunId),
+          GITHUB_RUN_ID: String(readyRunId), GITHUB_RUN_ATTEMPT: String(readyAttempt),
+          GITHUB_EVENT_NAME: 'workflow_run', MAIN_SHA: mainSha, RELEASE_SET_ID: releaseId,
+          EXPECTED_CURRENT: currentId, TARGET_PROFILE: ready.target_capability_profile_id,
+          EXPECTED_CURRENT_PROFILE: ready.expected_current_capability_profile_id,
+          READY_ARTIFACT_NAME: readyArtifact, READY_EVIDENCE_SHA256: expectedDigest,
+          GITHUB_OUTPUT: output, GITHUB_ENV: path.join(fixtureRoot, 'github-env') },
+      });
+      return { ...result, output: readFileSync(output, 'utf8') };
+    };
+    const acceptedReady = runReady();
+    if (acceptedReady.status !== 0 || !acceptedReady.output.includes('promotion_id=')) {
+      throw new Error('valid exact READY shell fixture failed: ' + acceptedReady.stderr);
+    }
+    const missingSidecar = { ...filesByName };
+    delete missingSidecar['d1-names-after.json'];
+    for (const [label, options] of [
+      ['RUN_IDENTITY', { metadata: { ...runMetadata, status: 'completed' } }],
+      ['RUN_IDENTITY', { metadata: { ...runMetadata, run_attempt: readyAttempt + 1 } }],
+      ['SIDECAR_FILE:d1-names-after.json', { sidecars: missingSidecar }],
+      ['PLAN_DIGEST', { sidecars: { ...filesByName, 'promotion-plan.json': '{}' } }],
+      ['READY_DIGEST', { expectedDigest: 'f'.repeat(64) }],
+      ['READY_CONTRACT', { candidate: { ...envelope, provider_mutation: true } }],
+    ]) {
+      const result = runReady(options);
+      if (result.status === 0 || !result.stderr.includes('check=' + label + ' ') || result.output !== '') {
+        throw new Error('READY shell did not reject/localize ' + label + ': ' + result.stderr);
+      }
+    }
+
   } finally {
     rmSync(fixtureRoot, { recursive: true, force: true });
   }
