@@ -171,7 +171,7 @@ export function ClientsWorkspace({
       {selectedClient && (
         <>
           <ClientProfilesPanel
-            key={`${tenantId}:${selectedClient.clientId}`}
+            key={`profiles:${tenantId}:${selectedClient.clientId}`}
             tenantId={tenantId}
             actorId={actorId}
             clientId={selectedClient.clientId}
@@ -179,7 +179,7 @@ export function ClientsWorkspace({
             onMutated={refreshSelected}
           />
           <ClientMutationPanels
-            key={`${tenantId}:${selectedClient.clientId}`}
+            key={`mutations:${tenantId}:${selectedClient.clientId}`}
             tenantId={tenantId}
             client={selectedClient}
             {...(history.data ? { history: history.data } : {})}

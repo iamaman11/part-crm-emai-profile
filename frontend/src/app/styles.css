@@ -118,6 +118,7 @@ tbody tr:hover { background: var(--subtle); }
 .client-registry-list + .muted { margin-bottom: 0; }
 .client-contact-list { list-style: none; display: grid; gap: .45rem; padding: 0; }
 .client-contact-list li { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; min-width: 0; padding: .6rem; border: 1px solid var(--line); border-radius: .65rem; }
+.client-overview h2, .client-history { overflow-wrap: anywhere; }
 .client-overview .projection { margin-top: .65rem; }
 .client-create-panel > summary { font-weight: 700; font-size: 1rem; cursor: pointer; }
 .client-create-panel[open] > summary { margin-bottom: .85rem; }
