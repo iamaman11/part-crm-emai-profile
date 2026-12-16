@@ -66,7 +66,7 @@ function idleObservation(profile: Parameters<typeof useProfileObservation>[0]['p
     statusLabel: profile.status === 'DRAFT' ? 'Draft' : 'Ready',
     cloudCopyLabel: profile.activeGenerationId ? 'Cloud copy available' : 'Cloud copy not confirmed',
     lastCheckedAt: null, feedback: null, checking: false, problem: null,
-    polling: false, cloudCopyUpdated: false, saveObservationComplete: false,
+    polling: false, cloudCopyUpdated: false, recoveryRequired: false, saveObservationComplete: false,
     ownershipLabel: null, activeDeviceId: null, nativeActivity: null, observing: false, requiresDiagnostics: false,
   } as ReturnType<typeof useProfileObservation>;
 }
@@ -344,6 +344,17 @@ describe('ClientProfilesPanel relationship and native Open navigation', () => {
     expect(mockedAssignProfile).not.toHaveBeenCalled();
     expect(mockedGetProfile).toHaveBeenCalledExactlyOnceWith(tenantId, created[1]);
     await waitFor(() => expect(onMutated).toHaveBeenCalledTimes(1));
+    const name = screen.getByLabelText('Profile name');
+    expect((name as HTMLInputElement).value).toBe('');
+    fireEvent.change(name, { target: { value: '   ' } });
+    expect((name as HTMLInputElement).value).toBe('   ');
+    expect(screen.queryByText(/Profile created and linked/)).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'Create profile' }));
+    expect(screen.getByRole('alert').textContent).toContain('Enter a profile name');
+    expect(document.activeElement).toBe(name);
+    expect(mockedCreateProfile).toHaveBeenCalledTimes(1);
+    await user.type(name, 'Минск');
+    expect(screen.queryByRole('alert')).toBeNull();
   });
 
   it('retains one generated ID and one idempotency key if the atomic create ACK is lost', async () => {

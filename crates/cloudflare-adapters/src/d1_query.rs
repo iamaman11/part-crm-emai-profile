@@ -146,6 +146,7 @@ impl ProfileReadModelPort for D1QueryRepository {
     ) -> Result<QueryPage<ProfileReadProjection>, QueryPortError> {
         let (after_deleted, after_created_at_ms, after_profile_id) =
             profile_directory_cursor(page, filter)?;
+        let search = literal_search_pattern(filter.search()).map_err(|_| integrity_error())?;
         let fetch_limit = fetch_limit(page);
         let result = query!(
             &self.database,
@@ -202,6 +203,19 @@ impl ProfileReadModelPort for D1QueryRepository {
                   )
               )
               AND profile.display_name GLOB ?
+              AND (? = '' OR EXISTS (
+                  WITH RECURSIVE starts(candidate, pos) AS (
+                      SELECT profile.display_name, 1
+                      UNION ALL
+                      SELECT candidate, pos + 1 FROM starts WHERE pos < length(candidate)
+                  )
+                  SELECT 1 FROM starts
+                  WHERE NOT EXISTS (
+                      SELECT 1 FROM json_each(?) AS letter
+                      WHERE pos + letter.key > length(candidate)
+                         OR instr(letter.value, substr(candidate, pos + letter.key, 1)) = 0
+                  )
+              ))
               AND (
                   ? = 'ALL'
                   OR (? = 'ACTIVE' AND profile.status <> 'DELETED')
@@ -239,7 +253,9 @@ impl ProfileReadModelPort for D1QueryRepository {
             after_created_at_ms,
             after_created_at_ms,
             after_profile_id.as_str(),
-            literal_search_pattern(filter.search()),
+            search.pattern.as_str(),
+            search.letters.as_str(),
+            search.letters.as_str(),
             filter.status().as_str(),
             filter.status().as_str(),
             filter.status().as_str(),
