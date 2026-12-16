@@ -271,13 +271,14 @@ mod tests {
 
     #[test]
     fn projection_versions_are_strictly_positive() {
-        assert_eq!(positive_version(1).expect("one is valid"), 1);
+        assert!(matches!(positive_version(1), Ok(1)));
         assert!(positive_version(0).is_err());
         assert!(positive_version(-1).is_err());
     }
 
     #[test]
-    fn visible_profile_carries_only_the_authoritative_active_pointer() {
+    fn visible_profile_carries_only_the_authoritative_active_pointer()
+    -> Result<(), ProfileProjectionQueryError> {
         let row = || ProfileProjectionRow {
             profile_id: "profile_01JPROFILEVIEW".to_owned(),
             display_name: "Visible profile".to_owned(),
@@ -287,7 +288,7 @@ mod tests {
             metadata_version: 2,
             linked_client_id: None,
         };
-        let ready = profile_projection(row()).expect("typed active generation");
+        let ready = profile_projection(row())?;
         assert_eq!(
             ready.active_generation_id().map(|value| value.as_str()),
             Some("generation_01JPROFILEVIEW")
@@ -297,8 +298,7 @@ mod tests {
             active_generation_id: None,
             status: "DRAFT".to_owned(),
             ..row()
-        })
-        .expect("nullable pointer is not invented");
+        })?;
         assert!(draft.active_generation_id().is_none());
 
         assert!(matches!(
@@ -322,5 +322,6 @@ mod tests {
             }),
             Err(ProfileProjectionQueryError::IntegrityFailure)
         ));
+        Ok(())
     }
 }

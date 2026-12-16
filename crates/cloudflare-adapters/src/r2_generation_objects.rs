@@ -344,12 +344,13 @@ mod tests {
     }
 
     #[test]
-    fn descriptor_checksum_hex_decodes_exactly() {
+    fn descriptor_checksum_hex_decodes_exactly() -> Result<(), &'static str> {
         let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let decoded = decode_sha256_hex(digest).expect("valid digest");
+        let decoded = decode_sha256_hex(digest).ok_or("valid digest")?;
         assert_eq!(decoded[0], 0x01);
         assert_eq!(decoded[1], 0x23);
         assert_eq!(decoded[31], 0xef);
         assert!(decode_sha256_hex(&"A".repeat(64)).is_none());
+        Ok(())
     }
 }

@@ -323,7 +323,7 @@ fn decode_base64url(value: &str, maximum_bytes: usize) -> Result<Vec<u8>, QueryP
     if unpadded.len() % 4 == 1 || unpadded.contains('=') {
         return Err(integrity_failure());
     }
-    if padding > 0 && value.len() % 4 != 0 {
+    if padding > 0 && !value.len().is_multiple_of(4) {
         return Err(integrity_failure());
     }
     let maximum_decoded = unpadded

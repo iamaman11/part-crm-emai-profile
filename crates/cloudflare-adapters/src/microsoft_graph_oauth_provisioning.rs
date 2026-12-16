@@ -341,15 +341,15 @@ mod tests {
         assert!(map_status(200, StartStatus::Callback).is_ok());
         assert_eq!(
             map_status(409, StartStatus::Callback)
-                .expect_err("callback replay must fail")
-                .class(),
-            MicrosoftGraphOAuthProvisioningErrorClass::ReplayRejected
+                .err()
+                .map(|error| error.class()),
+            Some(MicrosoftGraphOAuthProvisioningErrorClass::ReplayRejected)
         );
         assert_eq!(
             map_status(410, StartStatus::Callback)
-                .expect_err("expired callback must fail")
-                .class(),
-            MicrosoftGraphOAuthProvisioningErrorClass::Expired
+                .err()
+                .map(|error| error.class()),
+            Some(MicrosoftGraphOAuthProvisioningErrorClass::Expired)
         );
     }
 
@@ -357,9 +357,9 @@ mod tests {
     fn start_conflict_is_not_misreported_as_callback_replay() {
         assert_eq!(
             map_status(409, StartStatus::Start)
-                .expect_err("start conflict must fail")
-                .class(),
-            MicrosoftGraphOAuthProvisioningErrorClass::Conflict
+                .err()
+                .map(|error| error.class()),
+            Some(MicrosoftGraphOAuthProvisioningErrorClass::Conflict)
         );
     }
 }

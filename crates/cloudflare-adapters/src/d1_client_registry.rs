@@ -125,24 +125,24 @@ impl ClientRegistryProjectionPort for D1ClientRegistryProjectionRepository {
         client_id: &ClientId,
     ) -> Result<Option<ClientRegistryHistoryProjection>, ClientRegistryProjectionError> {
         let owner = owner_flag(role);
-        let contacts = self
+        let Some(contacts) = self
             .visible_contact_rows(scope, actor_id, owner, client_id)
-            .await?;
-        if contacts.is_none() {
+            .await?
+        else {
             return Ok(None);
-        }
-        let assignments = self
+        };
+        let Some(assignments) = self
             .visible_assignment_rows(scope, actor_id, owner, client_id)
-            .await?;
-        if assignments.is_none() {
+            .await?
+        else {
             return Ok(None);
-        }
-        let activity = self
+        };
+        let Some(activity) = self
             .visible_activity_rows(scope, actor_id, owner, client_id)
-            .await?;
-        if activity.is_none() {
+            .await?
+        else {
             return Ok(None);
-        }
+        };
         if !self
             .is_still_visible(scope, actor_id, owner, client_id)
             .await?
@@ -150,9 +150,9 @@ impl ClientRegistryProjectionPort for D1ClientRegistryProjectionRepository {
             return Ok(None);
         }
         Ok(Some(ClientRegistryHistoryProjection::new(
-            contacts.expect("visibility checked"),
-            assignments.expect("visibility checked"),
-            activity.expect("visibility checked"),
+            contacts,
+            assignments,
+            activity,
         )))
     }
 }
@@ -662,15 +662,15 @@ mod tests {
     };
 
     #[test]
-    fn left_join_marker_rows_map_to_empty_projection_items() {
+    fn left_join_marker_rows_map_to_empty_projection_items()
+    -> Result<(), super::ClientRegistryProjectionError> {
         assert!(
             map_contact_row(ContactRow {
                 visible_client_id: "client_01JREGISTRY".to_owned(),
                 contact_point_id: None,
                 kind: None,
                 status: None,
-            })
-            .expect("valid empty contact marker")
+            })?
             .is_none()
         );
         assert!(
@@ -681,8 +681,7 @@ mod tests {
                 assigned_at_ms: None,
                 closed_at_ms: None,
                 reason: None,
-            })
-            .expect("valid empty assignment marker")
+            })?
             .is_none()
         );
         assert!(
@@ -694,9 +693,9 @@ mod tests {
                 resource_id: None,
                 result_code: None,
                 occurred_at_ms: None,
-            })
-            .expect("valid empty activity marker")
+            })?
             .is_none()
         );
+        Ok(())
     }
 }

@@ -84,10 +84,10 @@ pub(super) async fn resolve_source_context(
     let literal = first_literal(response.bytes())?.ok_or(PreparationFailure::Rejected)?;
     let headers = parse_source_headers(literal)?;
 
-    if let Some(requested) = intent.subject() {
-        if headers.subject.as_deref() != Some(requested.as_str()) {
-            return Err(PreparationFailure::Rejected);
-        }
+    if let Some(requested) = intent.subject()
+        && headers.subject.as_deref() != Some(requested.as_str())
+    {
+        return Err(PreparationFailure::Rejected);
     }
     let fallback_subject = headers
         .subject

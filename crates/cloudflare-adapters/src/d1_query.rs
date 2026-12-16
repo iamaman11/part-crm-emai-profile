@@ -895,7 +895,7 @@ mod tests {
             profile_directory_cursor(&first_page, &filter)?,
             (0, super::MAX_D1_JS_INTEGER, String::new())
         );
-        assert!(super::MAX_D1_JS_INTEGER < i64::MAX);
+        const { assert!(super::MAX_D1_JS_INTEGER < i64::MAX) };
         let safe_boundary = QueryCursor::parse(format!(
             "profile-directory-v2:ACTIVE::0:{}:profile_01JQUERYNEW",
             super::MAX_D1_JS_INTEGER
