@@ -4098,6 +4098,67 @@ mod windows {
         run_initial_attempt(intent, true)
     }
 
+    fn initial_workspace(
+        root: &MaterializationRoot,
+        intent: &InitialProfileOpen,
+    ) -> Result<Option<GenerationWorkspace>, ShippingCompositionError> {
+        match root.open_profile_current(&intent.tenant_id, &intent.profile_id) {
+            Ok(workspace) => Ok(Some(workspace)),
+            Err(LocalProfileError::Io(std::io::ErrorKind::NotFound)) => Ok(None),
+            // No remote read has occurred. An unreadable marker must never
+            // authorize replacing the local copy or imply a cloud failure.
+            Err(_) => Err(ShippingCompositionError::LocalOpen(
+                crate::local_browser_open::LocalOpenError::InvalidLocalWorkspace,
+            )),
+        }
+    }
+
+    #[test]
+    fn locked_current_marker_is_local_and_reopens_after_release()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::user_diagnostics::UserDiagnostic;
+        use profile_platform_primitives::{ActorId, ProfileId, TenantId};
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let scratch = tempfile::tempdir()?;
+        let root = MaterializationRoot::open_or_create(scratch.path().join("profiles"))?;
+        let intent = InitialProfileOpen {
+            tenant_id: TenantId::parse("tenant_marker")?,
+            actor_id: ActorId::parse("actor_marker")?,
+            profile_id: ProfileId::parse("profile_marker")?,
+            expected_version: 6,
+            status: InitialProfileStatus::Ready,
+        };
+        assert!(initial_workspace(&root, &intent)?.is_none());
+        let workspace = root.create_profile_current(
+            &intent.tenant_id,
+            &intent.profile_id,
+            &GenerationId::parse("generation_marker")?,
+            6,
+        )?;
+        let marker = workspace.path().join(".profile-generation");
+        let before = std::fs::read(&marker)?;
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&marker)?;
+        let error = initial_workspace(&root, &intent)
+            .err()
+            .ok_or("locked marker admitted")?;
+        let diagnostic = UserDiagnostic::Launch(error);
+        assert_eq!(diagnostic.code(), "BRIDGE_LOCAL_FOLDER_UNAVAILABLE");
+        assert!(diagnostic.message().contains("folder permissions"));
+        drop(lock);
+        assert_eq!(std::fs::read(marker)?, before);
+        assert_eq!(
+            initial_workspace(&root, &intent)?
+                .ok_or("missing")?
+                .profile_version(),
+            6
+        );
+        Ok(())
+    }
+
     fn run_initial_attempt(
         intent: &crate::generation_initialization::InitialProfileOpen,
         retry_after_release: bool,
@@ -4119,11 +4180,7 @@ mod windows {
             .map_err(|_| ShippingCompositionError::Configuration)?;
 
         let mut effective = intent.clone();
-        let initial = match root.open_profile_current(&intent.tenant_id, &intent.profile_id) {
-            Ok(workspace) => Some(workspace),
-            Err(LocalProfileError::Io(std::io::ErrorKind::NotFound)) => None,
-            Err(_) => return Err(ShippingCompositionError::RestoreUnavailable),
-        };
+        let initial = initial_workspace(&root, intent)?;
         // A live local owner may already be saving this profile. Route Open
         // to that owner before doing Restore or obtaining another cloud lease.
         if let Some(workspace) = &initial {
