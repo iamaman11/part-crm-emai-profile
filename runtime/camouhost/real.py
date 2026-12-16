@@ -1886,6 +1886,13 @@ async def run_local_profile(root: Path, config: dict[str, Any] | None, first_run
         if first_sdk_options is None:
             lock, _ = load_runtime_lock()
             options = native_sdk_replay_options(lock, root, config)
+            # Keep validation of the stored SDK record intact. On reopen,
+            # -new-tab takes focus from Firefox's selected restored tab and
+            # closing that extra tab then selects its neighbour. Supply the
+            # startup URL alone so SessionStore owns selection, including
+            # when the SDK regenerated options after a host change.
+            if not first_run:
+                options["args"] = [MANAGED_BOOTSTRAP_TAB_URL]
         else:
             options = first_sdk_options
         report_runtime_stage("launch", "options_ready")
