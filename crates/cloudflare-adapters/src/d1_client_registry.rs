@@ -36,7 +36,7 @@ impl ClientRegistryProjectionPort for D1ClientRegistryProjectionRepository {
     ) -> Result<Vec<ClientRegistryListItem>, ClientRegistryProjectionError> {
         let owner = owner_flag(role);
         let after_id = page.after.as_ref().map_or("", ClientId::as_str);
-        let search = literal_search_pattern(&page.search);
+        let search = literal_search_pattern(&page.search).map_err(|_| integrity_error())?;
         let fetch_limit = CLIENT_DIRECTORY_PAGE_SIZE + 1;
         let result = query!(
             &self.database,
@@ -47,6 +47,19 @@ impl ClientRegistryProjectionPort for D1ClientRegistryProjectionRepository {
             WHERE client.tenant_id = ?
               AND (? = 0 OR client.status = 'ACTIVE')
               AND (client.display_name GLOB ? OR client.client_id GLOB ?)
+              AND (? = '' OR EXISTS (
+                  WITH RECURSIVE starts(candidate, pos) AS (
+                      SELECT client.display_name, 1 UNION ALL SELECT client.client_id, 1
+                      UNION ALL
+                      SELECT candidate, pos + 1 FROM starts WHERE pos < length(candidate)
+                  )
+                  SELECT 1 FROM starts
+                  WHERE NOT EXISTS (
+                      SELECT 1 FROM json_each(?) AS letter
+                      WHERE pos + letter.key > length(candidate)
+                         OR instr(letter.value, substr(candidate, pos + letter.key, 1)) = 0
+                  )
+              ))
               AND EXISTS (
                   SELECT 1
                   FROM memberships AS membership
@@ -81,8 +94,10 @@ impl ClientRegistryProjectionPort for D1ClientRegistryProjectionRepository {
             "#,
             scope.tenant_id().as_str(),
             i32::from(page.active_only),
-            search.as_str(),
-            search.as_str(),
+            search.pattern.as_str(),
+            search.pattern.as_str(),
+            search.letters.as_str(),
+            search.letters.as_str(),
             actor_id.as_str(),
             owner,
             owner,
