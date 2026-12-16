@@ -216,7 +216,7 @@ export function useProfileObservation({ tenantId, profile, observeSelected = fal
   const ownership = owner.ownership;
   // Completion belongs to one generation. A later owner or manual read must
   // never resume comparisons against the baseline of a finished Save.
-  const showCompletion = currentWindow !== null && ownership === 'free' && !terminal
+  const showCompletion = currentWindow !== null && !query.error && ownership === 'free' && !terminal
     && (settled || currentWindow.completedGenerationId === generationId);
   useEffect(() => {
     if (!currentWindow) return;
