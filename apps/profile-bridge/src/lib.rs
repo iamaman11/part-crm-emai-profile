@@ -29,6 +29,8 @@ pub mod local_browser_open;
 pub mod local_profile;
 pub mod local_profile_delete;
 pub mod operator_flow;
+#[cfg(any(windows, test))]
+mod profile_cleanup;
 pub mod runtime_bundle;
 pub mod shipping_composition;
 pub mod shipping_control_plane;

@@ -1,5 +1,5 @@
 mod current_retirement;
-pub use current_retirement::DueCurrentRetirement;
+pub use current_retirement::{CleanupCandidate, DueCurrentRetirement};
 
 use application_ports::generation_objects::{
     GenerationObjectCatalogReference, GenerationObjectDescriptor,

@@ -2958,8 +2958,57 @@ mod windows {
         ) {
             let completion = run_closed_sync(intent)?;
             windows_desktop_ui::show_profile_save_status(completion.message(), false);
+        } else if matches!(ownership, Some(Ok(ClosedOwnershipObservation::Free)))
+            && let Ok(root) = MaterializationRoot::open_existing(&config.materialization_root)
+        {
+            // A clean status check is also a retry point after a crash between
+            // Commit and proof. Never make the dialog wait for maintenance.
+            finish_cleanup(intent, &binding, &root, &config.control_plane_origin, None);
         }
         Ok(())
+    }
+
+    fn finish_cleanup(
+        intent: &InitialProfileOpen,
+        binding: &WindowsDeviceApplicationBinding,
+        root: &MaterializationRoot,
+        origin: &str,
+        confirmed: Option<(GenerationId, u64)>,
+    ) {
+        if let Some((generation, version)) = &confirmed {
+            try_admit_retirement_after_confirmed_save(
+                intent, binding, root, origin, generation, *version,
+            );
+        }
+        let result = WindowsDeviceApplication::from_system(origin.to_owned(), binding.clone())
+            .map_err(|_| Cause::RuntimeDependency)
+            .and_then(|app| {
+                crate::profile_cleanup::resume(
+                    &mut app.transport(),
+                    intent,
+                    root,
+                    confirmed.as_ref().map(|(id, _)| id),
+                    |target, generation| {
+                        try_admit_retirement_after_confirmed_save(
+                            target,
+                            binding,
+                            root,
+                            origin,
+                            generation,
+                            target.expected_version,
+                        );
+                    },
+                )
+            });
+        if let Err(cause) = result {
+            report::record_current(
+                Stage::CleanupDiscovery,
+                Outcome::Unconfirmed,
+                Cloud::Unknown,
+                cause,
+                0,
+            );
+        }
     }
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -3119,16 +3168,7 @@ mod windows {
         reopen
             .finish()
             .map_err(ShippingCompositionError::LocalOpen)?;
-        if let Some((generation, version)) = confirmed {
-            try_admit_retirement_after_confirmed_save(
-                intent,
-                binding,
-                root,
-                origin,
-                &generation,
-                version,
-            );
-        }
+        finish_cleanup(intent, binding, root, origin, confirmed);
         Ok(completion)
     }
 
@@ -4471,17 +4511,13 @@ mod windows {
         reopen
             .finish()
             .map_err(ShippingCompositionError::LocalOpen)?;
-        let confirmed = completed?;
-        if let Some((generation, version)) = confirmed {
-            try_admit_retirement_after_confirmed_save(
-                &effective,
-                &binding,
-                &root,
-                &config.control_plane_origin,
-                &generation,
-                version,
-            );
-        }
+        finish_cleanup(
+            &effective,
+            &binding,
+            &root,
+            &config.control_plane_origin,
+            completed?,
+        );
         Ok(())
     }
 

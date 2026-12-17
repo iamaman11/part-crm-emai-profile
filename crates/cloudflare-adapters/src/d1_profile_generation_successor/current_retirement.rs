@@ -112,7 +112,93 @@ pub struct DueCurrentRetirement {
     pub not_before_at_ms: i64,
 }
 
+// Hints for the signed device only. Never infer deletion from a missing
+// grant or profile. The terminal readback and native CURRENT proof remain
+// mandatory at the point of use, including after any pagination race.
+const CLEANUP_CANDIDATES: &str = r#"
+SELECT p.profile_id, p.active_generation_id AS generation_id,
+       CASE WHEN p.status='DELETED' THEN d.expected_profile_version ELSE p.version END AS local_version,
+       CASE WHEN p.status='DELETED' THEN p.version END AS deleted_version
+FROM browser_profiles p
+JOIN device_authorizations a
+  ON a.tenant_id=p.tenant_id AND a.profile_id=p.profile_id
+ AND a.generation_id=p.active_generation_id AND a.device_id=?1
+LEFT JOIN profile_delete_commands d
+  ON d.tenant_id=p.tenant_id AND d.profile_id=p.profile_id
+WHERE p.tenant_id=?2 AND p.profile_id>?3 AND (
+  (p.status='DELETED' AND ?4=1 AND d.expected_profile_version>0)
+  OR (p.status='READY' AND a.status='ACTIVE' AND a.revoked_at_ms IS NULL
+      AND (?4=1 OR EXISTS (
+        SELECT 1 FROM profile_grants g WHERE g.tenant_id=p.tenant_id
+          AND g.profile_id=p.profile_id AND g.actor_id=?5 AND g.role='PROFILE_OPERATOR'
+      ))
+      AND NOT EXISTS (
+        SELECT 1 FROM profile_coordinator_projections j
+        WHERE j.tenant_id=p.tenant_id AND j.profile_id=p.profile_id
+          AND (j.coordinator_status<>'idle' OR j.pending_launch_intent_id IS NOT NULL)
+      )
+      AND EXISTS (
+        SELECT 1 FROM profile_generation_successor_commands s
+        JOIN device_authorizations old
+          ON old.tenant_id=s.tenant_id AND old.profile_id=s.profile_id
+         AND old.generation_id=s.base_generation_id AND old.device_id=a.device_id
+        WHERE s.tenant_id=p.tenant_id AND s.profile_id=p.profile_id
+          AND old.status='ACTIVE' AND old.revoked_at_ms IS NULL
+          AND s.base_generation_id<>p.active_generation_id
+          AND NOT EXISTS (
+            SELECT 1 FROM device_authorizations other
+            WHERE other.tenant_id=s.tenant_id AND other.profile_id=s.profile_id
+              AND other.generation_id=s.base_generation_id AND other.status='ACTIVE'
+              AND other.device_id<>a.device_id
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM device_jobs job
+            WHERE job.tenant_id=s.tenant_id AND job.profile_id=s.profile_id
+              AND job.generation_id=s.base_generation_id
+              AND job.status NOT IN ('SUCCEEDED','FAILED','CANCELLED')
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM profile_generation_retirement_intents i
+            WHERE i.tenant_id=s.tenant_id AND i.profile_id=s.profile_id
+              AND i.generation_id=s.base_generation_id
+          )
+      ))
+)
+ORDER BY p.profile_id LIMIT ?6
+"#;
+
+#[derive(Deserialize)]
+pub struct CleanupCandidate {
+    pub profile_id: String,
+    pub generation_id: String,
+    pub local_version: u64,
+    pub deleted_version: Option<u64>,
+}
+
 impl D1ProfileGenerationSuccessorCommitJournal {
+    pub async fn cleanup_candidates(
+        &self,
+        actor: &ActorContext,
+        device: &DeviceId,
+        owner: bool,
+        after: Option<&profile_platform_primitives::ProfileId>,
+        limit: u32,
+    ) -> Result<Vec<CleanupCandidate>> {
+        query!(
+            &self.database,
+            CLEANUP_CANDIDATES,
+            device.as_str(),
+            actor.tenant_scope().tenant_id().as_str(),
+            after.map_or("", |id| id.as_str()),
+            i32::from(owner),
+            actor.actor_id().as_str(),
+            limit,
+        )?
+        .all()
+        .await?
+        .results::<CleanupCandidate>()
+    }
+
     /// Worker must first validate BPGC metadata against verified CURRENT
     /// and the device's *independent* complete native cold-restore digest.
     /// The SQL trigger re-proves tenant/version/CURRENT, active binding,

@@ -104,11 +104,6 @@ async fn dispatch_bridge(
         Ok(value) => value,
         Err(_) => return neutral_not_found(correlation_id.as_str()),
     };
-    let profile_id = match ProfileId::parse(profile_value.to_owned()) {
-        Ok(value) => value,
-        Err(_) => return neutral_not_found(correlation_id.as_str()),
-    };
-
     let Some(machine) = resolve_bridge_machine(request, env, &correlation_id).await? else {
         return neutral_not_found(correlation_id.as_str());
     };
@@ -129,6 +124,47 @@ async fn dispatch_bridge(
         Ok(Some(value)) => value,
         Ok(None) => return neutral_not_found(actor.correlation_id().as_str()),
         Err(error) => return membership_failure(actor.correlation_id().as_str(), error.class()),
+    };
+
+    use control_plane_contract::profile_generation_api::{
+        BRIDGE_PROFILE_CLEANUP_PATH, BridgeCleanupCandidate, BridgeCleanupRequest,
+        CLEANUP_PAGE_SIZE,
+    };
+    if request.method() == Method::Post
+        && request.path() == BRIDGE_PROFILE_CLEANUP_PATH.replace("{tenantId}", tenant_value)
+    {
+        let body = match request.json::<BridgeCleanupRequest>().await {
+            Ok(body) => body,
+            Err(_) => return invalid_request(actor.correlation_id().as_str()),
+        };
+        let Ok(after) = body.after_profile_id.map(ProfileId::parse).transpose() else {
+            return invalid_request(actor.correlation_id().as_str());
+        };
+        let rows = crate::composition::profile_generation_successor_observer(env)?
+            .cleanup_candidates(
+                &actor,
+                machine.device_id(),
+                role == MembershipRole::TenantOwner,
+                after.as_ref(),
+                CLEANUP_PAGE_SIZE as u32,
+            )
+            .await?;
+        let page: Vec<_> = rows
+            .into_iter()
+            .map(|row| BridgeCleanupCandidate {
+                profile_id: row.profile_id,
+                generation_id: row.generation_id,
+                local_version: row.local_version,
+                deleted_version: row.deleted_version,
+            })
+            .collect();
+        let mut response = Response::from_json(&page)?;
+        response.headers_mut().set("cache-control", "no-store")?;
+        return Ok(response);
+    }
+    let profile_id = match ProfileId::parse(profile_value.to_owned()) {
+        Ok(value) => value,
+        Err(_) => return neutral_not_found(actor.correlation_id().as_str()),
     };
 
     // DRAFT has no generation to redeem. Authorize the exact version and

@@ -543,3 +543,17 @@ declared Healthy. Actual spawn/IPC failure remains recovery.
 No new state database, status service, source of identity, schema or user-access bypass is added.
 This section describes the source contract; CI and hosted runtime tests are not a claim of
 installed Windows save/reopen success.
+
+## Profile cleanup after interrupted Save and terminal deletion
+
+- Concern and failed scenario — #870. A verified predecessor has no retirement intent after an interrupted proof. Deleted profiles can leave clean caches on a bound PC.
+- Natural owners — D1 catalog and successor journal, existing signed Bridge ingress, Windows MaterializationRoot, existing minute Worker.
+- Predecessor and files to remove — replace duplicated local clean checks with one guarded removal. No second cleaner or queue.
+- Dependency direction — authenticated discovery reads D1. Bridge checks exact local state, repeats existing proof or terminal readback. Only existing admission and delayed exact-key retirement may delete R2 objects.
+- Public contract — additive machine-only cleanup discovery on the existing HttpProfileRuntimeLaunch surface. No breaking change. Capability lifecycle/profile impact NONE. Existing effective set and selectors unchanged.
+- Work per pass — after Save or a clean status check, read device-specific hints in pages of 64. Attempt up to four clean terminal caches and one additional cold proof. A later pass can revisit skipped candidates.
+- Data migration and provider mutation — none in this source change. No automatic release, staging, installation or production change.
+- Non-goals — no prefix deletion, daemon, new persisted state, transfer of delete authority to UI or change to explicit discard.
+- Positive acceptance — rediscover skipped predecessors after a later successful operation, validate exact confirmed deleted cache before removal, keep existing delayed retirement.
+- Negative acceptance — reject foreign scope, missing or changed authority, dirty, pending, busy, stale and unknown local state. Discovery failure cannot revoke Save.
+- Recovery — older clients continue the existing explicit operations. Missing server support defers automatic work. An older client can still restore active CURRENT.

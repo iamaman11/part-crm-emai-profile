@@ -1,6 +1,26 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+/// Discovery only. A hint never authorizes a local or R2 deletion.
+pub const BRIDGE_PROFILE_CLEANUP_PATH: &str = "/bridge/v1/tenants/{tenantId}/profile-cleanup";
+pub const CLEANUP_PAGE_SIZE: usize = 64;
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BridgeCleanupRequest {
+    pub after_profile_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BridgeCleanupCandidate {
+    pub profile_id: String,
+    pub generation_id: String,
+    pub local_version: u64,
+    /// Absent for READY profiles needing an independent CURRENT proof.
+    pub deleted_version: Option<u64>,
+}
+
 pub const PROFILE_STATUSES: [&str; 9] = [
     "DRAFT",
     "QUARANTINED",

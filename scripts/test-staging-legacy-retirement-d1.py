@@ -260,6 +260,45 @@ def test_signed_old_put_expiry_is_an_admission_fence() -> None:
         db.close()
 
 
+def cleanup_candidates(db, *, device=FX["DEVICE"], tenant=FX["TENANT"],
+                       owner=True, after="", actor=FX["OWNER"]):
+    source = (ROOT / "crates/cloudflare-adapters/src/d1_profile_generation_successor/current_retirement.rs").read_text(
+        encoding="utf-8"
+    )
+    query = source.split('const CLEANUP_CANDIDATES: &str = r#"', 1)[1].split('"#;', 1)[0]
+    return [tuple(row) for row in db.execute(query, (device, tenant, after, int(owner), actor, 64))]
+
+
+def test_cleanup_only_after_terminal_receipt() -> None:
+    db = setup()
+    try:
+        # A delete freeze is not proof of terminal absence.
+        db.execute(
+            "INSERT INTO profile_delete_commands (tenant_id, profile_id, command_id, "
+            "command_actor_id, expected_profile_version, requested_at_ms) "
+            "VALUES (?,?, 'command_cleanup_catalog', ?, 3, 900)",
+            (FX["TENANT"], FX["PROFILE"], FX["OWNER"]),
+        )
+        assert cleanup_candidates(db) == []
+        db.execute(
+            "INSERT INTO profile_delete_object_receipts "
+            "(tenant_id,profile_id,generation_id,object_key,metadata_digest,container_digest,deleted_at_ms) "
+            "SELECT tenant_id,profile_id,generation_id,object_key,metadata_digest,container_digest,361001 "
+            "FROM profile_delete_objects WHERE profile_id=?", (FX["PROFILE"],),
+        )
+        db.execute(
+            "INSERT INTO profile_delete_completion_commands "
+            "(tenant_id,profile_id,command_actor_id,expected_profile_version,completed_at_ms) "
+            "VALUES (?,?,?,4,361002)", (FX["TENANT"], FX["PROFILE"], FX["OWNER"]),
+        )
+        assert cleanup_candidates(db) == [(FX["PROFILE"], FX["CANDIDATE"], 3, 5)]
+        assert cleanup_candidates(db, owner=False) == []
+        assert cleanup_candidates(db, device="device_unknown") == []
+        assert cleanup_candidates(db, tenant="tenant_other") == []
+    finally:
+        db.close()
+
+
 def test_native_current_proof_retires_skipped_ancestor() -> None:
     db = setup()
     try:
@@ -334,6 +373,13 @@ def test_native_current_proof_retires_skipped_ancestor() -> None:
         query = rust.split('const LOAD_VERIFIED_RETIREMENT_ANCESTORS: &str = r#"', 1)[1].split('"#;', 1)[0]
         params = (FX["TENANT"], FX["PROFILE"], newest, FX["DEVICE"], newest)
         assert [row["generation_id"] for row in db.execute(query, params)] == [FX["BASE"]]
+        # An interrupted proof is still discoverable after a later Save, even
+        # when the immediate predecessor has already been removed.
+        assert cleanup_candidates(db) == [(FX["PROFILE"], newest, 4, None)]
+        assert cleanup_candidates(db, device="device_unknown") == []
+        assert cleanup_candidates(db, tenant="tenant_other") == []
+        assert cleanup_candidates(db, owner=False, actor="actor_unknown") == []
+        assert cleanup_candidates(db, after=FX["PROFILE"]) == []
 
         # A verified unrelated generation is not an ancestor and cannot borrow
         # the native proof even if the same device holds its grant.
@@ -350,14 +396,28 @@ def test_native_current_proof_retires_skipped_ancestor() -> None:
              FX["OWNER"], FX["OWNER"]),
         )
         assert db.execute(query, params).fetchall() == []
+        assert cleanup_candidates(db) == []
         NATIVE["denied"](db, **current)
         db.execute(
             "DELETE FROM device_authorizations WHERE generation_id=? AND device_id=?",
             (FX["BASE"], "device_other_ancestor_test"),
         )
+        db.execute("SAVEPOINT pending_job")
+        db.execute(
+            "INSERT INTO device_jobs (tenant_id,job_id,device_id,profile_id,generation_id,"
+            "aggregate_version,status,attempt,max_attempts,last_fence,updated_at_ms) "
+            "VALUES (?,'job_cleanup_pending',?,?,?,1,'PENDING_DEVICE',0,3,0,480)",
+            (FX["TENANT"], FX["DEVICE"], FX["PROFILE"], FX["BASE"]),
+        )
+        assert cleanup_candidates(db) == []
+        assert db.execute(query, params).fetchall() == []
+        db.execute("ROLLBACK TO pending_job")
+        db.execute("RELEASE pending_job")
+        assert cleanup_candidates(db) == [(FX["PROFILE"], newest, 4, None)]
         NATIVE["denied"](db, **{**current, "expected_profile_version": 3})
         NATIVE["denied"](db, **current, not_before_at_ms=360499)
         NATIVE["admit"](db, **current)
+        assert cleanup_candidates(db) == []
         assert db.execute(query, params).fetchall() == []
         receipts = db.execute(
             "SELECT generation_id,admission_provenance,deleted_at_ms "
@@ -395,6 +455,7 @@ def main() -> int:
     test_existing_terminal_receipt_survives_schema_upgrade()
     test_signed_old_put_expiry_is_an_admission_fence()
     test_native_current_proof_retires_skipped_ancestor()
+    test_cleanup_only_after_terminal_receipt()
     print("Staging legacy D1 exact-key retirement: native proof separation, "
           "owner/device/CURRENT fencing, old-grant revoke, one-way receipt PASS")
     return 0
