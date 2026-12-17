@@ -105,9 +105,7 @@ impl core::fmt::Display for TerminalDeleteError {
             Self::LocalFilesystem => {
                 "Local profile cleanup could not be verified; inspect native local files"
             }
-            Self::LocalNotClean => {
-                "Local READY copy has uncommitted or recovery evidence; local files preserved"
-            }
+            Self::LocalNotClean => "Local version or recovery state is uncertain. Files preserved.",
             Self::UserDeclined => "Local READY copy removal was cancelled; local files preserved",
         })
     }
@@ -153,7 +151,23 @@ pub fn cleanup_clean_ready_current(
     intent: &ReadyLocalCopyEviction,
     confirmed_generation: &GenerationId,
 ) -> Result<(), TerminalDeleteError> {
-    let initial = match root.open_profile_current(&intent.tenant_id, &intent.profile_id) {
+    remove_exact_clean_current(
+        root,
+        &intent.tenant_id,
+        &intent.profile_id,
+        confirmed_generation,
+        intent.expected_ready_version,
+    )
+}
+
+fn remove_exact_clean_current(
+    root: &MaterializationRoot,
+    tenant: &TenantId,
+    profile: &ProfileId,
+    confirmed_generation: &GenerationId,
+    version: u64,
+) -> Result<(), TerminalDeleteError> {
+    let initial = match root.open_profile_current(tenant, profile) {
         Ok(value) => value,
         Err(LocalProfileError::Io(std::io::ErrorKind::NotFound)) => return Ok(()),
         Err(_) => return Err(TerminalDeleteError::LocalFilesystem),
@@ -167,14 +181,14 @@ pub fn cleanup_clean_ready_current(
     // obtaining our per-profile admissions. Read the live marker again UNDER
     // these locks: pre-lock metadata can never authorize destructive cleanup.
     let workspace = root
-        .open_profile_current(&intent.tenant_id, &intent.profile_id)
+        .open_profile_current(tenant, profile)
         .map_err(|_| TerminalDeleteError::LocalNotClean)?;
     if workspace.path() != initial.path() {
         return Err(TerminalDeleteError::LocalNotClean);
     }
     if workspace.generation_id() != confirmed_generation
         || workspace.base_generation_id() != Some(confirmed_generation)
-        || workspace.profile_version() != intent.expected_ready_version
+        || workspace.profile_version() != version
         || workspace.pending_sync().is_some()
     {
         return Err(TerminalDeleteError::LocalNotClean);
@@ -202,6 +216,40 @@ pub fn confirm_terminal_delete<T: MachineHttpPort>(
     intent: &TerminalProfileDelete,
     transport: &mut T,
 ) -> Result<(), TerminalDeleteError> {
+    terminal_readback(intent, transport).map(|_| ())
+}
+
+/// Automatic maintenance must never take the explicit discard path, even
+/// when the profile was irrevocably deleted by the tenant owner.
+#[cfg(any(windows, test))]
+pub(crate) fn cleanup_deleted_if_clean<T: MachineHttpPort>(
+    root: &MaterializationRoot,
+    intent: &TerminalProfileDelete,
+    generation: &GenerationId,
+    local_version: u64,
+    transport: &mut T,
+) -> Result<(), TerminalDeleteError> {
+    let deleted = terminal_readback(intent, transport)?;
+    if deleted.version != intent.expected_deleted_version
+        || deleted.active_generation_id.as_deref() != Some(generation.as_str())
+        || local_version == 0
+        || local_version >= deleted.version
+    {
+        return Err(TerminalDeleteError::AuthorizationUnconfirmed);
+    }
+    remove_exact_clean_current(
+        root,
+        &intent.tenant_id,
+        &intent.profile_id,
+        generation,
+        local_version,
+    )
+}
+
+fn terminal_readback<T: MachineHttpPort>(
+    intent: &TerminalProfileDelete,
+    transport: &mut T,
+) -> Result<ProfileProjectionDto, TerminalDeleteError> {
     let path = BRIDGE_PROFILE_DELETE_READBACK_PATH_TEMPLATE
         .replace("{tenantId}", intent.tenant_id.as_str())
         .replace("{profileId}", intent.profile_id.as_str());
@@ -229,7 +277,7 @@ pub fn confirm_terminal_delete<T: MachineHttpPort>(
     {
         return Err(TerminalDeleteError::AuthorizationUnconfirmed);
     }
-    Ok(())
+    Ok(projection)
 }
 
 /// Existing MaterializationRoot remains the sole owner of native files.

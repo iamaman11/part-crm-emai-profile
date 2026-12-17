@@ -99,6 +99,7 @@ fn bridge_profile_coordinator_route(method: &str, path: &str) -> bool {
             && matches!(
                 segments.as_slice(),
                 ["bridge", "v1", "tenants", _, "profiles", _, "draft-open"]
+                    | ["bridge", "v1", "tenants", _, "profile-cleanup"]
             ))
 }
 
@@ -207,6 +208,19 @@ mod tests {
         ] {
             assert_eq!(classify(method, invalid), RouteClass::BridgeDeniedByDefault);
         }
+    }
+
+    #[test]
+    fn cleanup_discovery_is_machine_only() {
+        let path = "/bridge/v1/tenants/tenant_01/profile-cleanup";
+        assert_eq!(classify("POST", path), RouteClass::ProfileCoordinatorApi);
+        for method in ["GET", "DELETE", "PUT"] {
+            assert_eq!(classify(method, path), RouteClass::BridgeDeniedByDefault);
+        }
+        assert_eq!(
+            classify("POST", &format!("{path}/extra")),
+            RouteClass::BridgeDeniedByDefault
+        );
     }
 
     #[test]

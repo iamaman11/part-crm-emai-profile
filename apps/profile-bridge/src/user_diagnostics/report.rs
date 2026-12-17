@@ -75,6 +75,8 @@ pub enum Stage {
     GenerationObjectRecheck,
     GenerationNativeMaterialize,
     SyncColdCompare,
+    CleanupDiscovery,
+    CleanupLocal,
     LocalDelete,
     RecoveryRequired,
     Pairing,
