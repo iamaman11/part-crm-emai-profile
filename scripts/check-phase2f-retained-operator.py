@@ -182,9 +182,19 @@ def check_sources(sources: dict[str, str]) -> list[str]:
     ) or "ClosedSyncAdmission::try_acquire(" in owned_sync or not (
         0 <= owned_sync.find("run_closed_sync_with_admission(")
         < owned_sync.find("drop(sync_owner)")
-        < owned_sync.find("try_admit_retirement_after_confirmed_save(")
+        < owned_sync.find("finish_cleanup(")
     ):
         failures.append("native closed Sync and Open must share the same Sync implementation")
+
+    cleanup = function_body(shipping, "fn finish_cleanup(")
+    if not (
+        0 <= sync_handoff < initial.find("drop(operation)") < initial.find("finish_cleanup(")
+        and 0 <= cleanup.find("if let Some((generation, version)) = &confirmed")
+        < cleanup.find("try_admit_retirement_after_confirmed_save(")
+        < cleanup.find("crate::profile_cleanup::resume(")
+    ) or any("try_admit_retirement_after_confirmed_save(" in caller
+             or "crate::profile_cleanup::resume(" in caller for caller in (initial, owned_sync)):
+        failures.append("native cleanup must follow owner release and preserve confirmed Save proof")
 
     recovery = function_body(shipping, "fn recover_save_after_reconnect<")
     retained = initial[initial.find("if let Err(error) = &completed"):initial.find("drop(operation)")]
@@ -455,6 +465,12 @@ def self_test(sources: dict[str, str]) -> list[str]:
          "native Open must hold the existing per-profile OS admission through the shared recovery owner"),
         ("local", "current.path() != observed.path()", "false",
          "local Open must re-read the same physical workspace under admission"),
+        ("shipping", "drop(sync_owner);", "finish_cleanup(); drop(sync_owner);",
+         "native closed Sync and Open must share the same Sync implementation"),
+        ("shipping", "drop(operation);", "finish_cleanup(); drop(operation);",
+         "native cleanup must follow owner release"),
+        ("shipping", "try_admit_retirement_after_confirmed_save(", "skip_proof(",
+         "native cleanup must follow owner release"),
         ("shipping", "wait_for_native_writer_release(", "unsafe_file_assumption(",
          "native file-release proof"),
         ("shipping", "ClosedSyncAdmission::try_acquire(&initial)", "no_sync_owner()",
